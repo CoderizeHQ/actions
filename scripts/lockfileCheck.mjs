@@ -1,8 +1,9 @@
 // ci-site's lockfile check (plan, Phase 3 "Shared workflows", ci-site): every package in pnpm-lock.yaml comes from the
 // npm registry with a checksum, and that checksum is the one the registry publishes for that version. Runs on the
 // committed lockfile before the install, so a lockfile can't point the install at a tarball, a git repo or a folder,
-// and can't carry a checksum of its own making: the runners install through a cache (Verdaccio) that the lockfile's
-// integrity is checked against, so the registry is the only independent witness.
+// and can't carry a checksum of its own making. pnpm checks each tarball it downloads against the lockfile's
+// integrity, so the install is only as trustworthy as that checksum; comparing it with the one the registry publishes
+// catches a forged one before anything is downloaded, whichever registry the install then reaches.
 //
 // The one exception is a workspace package pnpm injects (injectWorkspacePackages, which build-app-image requires): when an
 // injected copy can't be deduplicated back to a link, pnpm records it as `name@file:<dir>` resolved from
