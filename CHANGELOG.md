@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.14.1](https://github.com/CoderizeHQ/actions/compare/v1.14.0...v1.14.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **ci-site:** count the root pnpm-workspace.yaml as a manifest in the lockfile guard ([#72](https://github.com/CoderizeHQ/actions/issues/72)) ([e74050a](https://github.com/CoderizeHQ/actions/commit/e74050ad1f604d27b487a8873719f6deb1e77422))
+* **deploy-preview:** refuse an empty or unsafe build-dir and a build with no files ([#70](https://github.com/CoderizeHQ/actions/issues/70)) ([ed3b435](https://github.com/CoderizeHQ/actions/commit/ed3b435228125bdea94eea6f67f781379dfae721))
+
 ## [1.14.0](https://github.com/CoderizeHQ/actions/compare/v1.13.1...v1.14.0) (2026-11-27)
 
 
