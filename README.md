@@ -168,26 +168,28 @@ so its PRs run on GitHub-hosted runners and exercise the fallback end to end:
 3. `notify` (only when `build` or `deploy` failed): emails ops@coderize.dev (see Notifications).
 
 **The mass-delete guard** (`deleteGuard` in `scripts/lib/build.mjs`; deploy-preview's publish and release's publish
-both use it) stops a broken build from emptying a site. Content-hashed bundle files are left out of its count: a bundler
-update that re-chunks (vite 8.3.8 to 8.4.0 merged Sandy Streets' 14 pixi chunks into new ones) drops them and writes
-new ones under new names, and nothing a visitor loads by a fixed URL goes. A file is content-hashed (`isContentHashed`
-in `scripts/lib/files.mjs`) when it is in `assets/` or `_astro/` at the build root, is not a page, is an asset type
+both use it) stops a broken build from emptying a site. Content-hashed bundle files are left out of its share: a bundler
+update that re-chunks (vite 8.3.8 to 8.4.0 merged Sandy Streets' pixi chunks into new ones) drops them and writes new
+ones under new names, and nothing a visitor loads by a fixed URL goes. A file is content-hashed (`isContentHashed` in
+`scripts/lib/files.mjs`) when it is in `assets/` or `_astro/` at the build root, is not a page, is an asset type
 (scripts, styles, fonts, images, wasm, and their source maps), and its name ends `-<hash>.<ext>` (Vite and Rolldown:
-`assets/index-BX12ab3d.js`, `assets/tow-B3FIx-3L.png`) or `.<hash>.<ext>` (Astro: `_astro/Foo.B3x9kq_Z.js`,
-`_astro/hero.Ab12Cd34_Z1abcd.webp`), the hash being 8 or more of `[A-Za-z0-9_-]` with a capital or a digit and not
-a word, a date or a size. So `about-us.html`, `logo-dark.svg`, `assets/logo-dark-mode.svg`,
-`assets/hero-1920x1080.jpg` and `assets/Newsletter-December.png` all count. Everything else counts, and the publish
-is refused when:
+`assets/index-BX12ab3d.js`, `assets/tow-B3FIx-3L.png`) or `.<hash>.<ext>` (Astro: `_astro/Foo.B3x9kq_Z.js`), the hash
+being exactly 8 of `[A-Za-z0-9_-]`, with a capital, and not a capitalised word: what both write by default. So
+`about-us.html`, `logo-dark.svg`, `assets/photo-summer2024.jpg`, `assets/logo-version2.svg`,
+`assets/badge-v2final.png` and `assets/Newsletter-December.png` all count. So do the few real hashes with no capital
+(`assets/browserAll-0hm0q9c3.js`) and Astro's optimised images (`_astro/icon.6reJa1b9_nw6iD.webp`, a hash and a shorter
+one), which only makes the guard stricter. With every other file counted, the publish is refused when more than 10
+files would be deleted in all (hashed or not) and:
 
-- more than 10 counted files would be deleted and they are more than `max-delete-share` (25%) of the counted files
-  there now; 10 or fewer always pass, as do hashed files however many;
-- more than 10 files would be deleted in all and none of the counted files there now would be left (a wrong build
-  folder: every page goes, however few), or there are no counted files there at all. Only `max-delete-share: 1`
-  passes this one.
+- the counted files deleted are more than `max-delete-share` (25%) of the counted files there now, however few those
+  are: a broken build of a small app that keeps only `index.html` is refused, and so is a wrong build folder, where
+  every page goes (the refusal says none would be left);
+- or there are no counted files there at all, so nothing to check the deletions against.
 
-Hashed files the build no longer has are deleted as before. The log says what it counted:
-`delete guard: 14 content-hashed files replaced (not counted), 0 of 9 unhashed files deleted`, and a refusal names both
-numbers. If a large deletion is intended, raise `max-delete-share` in the site's workflow for one run.
+10 or fewer deletions in all always pass, as before, and hashed files the build no longer has are deleted as before.
+The log says what it counted: `delete guard: 13 content-hashed files replaced (not counted), 1 of 10 unhashed files
+deleted`, and a refusal names both numbers. If a large deletion is intended, raise `max-delete-share` in the site's
+workflow for one run (`1` passes anything).
 
 With `rebuild-commit` (a content rebuild, below), `build` first checks the run is the `content-rebuild` dispatch on main
 and the input a 40-character SHA, then checks out and builds that commit instead of the run's; `deploy` stores it at

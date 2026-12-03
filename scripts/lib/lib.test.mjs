@@ -143,28 +143,38 @@ const sandyFonts = ['hebrew-500-normal-BtShCMVp.woff', 'hebrew-500-normal-DdMTjg
 const sandyGone = ['Cache-DG0UxZlh', 'CanvasPool-CxWesItv', 'Filter-VhWdsLns', 'GCManagedHash-BHkG8zC1', 'GraphicsContext-D5t9GquS', 'RenderTargetSystem-9gH1iJA1', 'browserAll-0hm0q9c3', 'canvasUtils-96ky4uWT', 'getTexelRangeRects-B4FJHZZo', 'getTextureBatchBindGroup-Bz8u6FML', 'index-DdKRjIu7', 'init-C1ZeneNN', 'web-RvJ1Ddb_', 'webworkerAll-DcOkd7xG'].map((c) => `assets/${c}.js`)
 const sandyLive = [...sandyUnhashed, ...sandyKept, ...sandyFonts, ...sandyGone]
 
-test("the mass-delete guard: Sandy Streets' re-chunk passes, 14 hashed of 38 replaced and nothing unhashed deleted", () => {
+test("the mass-delete guard: Sandy Streets' re-chunk passes, 14 chunks of 38 files replaced", () => {
   assert.equal(sandyLive.length, 38)
   const r = deleteGuard({ current: sandyLive, deletes: sandyGone })
   assert.equal(r.refusal, null)
-  assert.equal(r.summary, 'delete guard: 14 content-hashed files replaced (not counted), 0 of 9 unhashed files deleted')
+  // browserAll-0hm0q9c3.js has no capital, so it counts as an ordinary file: 1 of 10, under 25%.
+  assert.equal(r.summary, 'delete guard: 13 content-hashed files replaced (not counted), 1 of 10 unhashed files deleted')
+})
+
+test('the mass-delete guard: above 10 deletions in all, the unhashed share counts however few the unhashed files', () => {
+  // A broken Sandy build that keeps only index.html: 9 of 10 unhashed go with 28 chunks. 9 alone is under the floor.
+  const broken = sandyLive.filter((f) => f !== 'index.html')
+  assert.match(deleteGuard({ current: sandyLive, deletes: broken }).refusal, /would delete 9 of 10 unhashed files \(more than 25%\), besides 28 content-hashed files replaced; refusing/)
+  // A site dropping 1 page of 9 while 14 chunks are re-chunked: 15 deletions, 1 of 9 counted, allowed.
+  const chunks = Array.from({ length: 20 }, (_, i) => `assets/chunk${i}-B${String(i).padStart(2, '0')}x9kq_.js`)
+  assert.equal(deleteGuard({ current: [...pages(9), ...chunks], deletes: [...pages(1), ...chunks.slice(0, 14)] }).refusal, null)
+  // 10 deletions or fewer in all still always pass, as before: a 3-file site can still lose all three.
+  const tiny = ['index.html', 'about.html', 'robots.txt']
+  assert.equal(deleteGuard({ current: tiny, deletes: tiny }).refusal, null)
 })
 
 test('the mass-delete guard still refuses a wrong build folder, however few the pages', () => {
   // build-dir pointed at dist/assets: the build is Sandy's chunks at the root, and every key there now is deleted.
   const r = deleteGuard({ current: sandyLive, deletes: sandyLive })
-  assert.match(r.refusal, /would delete 9 of 9 unhashed files, leaving none of the site's pages, besides 29 content-hashed files replaced; refusing/)
-  assert.match(r.refusal, /set max-delete-share to 1/)
+  assert.match(r.refusal, /would delete 10 of 10 unhashed files \(more than 25%\), leaving none of the site's pages, besides 28 content-hashed files replaced; refusing/)
   assert.equal(deleteGuard({ current: sandyLive, deletes: sandyLive, maxShare: 1 }).refusal, null)
   // An Astro site with 3 pages and 9 hashed files, built from the wrong folder: 12 deletions, every page among them.
   const astro = ['index.html', 'about/index.html', 'robots.txt', ...Array.from({ length: 9 }, (_, i) => `_astro/Part${i}.B3x9kq_Z.js`)]
-  assert.match(deleteGuard({ current: astro, deletes: astro }).refusal, /would delete 3 of 3 unhashed files, leaving none/)
-  // 10 deletions or fewer still always pass, as before: a 3-file site can still lose all three.
-  const tiny = ['index.html', 'about.html', 'robots.txt']
-  assert.equal(deleteGuard({ current: tiny, deletes: tiny }).refusal, null)
+  assert.match(deleteGuard({ current: astro, deletes: astro }).refusal, /would delete 3 of 3 unhashed files .*leaving none/)
   // Nothing unhashed there at all: more than 10 hashed deletions can't be checked against anything, so refused.
-  assert.match(deleteGuard({ current: sandyGone, deletes: sandyGone }).refusal, /the site has no unhashed files \(no pages\) to keep, besides 14/)
-  assert.equal(deleteGuard({ current: sandyGone, deletes: sandyGone.slice(0, 2) }).refusal, null)
+  const hashedOnly = sandyGone.filter(isContentHashed)
+  assert.match(deleteGuard({ current: hashedOnly, deletes: hashedOnly }).refusal, /the site has no unhashed files \(no pages\) to check the deletions against, besides 13/)
+  assert.equal(deleteGuard({ current: hashedOnly, deletes: hashedOnly.slice(0, 2) }).refusal, null)
 })
 
 test('the mass-delete guard refuses dropping 30% of the pages, whatever hashed churn comes with it', () => {
@@ -176,21 +186,21 @@ test('the mass-delete guard refuses dropping 30% of the pages, whatever hashed c
 })
 
 test('content-hashed: Vite/Rolldown and Astro bundle names, not names a person wrote', () => {
+  // Real names from Sandy Streets' (Vite 8) and coderize-dev's (Astro 5) builds.
   const hashed = [
-    'assets/index-DdKRjIu7.js', // Vite 8 / Rolldown, <name>-<hash>
+    'assets/index-DdKRjIu7.js', // Vite/Rolldown, <name>-<hash>
     'assets/index-DyVD3qka.css',
     'assets/tow-B3FIx-3L.png', // a dash inside the hash
     'assets/van-BkUo0nc-.png', // ... or ending it
     'assets/web-RvJ1Ddb_.js',
     'assets/fredoka-latin-500-normal-B0JifZgm.woff2', // a dashed name
-    'assets/browserAll-0hm0q9c3.js',
+    'assets/canvasUtils-96ky4uWT.js',
     'assets/index-DdKRjIu7.js.map',
-    '_astro/About.CxMefnTp.js', // Astro 5, <name>.<hash>
+    '_astro/About.CxMefnTp.js', // Astro, <name>.<hash>
     '_astro/AboutPage.Dx-oGKXF.js',
     '_astro/analytics.nPoK8yR_.js',
     '_astro/BrowserMockup.4UHWQOh-.js',
     '_astro/arrow-up-right.ChoZv8DD.js',
-    '_astro/hero.Ab12Cd34_Z1abcd.webp', // an Astro image
   ]
   const unhashed = [
     'index.html',
@@ -203,14 +213,22 @@ test('content-hashed: Vite/Rolldown and Astro bundle names, not names a person w
     'images/photo.DQ3k2zL8.jpg', // outside _astro/ and assets/
     '_astro/page.html', // a page always counts
     'assets/logo-dark.svg',
-    'assets/logo-dark-mode.svg', // dark-mode: no capital or digit
-    'assets/badge-final-v2.svg', // final-v2: dashed, no capital
-    'assets/hero-1920x1080.jpg', // a size
-    'assets/photo-20241201.jpg', // a date
+    'assets/logo-dark-mode.svg',
+    'assets/photo-summer2024.jpg', // mmer2024 isn't after a - or .
+    'assets/logo-version2.svg', // version2: no capital
+    'assets/badge-v2final.png', // v2final: 7 characters
+    'assets/badge-final-v2.svg',
+    'assets/hero-1920x1080.jpg',
+    'assets/photo-20241201.jpg',
     'assets/Newsletter-December.png', // a capitalised word
     'assets/brochure-Ab12Cd34.pdf', // not an asset type a bundler hashes
     'assets/index-DdKRjIu7', // no extension
-    '_astro/circle-check-big.Dfpkqkaa.js', // a real hash that reads as a word: counted, on the safe side
+    // Real hashes counted as ordinary files, on the safe side: no capital, a capitalised word, and an Astro optimised
+    // image (<name>.<hash>_<shorter hash>).
+    'assets/browserAll-0hm0q9c3.js',
+    '_astro/external-link.ga2vdgt3.js',
+    '_astro/circle-check-big.Dfpkqkaa.js',
+    '_astro/icon.6reJa1b9_nw6iD.webp',
   ]
   for (const f of hashed) assert.equal(isContentHashed(f), true, f)
   for (const f of unhashed) assert.equal(isContentHashed(f), false, f)

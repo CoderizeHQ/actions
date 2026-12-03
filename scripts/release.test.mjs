@@ -162,7 +162,7 @@ test('publish: re-chunked hashed bundles on live are replaced without counting a
   const store = memoryStore()
   storedBuild(store, { ...files, 'assets/merged-DdKRjIu7.js': 'merged' })
   for (const [name, body] of Object.entries(files)) store.seed(live, name, body)
-  for (let i = 0; i < 14; i++) store.seed(live, `assets/chunk${i}-B${i}x9kq_Z.js`, `old ${i}`)
+  for (let i = 0; i < 14; i++) store.seed(live, `assets/chunk${i}-B${String(i).padStart(2, '0')}x9kq_.js`, `old ${i}`)
   const lines = []
   const r = await publishLive({ store, site, repo, commit, distributionId: 'E1ABCDEF2GHIJ', log: (l) => lines.push(l) })
   assert.equal(r.deletes, 14)

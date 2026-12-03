@@ -107,7 +107,7 @@ test('publishing deletes only inside the site folder, and refuses a mass delete'
 test('publishing replaces re-chunked hashed bundles without counting them, and logs what it left out', async () => {
   const store = memoryStore()
   // A bundler update re-chunked: 14 hashed chunks the build no longer has, beside the pages it keeps.
-  for (let i = 0; i < 14; i++) store.seed(PREVIEW_BUCKET, `sites/${site}/assets/chunk${i}-B${i}x9kq_Z.js`, `old ${i}`)
+  for (let i = 0; i < 14; i++) store.seed(PREVIEW_BUCKET, `sites/${site}/assets/chunk${i}-B${String(i).padStart(2, '0')}x9kq_.js`, `old ${i}`)
   for (const [name, body] of Object.entries(site1)) store.seed(PREVIEW_BUCKET, `sites/${site}/${name}`, body)
   const stored = await storeBuild({ store, buildDir: await build({ ...site1, 'assets/merged-DdKRjIu7.js': 'merged' }), ...common })
 
