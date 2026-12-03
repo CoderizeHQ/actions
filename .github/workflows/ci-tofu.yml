@@ -87,7 +87,7 @@ jobs:
         uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           # platform has no package.json to read a pnpm version from.
-          version: 12.22.0
+          version: 12.25.1
           runtime: node@26
           install: false
 
@@ -168,13 +168,13 @@ jobs:
 
       # The plan role in each account, as AWS CLI profiles: the script checks with iam:GetRole that each refused role
       # exists (STS answers AccessDenied for a missing role too).
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
           role-to-assume: arn:aws:iam::798070830797:role/coderizehq-infra-plan
           aws-region: us-east-1
           aws-profile: preview
 
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
           role-to-assume: arn:aws:iam::243891826043:role/coderizehq-infra-plan
           aws-region: us-east-1
@@ -225,13 +225,13 @@ jobs:
 
       # Two named profiles, as in platform's apply.yml: `state` for the backend (the state bucket lets only the live
       # account's plan role read), `account` for the root's own resources.
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
           role-to-assume: arn:aws:iam::243891826043:role/coderizehq-infra-plan
           aws-region: us-east-1
           aws-profile: state
 
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
           role-to-assume: arn:aws:iam::${{ matrix.root.account }}:role/coderizehq-infra-plan
           aws-region: us-east-1
