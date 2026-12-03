@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.15.0](https://github.com/CoderizeHQ/actions/compare/v1.14.1...v1.15.0) (2026-12-03)
+
+
+### Features
+
+* **ci-tofu:** plan the github root with the run's own token, without the read App key ([#73](https://github.com/CoderizeHQ/actions/issues/73)) ([7d78d0a](https://github.com/CoderizeHQ/actions/commit/7d78d0ae889300ee0a14f784f3e5cd0dcc4cc4f8))
+
 ## [1.14.1](https://github.com/CoderizeHQ/actions/compare/v1.14.0...v1.14.1) (2026-12-01)
 
 
