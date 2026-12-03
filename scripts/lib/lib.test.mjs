@@ -39,6 +39,39 @@ test('hashed bundles are cached for a year, everything else for 5 minutes', () =
   assert.equal(cacheControlFor('images/photo.DQ3k2zL8.jpg'), CACHE_SHORT)
 })
 
+test('only a bundler-hashed name is cached immutable: a fixed name a person wrote changes under that name', () => {
+  // All immutable under the old looser rule (any 8+ of [A-Za-z0-9_-] after a - or .), so a changed file under the same
+  // name stayed stale for a year for returning visitors. Now 5 minutes.
+  for (const f of [
+    'assets/hero-1920x1080.jpg',
+    'assets/Newsletter-December.png',
+    'assets/photo-summer2024.jpg',
+    'assets/logo-dark-mode.svg',
+    'assets/icon-maskable-512.png',
+    '_astro/team-photo-2024_Z1abc.webp', // Astro's optimised remote image: named from the URL, not the content
+  ]) {
+    assert.equal(cacheControlFor(f), CACHE_SHORT, f)
+  }
+  for (const f of ['logo-dark.svg', 'assets/logo-dark.svg']) assert.equal(cacheControlFor(f), CACHE_SHORT, f)
+  // Real bundler names stay immutable: Vite/Rolldown, Astro, and Astro's optimised images (a hash, _, a shorthash).
+  for (const f of [
+    'assets/index-DdKRjIu7.js',
+    'assets/tow-B3FIx-3L.png',
+    '_astro/AboutPage.Dx-oGKXF.js',
+    '_astro/icon.6reJa1b9_nw6iD.webp',
+    '_astro/hero.Ab12Cd34_Z1abcd.avif',
+    'assets/index-DdKRjIu7.js.map', // short under the old rule (8 characters before .map); a hashed file's own map
+  ]) {
+    assert.equal(cacheControlFor(f), CACHE_IMMUTABLE, f)
+  }
+})
+
+test('one rule: whatever is cached immutable is what the delete guard leaves out, and nothing else', () => {
+  for (const f of [...sandyLive, ...coderizeDevHashed, ...coderizeDevUnhashed]) {
+    assert.equal(cacheControlFor(f) === CACHE_IMMUTABLE, isContentHashed(f), f)
+  }
+})
+
 test('content types follow the extension', () => {
   assert.equal(contentTypeFor('a/b/index.html'), 'text/html; charset=utf-8')
   assert.equal(contentTypeFor('sitemap-index.xml'), 'application/xml; charset=utf-8')
@@ -185,53 +218,76 @@ test('the mass-delete guard refuses dropping 30% of the pages, whatever hashed c
   assert.equal(deleteGuard({ current: [...pages(50), ...assets], deletes: [...pages(12), ...assets.slice(0, 60)] }).refusal, null)
 })
 
+// Real names from Sandy Streets' (Vite 8) and coderize-dev's (Astro 5) builds.
+const coderizeDevHashed = [
+  'assets/index-DdKRjIu7.js', // Vite/Rolldown, <name>-<hash>
+  'assets/index-DyVD3qka.css',
+  'assets/tow-B3FIx-3L.png', // a dash inside the hash
+  'assets/van-BkUo0nc-.png', // ... or ending it
+  'assets/web-RvJ1Ddb_.js',
+  'assets/fredoka-latin-500-normal-B0JifZgm.woff2', // a dashed name
+  'assets/canvasUtils-96ky4uWT.js',
+  'assets/index-DdKRjIu7.js.map',
+  '_astro/About.CxMefnTp.js', // Astro, <name>.<hash>
+  '_astro/AboutPage.Dx-oGKXF.js',
+  '_astro/analytics.nPoK8yR_.js',
+  '_astro/BrowserMockup.4UHWQOh-.js',
+  '_astro/arrow-up-right.ChoZv8DD.js',
+  // Astro's optimised images: the source's <name>.<hash>, then _ and the transform's shorthash (a leading Z when
+  // negative). The source's hash covers its content, the shorthash the size and format.
+  '_astro/icon.6reJa1b9_nw6iD.webp',
+  '_astro/hero.Ab12Cd34_Z1abcd.avif',
+  '_astro/team.B3x9kq_Z_2dQ7xa.jpg',
+]
+const coderizeDevUnhashed = [
+  'index.html',
+  'about-us.html',
+  'logo-dark.svg',
+  'robots.txt',
+  'sw.js',
+  'icon-maskable-512.png',
+  'blog/ada-title-ii-deadline-extended/index.html',
+  'images/photo.DQ3k2zL8.jpg', // outside _astro/ and assets/
+  '_astro/page.html', // a page always counts
+  'assets/logo-dark.svg',
+  'assets/logo-dark-mode.svg',
+  'assets/photo-summer2024.jpg', // mmer2024 isn't after a - or .
+  'assets/logo-version2.svg', // version2: no capital
+  'assets/badge-v2final.png', // v2final: 7 characters
+  'assets/badge-final-v2.svg',
+  'assets/hero-1920x1080.jpg',
+  'assets/photo-20241201.jpg',
+  'assets/Newsletter-December.png', // a capitalised word
+  'assets/brochure-Ab12Cd34.pdf', // not an asset type a bundler hashes
+  'assets/index-DdKRjIu7', // no extension
+  // Astro's optimised remote and data: images: named from the URL (or its shorthash), not the content.
+  '_astro/team-photo-2024_Z1abc.webp',
+  '_astro/Z2kQ9x_1bC3d.webp',
+  // Not Astro's image form: a script, a source map, no name, a word for a hash.
+  '_astro/icon.6reJa1b9_nw6iD.js',
+  '_astro/icon.6reJa1b9_nw6iD.webp.map',
+  '_astro/.6reJa1b9_nw6iD.webp',
+  '_astro/hero.December_ab12.webp',
+  // Real hashes counted as ordinary files, on the safe side: no capital, a capitalised word.
+  'assets/browserAll-0hm0q9c3.js',
+  '_astro/external-link.ga2vdgt3.js',
+  '_astro/circle-check-big.Dfpkqkaa.js',
+]
+
 test('content-hashed: Vite/Rolldown and Astro bundle names, not names a person wrote', () => {
-  // Real names from Sandy Streets' (Vite 8) and coderize-dev's (Astro 5) builds.
-  const hashed = [
-    'assets/index-DdKRjIu7.js', // Vite/Rolldown, <name>-<hash>
-    'assets/index-DyVD3qka.css',
-    'assets/tow-B3FIx-3L.png', // a dash inside the hash
-    'assets/van-BkUo0nc-.png', // ... or ending it
-    'assets/web-RvJ1Ddb_.js',
-    'assets/fredoka-latin-500-normal-B0JifZgm.woff2', // a dashed name
-    'assets/canvasUtils-96ky4uWT.js',
-    'assets/index-DdKRjIu7.js.map',
-    '_astro/About.CxMefnTp.js', // Astro, <name>.<hash>
-    '_astro/AboutPage.Dx-oGKXF.js',
-    '_astro/analytics.nPoK8yR_.js',
-    '_astro/BrowserMockup.4UHWQOh-.js',
-    '_astro/arrow-up-right.ChoZv8DD.js',
-  ]
-  const unhashed = [
-    'index.html',
-    'about-us.html',
-    'logo-dark.svg',
-    'robots.txt',
-    'sw.js',
-    'icon-maskable-512.png',
-    'blog/ada-title-ii-deadline-extended/index.html',
-    'images/photo.DQ3k2zL8.jpg', // outside _astro/ and assets/
-    '_astro/page.html', // a page always counts
-    'assets/logo-dark.svg',
-    'assets/logo-dark-mode.svg',
-    'assets/photo-summer2024.jpg', // mmer2024 isn't after a - or .
-    'assets/logo-version2.svg', // version2: no capital
-    'assets/badge-v2final.png', // v2final: 7 characters
-    'assets/badge-final-v2.svg',
-    'assets/hero-1920x1080.jpg',
-    'assets/photo-20241201.jpg',
-    'assets/Newsletter-December.png', // a capitalised word
-    'assets/brochure-Ab12Cd34.pdf', // not an asset type a bundler hashes
-    'assets/index-DdKRjIu7', // no extension
-    // Real hashes counted as ordinary files, on the safe side: no capital, a capitalised word, and an Astro optimised
-    // image (<name>.<hash>_<shorter hash>).
-    'assets/browserAll-0hm0q9c3.js',
-    '_astro/external-link.ga2vdgt3.js',
-    '_astro/circle-check-big.Dfpkqkaa.js',
-    '_astro/icon.6reJa1b9_nw6iD.webp',
-  ]
-  for (const f of hashed) assert.equal(isContentHashed(f), true, f)
-  for (const f of unhashed) assert.equal(isContentHashed(f), false, f)
+  const sandyHashed = [...sandyKept, ...sandyFonts, ...sandyGone.filter((f) => f !== 'assets/browserAll-0hm0q9c3.js')]
+  for (const f of [...coderizeDevHashed, ...sandyHashed]) assert.equal(isContentHashed(f), true, f)
+  for (const f of [...coderizeDevUnhashed, ...sandyUnhashed]) assert.equal(isContentHashed(f), false, f)
+})
+
+test("the mass-delete guard: an Astro site re-rendering its optimised images isn't refused for them", () => {
+  // A quality or width change gives every optimised image a new shorthash: 40 go, 40 new ones come, no page goes.
+  const images = Array.from({ length: 40 }, (_, i) => `_astro/photo${i}.B3x9kq_Z_${i}aB.webp`)
+  const r = deleteGuard({ current: [...pages(20), ...images], deletes: images })
+  assert.equal(r.refusal, null)
+  assert.equal(r.summary, 'delete guard: 40 content-hashed files replaced (not counted), 0 of 20 unhashed files deleted')
+  // Its pages still count: dropping 6 of 20 with them is refused.
+  assert.match(deleteGuard({ current: [...pages(20), ...images], deletes: [...pages(6), ...images] }).refusal, /would delete 6 of 20 unhashed files/)
 })
 
 test('OIDC claims must name this workflow, its commit, the repo and the commit', () => {

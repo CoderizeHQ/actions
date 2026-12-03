@@ -172,9 +172,10 @@ export function planSync(build, current) {
 
 // The mass-delete guard: a deploy that would delete more than this share of what's there is refused. A broken build
 // that outputs one page must not empty a site. Small deletions (DELETE_FLOOR or fewer files in all, hashed or not)
-// always pass, so a small site can still lose a page. Content-hashed bundle files (isContentHashed:
-// assets/index-BX12ab3d.js, _astro/Foo.B3x9kq_Z.js) are left out of the share: a bundler update that re-chunks drops a
-// dozen of them and writes new ones under new names, and nothing a visitor loads by a fixed URL is lost. Above the floor,
+// always pass, so a small site can still lose a page. Content-hashed files (isContentHashed, the same rule that caches
+// them for a year: assets/index-BX12ab3d.js, _astro/Foo.B3x9kq_Z.js, _astro/icon.6reJa1b9_nw6iD.webp) are left out of
+// the share: a bundler update that re-chunks, or a change to image settings, drops a dozen of them and writes new ones
+// under new names, and nothing a visitor loads by a fixed URL is lost. Above the floor,
 // the share is unhashed files deleted / unhashed files there now, however few those are, so a broken build that keeps
 // only index.html of a small app's 9 unhashed files is refused for its 8, though 8 alone is under the floor. A publish
 // above the floor on a site with no unhashed files at all is refused too: there is nothing to check it against.

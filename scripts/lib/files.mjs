@@ -5,37 +5,49 @@ import { createHash } from 'node:crypto'
 import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 
-// Hashed bundles never change under the same name, so browsers may keep them for a year. Everything else (pages,
-// robots.txt, the sitemap, unhashed images in public/) can change at any deploy, so 5 minutes.
+// A content-hashed file (isContentHashed) never changes under the same name, so browsers may keep it for a year.
+// Everything else (pages, robots.txt, the sitemap, images in public/, and any file in _astro/ or assets/ whose name
+// isn't a bundler's hash) can change at any deploy under the same name, so 5 minutes.
 export const CACHE_IMMUTABLE = 'public, max-age=31536000, immutable'
 export const CACHE_SHORT = 'public, max-age=300'
 
-// Astro puts its hashed output in _astro/; Vite in assets/ with a -<hash> suffix. A file elsewhere counts as hashed
-// only when its name carries an 8+ character hash before the extension, as both bundlers write them.
+// Astro puts its hashed output in _astro/; Vite in assets/.
 const HASHED_DIRS = /^(_astro|assets)\//
-const HASHED_NAME = /[.-][A-Za-z0-9_-]{8,}\.(js|mjs|css|woff2?|ttf|otf|svg|png|jpe?g|gif|webp|avif|ico|wasm|map)$/
 
-// The asset types a bundler writes with a hash in the name, as HASHED_NAME lists them (a source map after a hashed
-// script or stylesheet: index-BX12ab3d.js.map).
+// The asset types a bundler writes with a hash in the name (a source map after a hashed script or stylesheet:
+// index-BX12ab3d.js.map).
 const HASHED_EXT = /\.(js|mjs|css|woff2?|ttf|otf|svg|png|jpe?g|gif|webp|avif|ico|wasm)(\.map)?$/
+
+// The formats Astro's image service writes an optimised image in.
+const IMAGE_EXT = /^\.(webp|avif|png|jpe?g|gif|svg)$/
+
+// Astro's optimised image: the source image's own name and hash (icon.6reJa1b9), then _ and the shorthash of the
+// transform (nw6iD: 1 to 6 of [0-9a-zA-Y], a leading Z when negative), as astro/assets/utils/hash.js propsToFilename
+// writes it. The source's hash covers its content and the shorthash the width, format and quality, so the name changes
+// whenever the output can. A remote or data: image has no .<hash> before the _ (its name comes from the URL), so it
+// doesn't match: its content can change under the same URL.
+const ASTRO_IMAGE = /\.([A-Za-z0-9_-]{8})_[A-Za-z0-9]{1,7}$/
 
 /**
  * Whether a name segment is a bundler's content hash as Vite/Rolldown and Astro write it by default: exactly 8 of
  * [A-Za-z0-9_-] (BX12ab3d, B3FIx-3L, nPoK8yR_), with a capital, and not a capitalised word (December). So summer2024,
  * version2 and v2final are not hashes. A real hash with no capital (about 1.5% of them: browserAll-0hm0q9c3.js) or one
- * that reads as a capitalised word (Dfpkqkaa) is counted as an ordinary file, which errs towards refusing, never
- * towards deleting.
+ * that reads as a capitalised word (Dfpkqkaa) is counted as an ordinary file, which errs towards a short cache and
+ * towards the delete guard refusing, never towards a stale year-long cache or a missed deletion.
  */
 export function isHashSegment(s) {
   return /^[A-Za-z0-9_-]{8}$/.test(s) && /[A-Z]/.test(s) && !/^[A-Z][a-z]+$/.test(s)
 }
 
 /**
- * Whether a build file is a content-hashed bundle file: in _astro/ or assets/ at the build root, not a page, an asset
- * type, and a name ending -<hash>.<ext> (Vite/Rolldown: assets/index-BX12ab3d.js) or .<hash>.<ext> (Astro:
- * _astro/Foo.B3x9kq_Z.js), the hash being its last 8 characters before the extension and passing isHashSegment. Such a
- * file is only ever replaced by a new build under a new name, so the mass-delete guard leaves it out of its count.
- * Astro's optimised images (_astro/icon.6reJa1b9_nw6iD.webp: a hash, then _ and a shorter one) don't match, so count.
+ * Whether a build file is content-hashed: in _astro/ or assets/ at the build root, not a page, an asset type, and a
+ * name ending
+ * - -<hash>.<ext> (Vite/Rolldown: assets/index-BX12ab3d.js) or .<hash>.<ext> (Astro: _astro/Foo.B3x9kq_Z.js), the
+ *   hash being its last 8 characters before the extension;
+ * - or, for an image, .<hash>_<shorthash>.<ext> (Astro's optimised images: _astro/icon.6reJa1b9_nw6iD.webp);
+ * the 8-character hash passing isHashSegment. Such a file is only ever replaced by a new build under a new name. The
+ * one rule for both uses: cacheControlFor caches it for a year, immutable, and the mass-delete guard (build.mjs
+ * deleteGuard) leaves it out of its count. Anything else is an ordinary file for both.
  * @param {string} file a path relative to the build root, forward slashes
  */
 export function isContentHashed(file) {
@@ -43,17 +55,17 @@ export function isContentHashed(file) {
   const name = file.split('/').at(-1)
   const ext = name.match(HASHED_EXT)
   if (!ext) return false
-  // <name><- or .><8-character hash>, with a name of at least one character.
   const stem = name.slice(0, -ext[0].length)
-  return stem.length >= 10 && (stem.at(-9) === '-' || stem.at(-9) === '.') && isHashSegment(stem.slice(-8))
+  // <name><- or .><8-character hash>, with a name of at least one character.
+  if (stem.length >= 10 && (stem.at(-9) === '-' || stem.at(-9) === '.') && isHashSegment(stem.slice(-8))) return true
+  // <name>.<8-character hash>_<shorthash>, an optimised image (no source map), with a name of at least one character.
+  const image = IMAGE_EXT.test(ext[0]) && stem.match(ASTRO_IMAGE)
+  return Boolean(image) && image.index >= 1 && isHashSegment(image[1])
 }
 
 /** @param {string} file a path relative to the build root, forward slashes */
 export function cacheControlFor(file) {
-  if (file.endsWith('.html')) return CACHE_SHORT
-  const name = file.split('/').at(-1)
-  if (HASHED_DIRS.test(file) && HASHED_NAME.test(name)) return CACHE_IMMUTABLE
-  return CACHE_SHORT
+  return isContentHashed(file) ? CACHE_IMMUTABLE : CACHE_SHORT
 }
 
 const TYPES = {

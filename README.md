@@ -161,25 +161,43 @@ so its PRs run on GitHub-hosted runners and exercise the fallback end to end:
      there) is reused, not an error;
    - writes `_builds/<site>/<commit>/manifest.json` last (the contract's format, with `workflow_sha` from the job's OIDC
      token), then checks every stored file against it;
-   - if the commit is still main's head, copies the stored build into `sites/<site>/` server-side, with Cache-Control
-     by file type (a year, immutable, for hashed bundles in `_astro/` and `assets/`; 5 minutes for everything else),
-     deletes what the build no longer has inside `sites/<site>/` only, behind the mass-delete guard (below);
+   - if the commit is still main's head, copies the stored build into `sites/<site>/` server-side, keeping each file's
+     Cache-Control (below), deletes what the build no longer has inside `sites/<site>/` only, behind the mass-delete
+     guard (below);
    - invalidates `/sites/<site>/*` on the preview distribution only when something changed, and waits for it.
 3. `notify` (only when `build` or `deploy` failed): emails ops@coderize.dev (see Notifications).
 
+**Content-hashed files** (`isContentHashed` in `scripts/lib/files.mjs`) are the one rule behind both the cache headers
+and the mass-delete guard, so the two can't disagree. A file is content-hashed when it is in `assets/` or `_astro/` at
+the build root, is not a page, is an asset type (scripts, styles, fonts, images, wasm, and their source maps), and its
+name ends:
+
+- `-<hash>.<ext>` (Vite and Rolldown: `assets/index-BX12ab3d.js`, `assets/tow-B3FIx-3L.png`) or `.<hash>.<ext>` (Astro:
+  `_astro/Foo.B3x9kq_Z.js`);
+- or, for an image, `.<hash>_<shorthash>.<ext>`: Astro's optimised images (`_astro/icon.6reJa1b9_nw6iD.webp`), the
+  source image's own hash, then the hash of the size, format and quality, so the name changes whenever the output can;
+
+the hash being exactly 8 of `[A-Za-z0-9_-]`, with a capital, and not a capitalised word: what both bundlers write by
+default. So `about-us.html`, `logo-dark.svg`, `assets/hero-1920x1080.jpg`, `assets/photo-summer2024.jpg`,
+`assets/logo-version2.svg`, `assets/badge-v2final.png` and `assets/Newsletter-December.png` are not, and neither is an
+Astro optimised remote image (`_astro/team-photo-2024_Z1abc.webp`: its name comes from the URL, whose content can
+change). Nor are the few real hashes with no capital (`assets/browserAll-0hm0q9c3.js`) or that read as a word
+(`Dfpkqkaa`): that errs towards a short cache and a stricter guard, never towards a stale one.
+
+**Cache-Control** is set when deploy-preview stores the build, and every publish (preview and release) copies it as
+stored: a year, immutable (`public, max-age=31536000, immutable`), for content-hashed files, which a new build only ever
+replaces under a new name; 5 minutes (`public, max-age=300`) for everything else, which can change under the same name
+at any deploy. Up to 1.15.1 the cache used a looser rule (any 8 or more of `[A-Za-z0-9_-]` after a `-` or `.`), which
+also cached `assets/hero-1920x1080.jpg` and `assets/Newsletter-December.png` for a year: a returning visitor kept the old
+one when it changed under the same name. An object a publish doesn't copy (its content unchanged) keeps the header it
+was published with until it next changes.
+
 **The mass-delete guard** (`deleteGuard` in `scripts/lib/build.mjs`; deploy-preview's publish and release's publish
-both use it) stops a broken build from emptying a site. Content-hashed bundle files are left out of its share: a bundler
-update that re-chunks (vite 8.3.8 to 8.4.0 merged Sandy Streets' pixi chunks into new ones) drops them and writes new
-ones under new names, and nothing a visitor loads by a fixed URL goes. A file is content-hashed (`isContentHashed` in
-`scripts/lib/files.mjs`) when it is in `assets/` or `_astro/` at the build root, is not a page, is an asset type
-(scripts, styles, fonts, images, wasm, and their source maps), and its name ends `-<hash>.<ext>` (Vite and Rolldown:
-`assets/index-BX12ab3d.js`, `assets/tow-B3FIx-3L.png`) or `.<hash>.<ext>` (Astro: `_astro/Foo.B3x9kq_Z.js`), the hash
-being exactly 8 of `[A-Za-z0-9_-]`, with a capital, and not a capitalised word: what both write by default. So
-`about-us.html`, `logo-dark.svg`, `assets/photo-summer2024.jpg`, `assets/logo-version2.svg`,
-`assets/badge-v2final.png` and `assets/Newsletter-December.png` all count. So do the few real hashes with no capital
-(`assets/browserAll-0hm0q9c3.js`) and Astro's optimised images (`_astro/icon.6reJa1b9_nw6iD.webp`, a hash and a shorter
-one), which only makes the guard stricter. With every other file counted, the publish is refused when more than 10
-files would be deleted in all (hashed or not) and:
+both use it) stops a broken build from emptying a site. Content-hashed files are left out of its share: a bundler
+update that re-chunks (vite 8.3.8 to 8.4.0 merged Sandy Streets' pixi chunks into new ones), or a change to image
+settings that re-renders Astro's optimised images, drops them and writes new ones under new names, and nothing a
+visitor loads by a fixed URL goes. With every other file counted, the publish is refused when more than 10 files would
+be deleted in all (hashed or not) and:
 
 - the counted files deleted are more than `max-delete-share` (25%) of the counted files there now, however few those
   are: a broken build of a small app that keeps only `index.html` is refused, and so is a wrong build folder, where
