@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.15.1](https://github.com/CoderizeHQ/actions/compare/v1.15.0...v1.15.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* leave content-hashed assets out of the publish delete guard's share ([#75](https://github.com/CoderizeHQ/actions/issues/75)) ([104b430](https://github.com/CoderizeHQ/actions/commit/104b430e4f8ba0381671b429bf3f68445a54d95c))
+
 ## [1.15.0](https://github.com/CoderizeHQ/actions/compare/v1.14.1...v1.15.0) (2026-12-03)
 
 
