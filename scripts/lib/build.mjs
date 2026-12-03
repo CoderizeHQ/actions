@@ -1,6 +1,8 @@
 // The stored build and its manifest (platform's site contract), and the plan for syncing a folder to match a build.
 // Pure functions only; deployPreview.mjs and release.mjs do the S3 calls.
 
+import { isContentHashed } from './files.mjs'
+
 export const PREVIEW_ACCOUNT = '798070830797'
 export const LIVE_ACCOUNT = '243891826043'
 // The Government account (platform aws/government): government sites' stored builds and live hosting, every bucket
@@ -169,18 +171,36 @@ export function planSync(build, current) {
 }
 
 // The mass-delete guard: a deploy that would delete more than this share of what's there is refused. A broken build
-// that outputs one page must not empty a site. Small deletions always pass, so a small site can still lose a page.
+// that outputs one page must not empty a site. Small deletions (DELETE_FLOOR or fewer files in all, hashed or not)
+// always pass, so a small site can still lose a page. Content-hashed bundle files (isContentHashed:
+// assets/index-BX12ab3d.js, _astro/Foo.B3x9kq_Z.js) are left out of the share: a bundler update that re-chunks drops a
+// dozen of them and writes new ones under new names, and nothing a visitor loads by a fixed URL is lost. Above the floor,
+// the share is unhashed files deleted / unhashed files there now, however few those are, so a broken build that keeps
+// only index.html of a small app's 9 unhashed files is refused for its 8, though 8 alone is under the floor. A publish
+// above the floor on a site with no unhashed files at all is refused too: there is nothing to check it against.
 export const DEFAULT_MAX_DELETE_SHARE = 0.25
 export const DELETE_FLOOR = 10
 
-/** @returns {string | null} the reason to refuse, or null */
+/**
+ * @param {{ current: string[], deletes: string[], maxShare?: number }} plan the keys there now and the keys to delete
+ * @returns {{ refusal: string | null, summary: string }} the reason to refuse (or null), and a line for the log
+ */
 export function deleteGuard({ current, deletes, maxShare = DEFAULT_MAX_DELETE_SHARE }) {
-  if (!(maxShare >= 0 && maxShare <= 1)) return `max-delete-share must be between 0 and 1 (got ${maxShare})`
-  if (deletes <= DELETE_FLOOR || deletes <= current * maxShare) return null
-  return (
-    `would delete ${deletes} of ${current} files (more than ${Math.round(maxShare * 100)}%); refusing. ` +
-    "If that's intended, raise max-delete-share in the site's workflow for one run"
-  )
+  const hashed = deletes.filter(isContentHashed).length
+  const gone = deletes.length - hashed
+  const there = current.filter((key) => !isContentHashed(key)).length
+  const summary = `delete guard: ${hashed} content-hashed files replaced (not counted), ${gone} of ${there} unhashed files deleted`
+  if (!(maxShare >= 0 && maxShare <= 1)) return { refusal: `max-delete-share must be between 0 and 1 (got ${maxShare})`, summary }
+  if (deletes.length <= DELETE_FLOOR || maxShare === 1) return { refusal: null, summary }
+  const besides = hashed ? `, besides ${hashed} content-hashed files replaced` : ''
+  let what = null
+  if (there === 0) what = 'the site has no unhashed files (no pages) to check the deletions against'
+  else if (gone > there * maxShare) {
+    const none = gone === there ? ", leaving none of the site's pages" : ''
+    what = `would delete ${gone} of ${there} unhashed files (more than ${Math.round(maxShare * 100)}%)${none}`
+  }
+  if (!what) return { refusal: null, summary }
+  return { refusal: `${what}${besides}; refusing. If that's intended, raise max-delete-share in the site's workflow for one run`, summary }
 }
 
 // Never delete (a government site, platform's `"government": true` records in the Government account): its releases

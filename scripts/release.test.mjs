@@ -155,7 +155,18 @@ test('publish: a mass delete on live is refused', async () => {
   const store = memoryStore()
   storedBuild(store)
   for (let i = 0; i < 50; i++) store.seed(live, `page-${i}/index.html`, `p${i}`)
-  await assert.rejects(publishLive({ store, site, repo, commit, distributionId: 'E1ABCDEF2GHIJ', ...quiet }), /would delete 50 of 50/)
+  await assert.rejects(publishLive({ store, site, repo, commit, distributionId: 'E1ABCDEF2GHIJ', ...quiet }), /would delete 50 of 50 unhashed files/)
+})
+
+test('publish: re-chunked hashed bundles on live are replaced without counting against the guard', async () => {
+  const store = memoryStore()
+  storedBuild(store, { ...files, 'assets/merged-DdKRjIu7.js': 'merged' })
+  for (const [name, body] of Object.entries(files)) store.seed(live, name, body)
+  for (let i = 0; i < 14; i++) store.seed(live, `assets/chunk${i}-B${String(i).padStart(2, '0')}x9kq_.js`, `old ${i}`)
+  const lines = []
+  const r = await publishLive({ store, site, repo, commit, distributionId: 'E1ABCDEF2GHIJ', log: (l) => lines.push(l) })
+  assert.equal(r.deletes, 14)
+  assert.ok(lines.includes('delete guard: 14 content-hashed files replaced (not counted), 0 of 4 unhashed files deleted'), lines.join('\n'))
 })
 
 test('robots.txt that blocks everything or names no sitemap is a problem', () => {

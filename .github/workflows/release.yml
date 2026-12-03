@@ -51,7 +51,7 @@ on:
         type: string
         required: true
       max-delete-share:
-        description: Refuse a publish that deletes more than this share of live's files (0 to 1)
+        description: Refuse a publish that deletes more than this share of live's files, content-hashed bundle files in assets/ and _astro/ not counted (0 to 1; README, the mass-delete guard)
         type: string
         default: '0.25'
       deployment:
