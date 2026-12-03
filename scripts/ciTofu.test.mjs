@@ -119,7 +119,7 @@ const planRoot = (tf, { state = [], appToken = '', offline = false } = {}) => {
     })
     assert.equal(need.status, 0, need.stderr)
     const needs = readFileSync(path.join(dir, 'output.txt'), 'utf8').trim()
-    // RUN_TOKEN: ${{ steps.run-token.outputs.needs == 'true' && github.token || '' }}
+    // RUN_TOKEN: ${{ matrix.root.offline != true && steps.run-token.outputs.needs == 'true' && github.token || '' }}
     const r = spawnSync('bash', ['-c', planScript], {
       cwd: root,
       env: {
@@ -129,7 +129,7 @@ const planRoot = (tf, { state = [], appToken = '', offline = false } = {}) => {
         RUNNER_TEMP: slash(dir),
         CLOUDFLARE_API_TOKEN: '',
         GITHUB_TOKEN: appToken,
-        RUN_TOKEN: needs === 'needs=true' ? 'run-token' : '',
+        RUN_TOKEN: !offline && needs === 'needs=true' ? 'run-token' : '',
       },
       encoding: 'utf8',
     })
@@ -155,7 +155,7 @@ test("without the read App, the github root is planned against its applied state
   assert.equal(r.result.status, 'planned')
   assert.equal(
     r.result.note,
-    "against the last applied state; live GitHub settings aren't read; planned with the run's own token, not the read App",
+    "against the last applied state; live GitHub settings aren't read; planned with the run's own token, not the read App, so a change to a resource's repository shows as a replace even where it would be an in-place update",
   )
 })
 
@@ -183,7 +183,8 @@ test("a for_each import counts as done once any instance of its resource is in t
   const tf = `${github}\nimport {\n  for_each = local.repos\n  to       = github_repository.adopted[each.key]\n  id       = each.value\n}\n`
   const done = planRoot(tf, { state: ['github_repository.adopted["a"]'] })
   assert.equal(done.result.status, 'planned', done.out)
-  const pending = planRoot(tf, { state: ['github_repository.adopted_other["a"]', 'github_repository.protected["platform"]'] })
+  // Neither a like-named resource nor one of the same name inside a module counts.
+  const pending = planRoot(tf, { state: ['github_repository.adopted_other["a"]', 'module.m.github_repository.adopted["a"]'] })
   assert.equal(pending.result.status, 'skipped', pending.out)
   assert.match(pending.result.reason, /^imports github_repository\.adopted\[each\.key\], which only the read App could read/)
 })
@@ -214,7 +215,12 @@ test("a root without the github provider never has the run's token in its plan s
 })
 
 test("the run's token reaches only the github root's plan step, and can read contents and write nothing", () => {
-  assert.match(planStep, /\n {10}RUN_TOKEN: \$\{\{ steps\.run-token\.outputs\.needs == 'true' && github\.token \|\| '' \}\}\n/)
+  assert.match(
+    planStep,
+    /\n {10}RUN_TOKEN: \$\{\{ matrix\.root\.offline != true && steps\.run-token\.outputs\.needs == 'true' && github\.token \|\| '' \}\}\n/,
+  )
+  // The step that decides reads OFFLINE from the job's env, which both steps share.
+  assert.match(plan, /\n {4}env:\n(?: {6}.*\n)*? {6}OFFLINE: \$\{\{ matrix\.root\.offline == true \}\}\n/)
   assert.equal(plan.match(/github\.token/g).length, 1, 'the plan job names the run token there alone')
   // The job's own permissions, whatever the caller grants: contents read, and the OIDC token for AWS.
   const perms = /\n {4}permissions:\n((?: {6}[\w-]+: \w+\n)+)/.exec(plan)

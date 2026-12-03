@@ -288,7 +288,8 @@ jobs:
           # it starts and reads nothing else, except where the PR changes a resource's `repository` (a rename): the
           # provider then asks for that repo, can't see it, and the plan shows a replace where the App's showed an
           # update. An import not yet in the state is skipped below.
-          RUN_TOKEN: ${{ steps.run-token.outputs.needs == 'true' && github.token || '' }}
+          # The offline test is repeated here (OFFLINE is the job's env) so the expression alone keeps it from them.
+          RUN_TOKEN: ${{ matrix.root.offline != true && steps.run-token.outputs.needs == 'true' && github.token || '' }}
         run: |
           skip() {
             jq -n --arg root "$ROOT" --arg reason "$1" '{root: $root, status: "skipped", reason: $reason}' > "$RESULT_DIR/result.json"
@@ -332,7 +333,7 @@ jobs:
             if [ -z "$GITHUB_TOKEN" ]; then
               without_read_app=true
               export GITHUB_TOKEN="$RUN_TOKEN"
-              note="$note; planned with the run's own token, not the read App"
+              note="$note; planned with the run's own token, not the read App, so a change to a resource's repository shows as a replace even where it would be an in-place update"
             fi
           fi
           set +e
@@ -351,7 +352,7 @@ jobs:
                 # A for_each import's `to` (x[each.key]) names no one address: it counts as done once any instance of
                 # its resource is in the state.
                 if [[ "$to" == *"[each."* ]]; then
-                  grep -qF -- "${to%%\[*}[" <<<"$state" || echo "$to"
+                  awk -v b="${to%%\[*}[" 'index($0, b) == 1 { f = 1 } END { exit !f }' <<<"$state" || echo "$to"
                 else
                   grep -qxF -- "$to" <<<"$state" || echo "$to"
                 fi
