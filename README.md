@@ -163,10 +163,31 @@ so its PRs run on GitHub-hosted runners and exercise the fallback end to end:
      token), then checks every stored file against it;
    - if the commit is still main's head, copies the stored build into `sites/<site>/` server-side, with Cache-Control
      by file type (a year, immutable, for hashed bundles in `_astro/` and `assets/`; 5 minutes for everything else),
-     deletes what the build no longer has inside `sites/<site>/` only, and refuses to delete more than
-     `max-delete-share` of the files (deleting 10 or fewer always passes);
+     deletes what the build no longer has inside `sites/<site>/` only, behind the mass-delete guard (below);
    - invalidates `/sites/<site>/*` on the preview distribution only when something changed, and waits for it.
 3. `notify` (only when `build` or `deploy` failed): emails ops@coderize.dev (see Notifications).
+
+**The mass-delete guard** (`deleteGuard` in `scripts/lib/build.mjs`; deploy-preview's publish and release's publish
+both use it) stops a broken build from emptying a site. Content-hashed bundle files are left out of its count: a bundler
+update that re-chunks (vite 8.3.8 to 8.4.0 merged Sandy Streets' 14 pixi chunks into new ones) drops them and writes
+new ones under new names, and nothing a visitor loads by a fixed URL goes. A file is content-hashed (`isContentHashed`
+in `scripts/lib/files.mjs`) when it is in `assets/` or `_astro/` at the build root, is not a page, is an asset type
+(scripts, styles, fonts, images, wasm, and their source maps), and its name ends `-<hash>.<ext>` (Vite and Rolldown:
+`assets/index-BX12ab3d.js`, `assets/tow-B3FIx-3L.png`) or `.<hash>.<ext>` (Astro: `_astro/Foo.B3x9kq_Z.js`,
+`_astro/hero.Ab12Cd34_Z1abcd.webp`), the hash being 8 or more of `[A-Za-z0-9_-]` with a capital or a digit and not
+a word, a date or a size. So `about-us.html`, `logo-dark.svg`, `assets/logo-dark-mode.svg`,
+`assets/hero-1920x1080.jpg` and `assets/Newsletter-December.png` all count. Everything else counts, and the publish
+is refused when:
+
+- more than 10 counted files would be deleted and they are more than `max-delete-share` (25%) of the counted files
+  there now; 10 or fewer always pass, as do hashed files however many;
+- more than 10 files would be deleted in all and none of the counted files there now would be left (a wrong build
+  folder: every page goes, however few), or there are no counted files there at all. Only `max-delete-share: 1`
+  passes this one.
+
+Hashed files the build no longer has are deleted as before. The log says what it counted:
+`delete guard: 14 content-hashed files replaced (not counted), 0 of 9 unhashed files deleted`, and a refusal names both
+numbers. If a large deletion is intended, raise `max-delete-share` in the site's workflow for one run.
 
 With `rebuild-commit` (a content rebuild, below), `build` first checks the run is the `content-rebuild` dispatch on main
 and the input a 40-character SHA, then checks out and builds that commit instead of the run's; `deploy` stores it at
@@ -248,7 +269,7 @@ step repeats it, and a test keeps the two the same.
 | the preview | `https://<site>.preview.coderize.dev`, copied from the stored build | the same, copied across accounts from the government bucket |
 | release's role | `arn:aws:iam::243891826043:role/coderizehq-live-publish-<site>` | `arn:aws:iam::355600359887:role/coderizehq-live-publish-<site>` |
 | release copies from / into | the preview account's builds / `coderizehq-live-<site>` | the government builds / `coderizehq-live-<site>` in 355600359887 (Object-Locked) |
-| what the build no longer has | deleted, refusing a drop of more than `max-delete-share` (25%) | **never deleted** (below); `max-delete-share` has nothing to guard |
+| what the build no longer has | deleted, refusing a drop of more than `max-delete-share` (25%) of the files without a content hash (the mass-delete guard, deploy-preview above) | **never deleted** (below); `max-delete-share` has nothing to guard |
 | the deployment record's payload | as before | adds `"account": "government"` |
 
 **Never delete.** A government release deletes nothing from live:

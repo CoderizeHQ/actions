@@ -121,8 +121,9 @@ export async function publishPreview({ store, site, commit, files, builds = PREV
   const prefix = previewPrefix(site)
   const current = (await store.list(PREVIEW_BUCKET, prefix)).map((c) => ({ key: c.key, etag: plainEtag(c.etag) }))
   const plan = planSync(files, current)
-  const refusal = deleteGuard({ current: current.length, deletes: plan.deletes.length, maxShare })
-  if (refusal) throw new Error(refusal)
+  const guard = deleteGuard({ current: current.map((c) => c.key), deletes: plan.deletes, maxShare })
+  if (guard.refusal) throw new Error(guard.refusal)
+  if (plan.deletes.length) log(guard.summary)
 
   // New files first and deletes last, so the preview never links to something already gone.
   await pool(plan.copies, PARALLEL, (file) => store.copy(builds, storedKey(site, commit, file), PREVIEW_BUCKET, `${prefix}${file}`))

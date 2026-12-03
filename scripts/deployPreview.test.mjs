@@ -104,6 +104,21 @@ test('publishing deletes only inside the site folder, and refuses a mass delete'
   assert.ok(await store.get(PREVIEW_BUCKET, 'sites/other-com/index.html'), "another site's preview is untouched")
 })
 
+test('publishing replaces re-chunked hashed bundles without counting them, and logs what it left out', async () => {
+  const store = memoryStore()
+  // A bundler update re-chunked: 14 hashed chunks the build no longer has, beside the pages it keeps.
+  for (let i = 0; i < 14; i++) store.seed(PREVIEW_BUCKET, `sites/${site}/assets/chunk${i}-B${i}x9kq_Z.js`, `old ${i}`)
+  for (const [name, body] of Object.entries(site1)) store.seed(PREVIEW_BUCKET, `sites/${site}/${name}`, body)
+  const stored = await storeBuild({ store, buildDir: await build({ ...site1, 'assets/merged-DdKRjIu7.js': 'merged' }), ...common })
+
+  const lines = []
+  const result = await publishPreview({ store, site, commit, files: stored.files, log: (l) => lines.push(l) })
+  assert.equal(result.deletes, 14)
+  assert.ok(lines.includes('delete guard: 14 content-hashed files replaced (not counted), 0 of 3 unhashed files deleted'), lines.join('\n'))
+  const preview = await store.list(PREVIEW_BUCKET, `sites/${site}/`)
+  assert.deepEqual(preview.map((o) => o.key).sort(), [...Object.keys(site1), 'assets/merged-DdKRjIu7.js'].sort())
+})
+
 test("a content rebuild is stored write-once in its run's own folder, beside the commit's first build, which it never touches", async () => {
   const store = memoryStore()
   const first = await build(site1)

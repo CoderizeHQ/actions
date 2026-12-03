@@ -49,7 +49,7 @@ on:
         type: string
         default: ''
       max-delete-share:
-        description: Refuse a publish that deletes more than this share of the preview's files (0 to 1)
+        description: Refuse a publish that deletes more than this share of the preview's files, content-hashed bundle files in assets/ and _astro/ not counted (0 to 1; README, the mass-delete guard)
         type: string
         default: '0.25'
       rebuild-commit:

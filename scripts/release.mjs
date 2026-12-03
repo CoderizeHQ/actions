@@ -304,8 +304,9 @@ export async function publishLive({ store, site, repo, commit, rebuild = null, a
       log(`never delete: ${dropped.length} on live but not in the build stay (${never.redirected.length} redirected pages, ${dropped.length - never.redirected.length} files)`)
     }
   } else {
-    const refusal = deleteGuard({ current: current.length, deletes: plan.deletes.length, maxShare })
-    if (refusal) throw new Error(refusal)
+    const guard = deleteGuard({ current: current.map((c) => c.key), deletes: plan.deletes, maxShare })
+    if (guard.refusal) throw new Error(guard.refusal)
+    if (plan.deletes.length) log(guard.summary)
   }
 
   // A locked bucket's writes carry a checksum: copies into one ask S3 for the copy's SHA-256.

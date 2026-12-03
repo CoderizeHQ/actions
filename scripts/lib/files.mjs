@@ -15,6 +15,46 @@ export const CACHE_SHORT = 'public, max-age=300'
 const HASHED_DIRS = /^(_astro|assets)\//
 const HASHED_NAME = /[.-][A-Za-z0-9_-]{8,}\.(js|mjs|css|woff2?|ttf|otf|svg|png|jpe?g|gif|webp|avif|ico|wasm|map)$/
 
+// The asset types a bundler writes with a hash in the name, as HASHED_NAME lists them (a source map after a hashed
+// script or stylesheet: index-BX12ab3d.js.map).
+const HASHED_EXT = /\.(js|mjs|css|woff2?|ttf|otf|svg|png|jpe?g|gif|webp|avif|ico|wasm)(\.map)?$/
+
+/**
+ * Whether a bundler's content hash is in this name segment: 8 or more of [A-Za-z0-9_-] as Vite/Rolldown and Astro write
+ * them (BX12ab3d, B3FIx-3L, nPoK8yR_), not a word a person wrote. A hash nearly always has a capital or a digit, so a
+ * segment without one (dark-mode, december), one with no letter (20241201), a dashed one without a capital (final-v2,
+ * print-2024), a capitalised word (December) or a size (1920x1080) is not one. The odd real hash that reads like a
+ * word is counted as an ordinary file, which errs towards refusing, never towards deleting.
+ */
+export function isHashSegment(s) {
+  if (!/^[A-Za-z0-9_-]{8,}$/.test(s)) return false
+  if (!/[A-Za-z]/.test(s) || !/[A-Z0-9]/.test(s)) return false
+  if (s.includes('-') && !/[A-Z]/.test(s)) return false
+  return !/^[A-Z][a-z]+$/.test(s) && !/^\d+x\d+$/.test(s)
+}
+
+/**
+ * Whether a build file is a content-hashed bundle file: in _astro/ or assets/ at the build root, not a page, an asset
+ * type, and a name of the form <name>-<hash>.<ext> (Vite/Rolldown: assets/index-BX12ab3d.js) or <name>.<hash>.<ext>
+ * (Astro: _astro/Foo.B3x9kq_Z.js, _astro/hero.Ab12Cd34_Z1abcd.webp). The hash is the shortest part after a - or . that
+ * is 8 or more characters long, so logo-dark-mode.svg is tested as dark-mode, and must pass isHashSegment. Such a file
+ * is only ever replaced by a new build under a new name, so the mass-delete guard leaves it out of its count.
+ * @param {string} file a path relative to the build root, forward slashes
+ */
+export function isContentHashed(file) {
+  if (!HASHED_DIRS.test(file) || /\.html?$/i.test(file)) return false
+  const name = file.split('/').at(-1)
+  const ext = name.match(HASHED_EXT)
+  if (!ext) return false
+  const stem = name.slice(0, -ext[0].length)
+  for (let i = stem.length - 1; i > 0; i--) {
+    if (stem[i] !== '-' && stem[i] !== '.') continue
+    const hash = stem.slice(i + 1)
+    if (hash.length >= 8) return isHashSegment(hash)
+  }
+  return false
+}
+
 /** @param {string} file a path relative to the build root, forward slashes */
 export function cacheControlFor(file) {
   if (file.endsWith('.html')) return CACHE_SHORT
