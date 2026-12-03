@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { test } from 'node:test'
 
 // ci-tofu.yml's plan parallelism: aws/live's PR plan runs 30 at a time, as its apply.yml plan does (platform #375),
@@ -73,4 +75,161 @@ test('a set but bad parallelism fails the plan instead of quietly running at 10'
     assert.match(r.stdout, /::error::aws\/live: parallelism must be a whole number from 1 to 50/)
     assert.doesNotMatch(r.stdout, /parallelism=/)
   }
+})
+
+
+// The github root without the read App (platform C3116: its key lives only in platform's main-only environments, out
+// of any PR's reach). The two steps run as they are, in a root of their own, with a stand-in tofu that records each
+// call: first the one that decides whether the plan step gets the run's token, then the plan step.
+const script = (step) => {
+  const m = /\n {8}run: \|\n((?: {10}.*\n|\n)+)/.exec(step)
+  assert.ok(m, 'the step has a run script')
+  return m[1].replace(/^ {10}/gm, '')
+}
+const needStep = between(plan, "- name: Does the root need the run's token", '- name: tofu plan')
+const planScript = script(planStep)
+
+const planRoot = (tf, { state = [], appToken = '', offline = false } = {}) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ci-tofu-'))
+  const slash = (p) => p.replaceAll(path.sep, '/')
+  try {
+    const root = path.join(dir, 'root')
+    const bin = path.join(dir, 'bin')
+    const result = path.join(dir, 'plan')
+    for (const d of [root, bin, result]) mkdirSync(d)
+    writeFileSync(path.join(root, 'main.tf'), tf)
+    writeFileSync(path.join(dir, 'state.txt'), state.map((a) => `${a}\n`).join(''))
+    writeFileSync(path.join(dir, 'calls.txt'), '')
+    writeFileSync(path.join(dir, 'output.txt'), '')
+    writeFileSync(
+      path.join(bin, 'tofu'),
+      [
+        '#!/usr/bin/env bash',
+        `echo "$* token=\${GITHUB_TOKEN:-none}" >> "${slash(dir)}/calls.txt"`,
+        `if [ "$1" = state ]; then cat "${slash(dir)}/state.txt"; fi`,
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    )
+    const env = { ...process.env, ROOT: 'tofu', OFFLINE: String(offline) }
+    const need = spawnSync('bash', ['-c', script(needStep)], {
+      cwd: root,
+      env: { ...env, HAS_APP_TOKEN: String(appToken !== ''), GITHUB_OUTPUT: slash(path.join(dir, 'output.txt')) },
+      encoding: 'utf8',
+    })
+    assert.equal(need.status, 0, need.stderr)
+    const needs = readFileSync(path.join(dir, 'output.txt'), 'utf8').trim()
+    // RUN_TOKEN: ${{ matrix.root.offline != true && steps.run-token.outputs.needs == 'true' && github.token || '' }}
+    const r = spawnSync('bash', ['-c', planScript], {
+      cwd: root,
+      env: {
+        ...env,
+        PARALLELISM: 'null',
+        RESULT_DIR: slash(result),
+        RUNNER_TEMP: slash(dir),
+        CLOUDFLARE_API_TOKEN: '',
+        GITHUB_TOKEN: appToken,
+        RUN_TOKEN: !offline && needs === 'needs=true' ? 'run-token' : '',
+      },
+      encoding: 'utf8',
+    })
+    const calls = readFileSync(path.join(dir, 'calls.txt'), 'utf8').trim().split('\n').filter(Boolean)
+    const json = JSON.parse(readFileSync(path.join(result, 'result.json'), 'utf8'))
+    return { status: r.status, out: r.stdout + r.stderr, needs, calls, result: json }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+const github = 'provider "github" {\n  owner = "CoderizeHQ"\n}\n'
+const imports = (...to) => to.map((a) => `\n# Adopted as it is.\nimport {\n  to = ${a} # by id\n  id = "x"\n}\n`).join('')
+
+test("without the read App, the github root is planned against its applied state with the run's own token", () => {
+  const r = planRoot(github)
+  assert.equal(r.status, 0, r.out)
+  assert.equal(r.needs, 'needs=true')
+  assert.deepEqual(r.calls, [
+    'init -input=false -no-color token=run-token',
+    'plan -input=false -no-color -lock=false -parallelism=10 -refresh=false token=run-token',
+  ])
+  assert.equal(r.result.status, 'planned')
+  assert.equal(
+    r.result.note,
+    "against the last applied state; live GitHub settings aren't read; planned with the run's own token, not the read App, so a change to a resource's repository shows as a replace even where it would be an in-place update",
+  )
+})
+
+test('imports already in the state change nothing: the plan runs', () => {
+  const addr = ['github_repository.protected["platform"]', 'github_organization_settings.this']
+  const r = planRoot(github + imports(...addr), { state: [...addr, 'github_team.hub'] })
+  assert.equal(r.status, 0, r.out)
+  assert.deepEqual(r.calls.map((c) => c.split(' ')[0]), ['init', 'state', 'plan'])
+  assert.equal(r.result.status, 'planned')
+})
+
+test('an import not yet in the state skips the plan, naming it, instead of failing on a read the token cannot make', () => {
+  const tf = github + imports('github_repository.protected["platform"]', 'github_repository.protected["neon-backup"]', 'github_team.new')
+  const r = planRoot(tf, { state: ['github_repository.protected["platform"]', 'github_team.newer'] })
+  assert.equal(r.status, 0, r.out)
+  assert.deepEqual(r.calls.map((c) => c.split(' ')[0]), ['init', 'state'])
+  assert.equal(r.result.status, 'skipped')
+  assert.equal(
+    r.result.reason,
+    'imports github_repository.protected["neon-backup"], github_team.new, which only the read App could read; the plan apply.yml runs on main shows it before anything is applied',
+  )
+})
+
+test("a for_each import counts as done once any instance of its resource is in the state, so it can't skip for good", () => {
+  const tf = `${github}\nimport {\n  for_each = local.repos\n  to       = github_repository.adopted[each.key]\n  id       = each.value\n}\n`
+  const done = planRoot(tf, { state: ['github_repository.adopted["a"]'] })
+  assert.equal(done.result.status, 'planned', done.out)
+  // Neither a like-named resource nor one of the same name inside a module counts.
+  const pending = planRoot(tf, { state: ['github_repository.adopted_other["a"]', 'module.m.github_repository.adopted["a"]'] })
+  assert.equal(pending.result.status, 'skipped', pending.out)
+  assert.match(pending.result.reason, /^imports github_repository\.adopted\[each\.key\], which only the read App could read/)
+})
+
+test("a caller's read App token is used as before: the run's token isn't handed out and the imports aren't checked", () => {
+  const r = planRoot(github + imports('github_team.new'), { appToken: 'app-token' })
+  assert.equal(r.status, 0, r.out)
+  assert.equal(r.needs, 'needs=false')
+  assert.deepEqual(r.calls.map((c) => c.split(' ')[0]), ['init', 'plan'])
+  assert.ok(r.calls.every((c) => c.endsWith('token=app-token')))
+  assert.equal(r.result.note, "against the last applied state; live GitHub settings aren't read")
+})
+
+test('an offline github root without the App gets no token at all and is skipped, as before', () => {
+  const r = planRoot(github, { offline: true })
+  assert.equal(r.needs, 'needs=false')
+  assert.equal(r.status, 0, r.out)
+  assert.deepEqual(r.calls, [])
+  assert.equal(r.result.status, 'skipped')
+  assert.equal(r.result.reason, 'needs the PLATFORM_READ_APP_KEY secret and the PLATFORM_READ_APP_CLIENT_ID variable')
+})
+
+test("a root without the github provider never has the run's token in its plan step", () => {
+  const r = planRoot('provider "aws" {}\n')
+  assert.equal(r.needs, 'needs=false')
+  assert.equal(r.status, 0, r.out)
+  assert.ok(r.calls.every((c) => c.endsWith('token=none')), r.calls.join('\n'))
+})
+
+test("the run's token reaches only the github root's plan step, and can read contents and write nothing", () => {
+  assert.match(
+    planStep,
+    /\n {10}RUN_TOKEN: \$\{\{ matrix\.root\.offline != true && steps\.run-token\.outputs\.needs == 'true' && github\.token \|\| '' \}\}\n/,
+  )
+  // The step that decides reads OFFLINE from the job's env, which both steps share.
+  assert.match(plan, /\n {4}env:\n(?: {6}.*\n)*? {6}OFFLINE: \$\{\{ matrix\.root\.offline == true \}\}\n/)
+  assert.equal(plan.match(/github\.token/g).length, 1, 'the plan job names the run token there alone')
+  // The job's own permissions, whatever the caller grants: contents read, and the OIDC token for AWS.
+  const perms = /\n {4}permissions:\n((?: {6}[\w-]+: \w+\n)+)/.exec(plan)
+  assert.ok(perms, 'the plan job sets its own permissions')
+  assert.deepEqual(perms[1].trim().split('\n').map((l) => l.trim()), ['contents: read', 'id-token: write'])
+})
+
+test('platform-checks passes no read App key', () => {
+  const checks = readFileSync(new URL('../.github/workflows/platform-checks.yml', import.meta.url), 'utf8')
+  assert.doesNotMatch(checks, /PLATFORM_READ_APP_KEY:/)
+  assert.doesNotMatch(checks, /^ +secrets: inherit/m)
 })

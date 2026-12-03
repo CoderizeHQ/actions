@@ -12,7 +12,8 @@ name: ci-tofu
 # -lock=false. `comment` posts every plan on the PR in one comment, updated on each push.
 #
 # A plan runs the PR's code with the plan role's read access, so that role holds nothing that can change anything,
-# and the two credentials it gets are read-only: a Cloudflare token and the coderizehq-platform-read App.
+# and the credentials it gets are read-only: a Cloudflare token, and for the github root the run's own token (or the
+# coderizehq-platform-read App, if a caller still passes its key; platform doesn't).
 on:
   workflow_call:
     inputs:
@@ -30,7 +31,7 @@ on:
         description: A read-only Cloudflare token (Zone Read, DNS Read) for roots with the cloudflare provider; without it their plans are skipped
         required: false
       PLATFORM_READ_APP_KEY:
-        description: The coderizehq-platform-read App's private key, for the root with the github provider; without it that plan is skipped
+        description: The coderizehq-platform-read App's private key, for the root with the github provider; without it that root is planned with the run's own token, and skipped only when it imports something not yet in its state
         required: false
 
 permissions:
@@ -198,6 +199,8 @@ jobs:
       fail-fast: false
       matrix:
         root: ${{ fromJSON(inputs.roots) }}
+    # Exactly these two, whatever the caller grants: the plan step runs the PR's code, and the run's own token can
+    # reach it (the github root, below), so that token reads this repo's contents and can write nothing.
     permissions:
       contents: read
       id-token: write
@@ -244,8 +247,10 @@ jobs:
           echo "${TOFU_SHA256}  tofu.zip" | sha256sum -c -
           unzip -q -o tofu.zip tofu -d "$RUNNER_TEMP/bin"
 
-      # GitHub settings are read as the coderizehq-platform-read App (read-only permissions), never the platform App,
-      # whose key lives only in the apply environment.
+      # A caller that passes the coderizehq-platform-read App's key gets its token for the github provider, never the
+      # platform App's, whose key lives only in the apply environment. platform passes none since its read App key
+      # moved to main-only environments (platform C3116): a PR's code runs in this job, and a read-everything token
+      # within its reach is what that move takes away. Without it the plan uses the run's own token (below).
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: read-app
         if: env.HAS_READ_APP == 'true'
@@ -254,10 +259,23 @@ jobs:
           private-key: ${{ secrets.PLATFORM_READ_APP_KEY }}
           owner: CoderizeHQ
 
+      # Which root gets the run's own token: one with the github provider, not offline, and given no read App token.
+      # No other root's plan step has it in its environment.
+      - name: Does the root need the run's token
+        id: run-token
+        working-directory: ${{ matrix.root.root }}
+        env:
+          HAS_APP_TOKEN: ${{ steps.read-app.outputs.token != '' }}
+        run: |
+          needs=false
+          if [ "$OFFLINE" != true ] && [ "$HAS_APP_TOKEN" != true ] && grep -qE '^provider "github"' ./*.tf; then needs=true; fi
+          echo "needs=$needs" >> "$GITHUB_OUTPUT"
+
       # The plan role denies every state write, the lock file included, hence -lock=false. A root whose provider
-      # needs a token it wasn't given is skipped rather than failed, and the comment says why. The root's
-      # "parallelism" applies to the plan's refresh: OpenTofu's 10 when the root doesn't set one, and anything set that
-      # isn't a JSON whole number from 1 to 50 fails the plan rather than quietly running at 10.
+      # needs a token it wasn't given, or a github root importing what only the read App could read, is skipped rather
+      # than failed, and the comment says why. The root's "parallelism" applies to the plan's refresh: OpenTofu's 10
+      # when the root doesn't set one, and anything set that isn't a JSON whole number from 1 to 50 fails the plan
+      # rather than quietly running at 10.
       - name: tofu plan
         working-directory: ${{ matrix.root.root }}
         env:
@@ -265,6 +283,13 @@ jobs:
           # all: the PR's code runs here, and no credential for those settings should be within its reach.
           CLOUDFLARE_API_TOKEN: ${{ matrix.root.offline != true && secrets.CLOUDFLARE_READ_TOKEN || '' }}
           GITHUB_TOKEN: ${{ steps.read-app.outputs.token }}
+          # The run's own token (contents read on the caller's repo, nothing else: the job's permissions above), for the
+          # github root alone. Planned against its last applied state, that root's provider looks its owner up once as
+          # it starts and reads nothing else, except where the PR changes a resource's `repository` (a rename): the
+          # provider then asks for that repo, can't see it, and the plan shows a replace where the App's showed an
+          # update. An import not yet in the state is skipped below.
+          # The offline test is repeated here (OFFLINE is the job's env) so the expression alone keeps it from them.
+          RUN_TOKEN: ${{ matrix.root.offline != true && steps.run-token.outputs.needs == 'true' && github.token || '' }}
         run: |
           skip() {
             jq -n --arg root "$ROOT" --arg reason "$1" '{root: $root, status: "skipped", reason: $reason}' > "$RESULT_DIR/result.json"
@@ -294,17 +319,54 @@ jobs:
           elif grep -qE '^provider "cloudflare"' ./*.tf && [ -z "$CLOUDFLARE_API_TOKEN" ]; then
             skip "needs the CLOUDFLARE_READ_TOKEN secret"
           fi
+          # With -refresh=false and no data sources, the github provider reads nothing but its owner, so without the
+          # read App the run's own token plans the root just the same. Only an import block whose resource isn't in
+          # the state yet needs more: importing reads it, and the run's token can't see other repos or org settings.
+          # An offline github root without the App is skipped, as it always was: it gets no credentials of any kind.
+          without_read_app=false
           if grep -qE '^provider "github"' ./*.tf; then
-            [ -n "$GITHUB_TOKEN" ] || skip "needs the PLATFORM_READ_APP_KEY secret and the PLATFORM_READ_APP_CLIENT_ID variable"
+            if [ -z "$GITHUB_TOKEN" ] && [ -z "$RUN_TOKEN" ]; then
+              skip "needs the PLATFORM_READ_APP_KEY secret and the PLATFORM_READ_APP_CLIENT_ID variable"
+            fi
             refresh=(-refresh=false)
             note="${note:-against the last applied state}; live GitHub settings aren't read"
+            if [ -z "$GITHUB_TOKEN" ]; then
+              without_read_app=true
+              export GITHUB_TOKEN="$RUN_TOKEN"
+              note="$note; planned with the run's own token, not the read App, so a change to a resource's repository shows as a replace even where it would be an in-place update"
+            fi
           fi
           set +e
-          {
-            "$RUNNER_TEMP/bin/tofu" init -input=false -no-color &&
-            "$RUNNER_TEMP/bin/tofu" plan -input=false -no-color -lock=false -parallelism="$PARALLELISM" "${refresh[@]}"
-          } > "$RESULT_DIR/plan.txt" 2>&1
+          "$RUNNER_TEMP/bin/tofu" init -input=false -no-color > "$RESULT_DIR/plan.txt" 2>&1
           code=$?
+          if [ "$code" = 0 ] && [ "$without_read_app" = true ] && grep -qE '^import[[:space:]]*\{' ./*.tf; then
+            # Each import block's `to = <address>`, as written, against the addresses already in the state.
+            if ! state=$("$RUNNER_TEMP/bin/tofu" state list 2>>"$RESULT_DIR/plan.txt"); then
+              cat "$RESULT_DIR/plan.txt"
+              echo "::error::$ROOT: couldn't list the state to check its import blocks"
+              exit 1
+            fi
+            pending=$(awk '/^import[[:space:]]*\{/ { i = 1; next } i && /^\}/ { i = 0 } i && /^[[:space:]]*to[[:space:]]*=/ {
+              sub(/^[[:space:]]*to[[:space:]]*=[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); print }' ./*.tf |
+              while read -r to; do
+                # A for_each import's `to` (x[each.key]) names no one address: it counts as done once any instance of
+                # its resource is in the state.
+                if [[ "$to" == *"[each."* ]]; then
+                  awk -v b="${to%%\[*}[" 'index($0, b) == 1 { f = 1 } END { exit !f }' <<<"$state" || echo "$to"
+                else
+                  grep -qxF -- "$to" <<<"$state" || echo "$to"
+                fi
+              done)
+            if [ -n "$pending" ]; then
+              cat "$RESULT_DIR/plan.txt"
+              skip "imports $(paste -sd, - <<<"$pending" | sed 's/,/, /g'), which only the read App could read; the plan apply.yml runs on main shows it before anything is applied"
+            fi
+          fi
+          if [ "$code" = 0 ]; then
+            "$RUNNER_TEMP/bin/tofu" plan -input=false -no-color -lock=false -parallelism="$PARALLELISM" "${refresh[@]}" \
+              >> "$RESULT_DIR/plan.txt" 2>&1
+            code=$?
+          fi
           set -e
           cat "$RESULT_DIR/plan.txt"
           status=$([ "$code" = 0 ] && echo planned || echo failed)
