@@ -60,7 +60,7 @@ required workflow that isn't there blocks every PR it covers.
 | `refresh-build.yml` | a site's refresh and release workflows (Data refreshes) | `site`, `package` (empty), `build-dir` (`dist`), `commit`, `environment`, `secret-names`; output `lockfile-sha256`; `secrets: inherit` | `contents: read` | None: no AWS (no `id-token`), stores nothing. The only job a site's feed secrets reach, from its refresh environment, and only its build step |
 | `build-app-image.yml` | an app repo, every PR and push to main | `app`, `package`, `entry` | `contents: read`, `actions: read`, `id-token: write` | Builds the app's linux/arm64 image without Docker (crane on a pinned Node base); on main, `coderizehq-app-build-<app>` pushes it to ECR tagged with the commit. That role trusts only this file at `v1`/`v1.*`, from the app repo's main (platform `docs/apps.md`) |
 | `deploy-app.yml` | an app repo, version tag or main | `app` | `contents: read`, `actions: read`, `id-token: write` | `coderizehq-app-deploy-<app>` trusts only this file at `v1`/`v1.*`, in the `release` environment, from a version tag or main; it may only run the app's own deploy document on the app server, read and tag its own ECR repository, and find the server |
-| `ci-tofu.yml` | `platform-checks.yml` | `roots` (platform's four, `cloudflare/ai` planned offline, `aws/live` planned at `-parallelism=30`); secrets `CLOUDFLARE_READ_TOKEN`, `PLATFORM_READ_APP_KEY` and the caller's variable `PLATFORM_READ_APP_CLIENT_ID` (all optional) | `contents: read`, `actions: read`, `id-token: write`, `pull-requests: write` | `coderizehq-infra-plan` in each account trusts only this file at `v1`/`v1.*`, from platform's PRs; it reads state and never writes or locks it |
+| `ci-tofu.yml` | `platform-checks.yml` | `roots` (platform's four, `cloudflare/ai` planned offline, `aws/live` planned at `-parallelism=30`); secrets `CLOUDFLARE_READ_TOKEN`, `PLATFORM_READ_APP_KEY` and the caller's variable `PLATFORM_READ_APP_CLIENT_ID` (all optional; `platform-checks.yml` passes only the Cloudflare token, and the `tofu` root is planned with the run's own token) | `contents: read`, `actions: read`, `id-token: write`, `pull-requests: write` | `coderizehq-infra-plan` in each account trusts only this file at `v1`/`v1.*`, from platform's PRs; it reads state and never writes or locks it |
 
 Role ARNs are always derived from `site` (`arn:aws:iam::798070830797:role/coderizehq-preview-deploy-<site>`,
 `arn:aws:iam::243891826043:role/coderizehq-live-publish-<site>`), and for a government site from `account` too
@@ -491,9 +491,11 @@ says how many pages were built and how many scanned, with a row per sampled fami
 - ci-tofu's trust probe (`scripts/trustProbe.mjs`) tries live publish roles in the live account only, so a government
   site's `coderizehq-live-publish-<site>` in 355600359887 isn't probed yet (platform's `aws/trust` tests its policy);
   probing it needs `coderizehq-infra-plan` in that account and the trust job given its credentials.
-- ci-tofu's plans of roots that use the Cloudflare or GitHub provider need platform's `CLOUDFLARE_READ_TOKEN` and
-  `PLATFORM_READ_APP_KEY` secrets and `PLATFORM_READ_APP_CLIENT_ID` variable (platform's README says what they are);
-  until then those plans are skipped.
+- ci-tofu's plans of roots that use the Cloudflare provider need platform's `CLOUDFLARE_READ_TOKEN` secret (platform's
+  README says what it is); without it those plans are skipped. The `tofu` root (GitHub settings) is planned against its
+  last applied state with the run's own token, since the read App's key lives only in platform's main-only
+  environments; a PR that imports a resource not yet in its state has that plan skipped, and apply.yml's plan on main
+  shows it.
 - ci-site's workflow standards check (each repo's files against the template) comes with the template in Phase 4.
 - ci-node's Go steps (`go-version-file`) don't run in this repo's own CI, which has no Go: `scripts/ciNode.test.mjs`
   checks their shape, their gate and the input check, and the first Go repo's PR is their first real run.
