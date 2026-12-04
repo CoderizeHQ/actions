@@ -32,7 +32,8 @@
 //    distribution still serves its domain, so this release publishes to the new one and checks it on its own
 //    *.cloudfront.net name, before the names move over;
 // 1. reads the stored build's manifest for that exact commit, waiting for deploy-preview to finish storing it;
-// 2. downloads every stored file and checks it against the manifest's size and SHA-256;
+// 2. downloads every stored file and checks it against the manifest's size and SHA-256 (for a data refresh's version 2
+//    manifest, only the files live lacks, told by its MD5s against live's ETags; nothing is written until they pass);
 // 3. copies it into coderizehq-live-<site> server-side from _builds/<site>/<commit>/ (the only writes the live role
 //    may make), and deletes what the build doesn't have, refusing a mass delete;
 // 4. checks the live bucket again: every file there, by size and ETag (the MD5 of the checked bytes), nothing extra;
@@ -62,6 +63,7 @@ import {
   checkSite,
   DEFAULT_MAX_DELETE_SHARE,
   GOVERNMENT_REDIRECT_STORE,
+  hasMd5s,
   isPage,
   refreshRef,
   deleteGuard,
@@ -73,7 +75,6 @@ import {
   planSync,
   pool,
   readManifest,
-  storedKey,
 } from './lib/build.mjs'
 import { hashes, plainEtag } from './lib/files.mjs'
 import { notClosedToEveryCrawler } from './lib/robots.mjs'
@@ -276,19 +277,35 @@ export async function publishLive({ store, site, repo, commit, rebuild = null, a
   const manifest = readManifest(JSON.parse(stored.body.toString('utf8')), { site, repo, commit, rebuild })
 
   // The bytes themselves, not S3's word for them: this is what goes live.
-  const files = await pool(manifest, PARALLEL, async (f) => {
-    const obj = await store.get(builds, storedKey(site, commit, f.path, rebuild))
+  const download = async (f) => {
+    const obj = await store.get(builds, f.key)
     if (!obj) throw new Error(`stored build is missing ${f.path}`)
     const h = hashes(obj.body)
-    if (h.size !== f.size || h.sha256 !== f.sha256) throw new Error(`stored ${f.path} doesn't match the manifest`)
+    if (h.size !== f.size || h.sha256 !== f.sha256 || (f.md5 && h.md5 !== f.md5)) throw new Error(`stored ${f.path} doesn't match the manifest`)
     if (plainEtag(obj.etag) !== h.md5) throw new Error(`stored ${f.path} has an ETag that isn't its MD5, so live can't be checked by ETag`)
     return { ...f, etag: h.md5 }
-  })
-  log(`stored build checked: ${files.length} files match manifest ${manifestSha256}`)
+  }
 
   const bucket = liveBucket(site)
   const current = (await store.list(bucket, '')).map((c) => ({ key: c.key, etag: plainEtag(c.etag) }))
+  let files
+  if (hasMd5s(manifest)) {
+    // A data refresh's version 2 manifest gives every file's MD5, the ETag live has for it once published, so only
+    // what live lacks is downloaded and checked, all of it before anything is written. What live already has is those
+    // bytes; step 4 checks every file there by size and ETag afterwards, as for any release.
+    const lacking = new Set(planSync(manifest.map((f) => ({ path: f.path, etag: f.md5 })), current).copies)
+    await pool(manifest.filter((f) => lacking.has(f.path)), PARALLEL, download)
+    files = manifest.map((f) => ({ ...f, etag: f.md5 }))
+    log(`stored build checked: ${lacking.size} of ${files.length} files downloaded and match manifest ${manifestSha256}; live already has the other ${files.length - lacking.size} by MD5`)
+  } else {
+    // Every other manifest (version 1: a commit's own build, a content rebuild, any build stored before version 2):
+    // every file is downloaded, as it always was.
+    files = await pool(manifest, PARALLEL, download)
+    log(`stored build checked: ${files.length} files match manifest ${manifestSha256}`)
+  }
   const plan = planSync(files, current)
+  // Each file is copied from the object its manifest names (its own build's, or one it reuses, manifest version 2).
+  const keyOf = new Map(files.map((f) => [f.path, f.key]))
 
   // Never delete: what the build no longer has stays on live, and a dropped page needs a redirect, read from the
   // account's redirect store only when a page is dropped. Refused before anything is written.
@@ -311,7 +328,7 @@ export async function publishLive({ store, site, repo, commit, rebuild = null, a
 
   // A locked bucket's writes carry a checksum: copies into one ask S3 for the copy's SHA-256.
   const copyOptions = neverDelete ? [{ checksum: 'SHA256' }] : []
-  await pool(plan.copies, PARALLEL, (file) => store.copy(builds, storedKey(site, commit, file, rebuild), bucket, file, ...copyOptions))
+  await pool(plan.copies, PARALLEL, (file) => store.copy(builds, keyOf.get(file), bucket, file, ...copyOptions))
   if (plan.deletes.length) await store.deleteMany(bucket, plan.deletes)
   log(`live: ${plan.copies.length} copied, ${plan.deletes.length} deleted, ${plan.unchanged} unchanged`)
 

@@ -30,6 +30,7 @@ import {
   redirectCovers,
   redirectKey,
   redirectKeys,
+  refreshRef,
   storedKey,
 } from './lib/build.mjs'
 import { hashes } from './lib/files.mjs'
@@ -513,4 +514,37 @@ test('release.yml: an optional account (default live), mapped to the publish rol
   // Notifications stay in the live account for every site (SES there).
   assert.match(wf.slice(wf.indexOf('\n  notify:')), /role-to-assume: arn:aws:iam::243891826043:role\/coderizehq-notify-send\n/)
   assert.doesNotMatch(wf, /role-to-assume: arn:aws:iam::243891826043:role\/coderizehq-live-publish/, 'no hard-coded live account on the publish role')
+})
+
+// --- An incremental data refresh in the locked bucket (W-2156) ---
+
+test('government: a refresh stores only changed files in the locked bucket, with checksums, and its release copies the reused objects out with a checksum', async () => {
+  const store = govStore()
+  const common = { store, site, repo, commit, workflowSha: '2'.repeat(40), lockfileSha256: '3'.repeat(64), bucket: GOVERNMENT_BUILDS_BUCKET, ...quiet }
+  const dir1 = await buildDir(files)
+  await storeBuild({ ...common, buildDir: dir1 })
+  const changed = { ...files, 'meetings/index.html': '<h1>meetings, December</h1>' }
+  const dir2 = await buildDir(changed)
+  const stored = await storeBuild({ ...common, buildDir: dir2, refresh: { run: '900' } })
+  // The memory store refuses any upload to the locked bucket without a checksum, so these went in with one.
+  const puts = store.calls.filter((x) => x[0] === 'put' && x[2].includes('/refreshes/900/')).map((x) => x[2])
+  assert.deepEqual(puts.sort(), [manifestKey(site, commit, refreshRef('900')), storedKey(site, commit, 'meetings/index.html', refreshRef('900'))].sort())
+  assert.equal(stored.files.find((f) => f.path === 'index.html').key, storedKey(site, commit, 'index.html'))
+  // Nothing in the builds bucket was written but the first build (5 files and its manifest) and this run's 2 new
+  // objects: the reused ones were only read, never written again.
+  assert.equal(store.calls.filter((x) => x[0] === 'put').length, 6 + 2)
+  assert.equal(store.calls.filter((x) => x[0] === 'copy' && x[2] === GOVERNMENT_BUILDS_BUCKET).length, 0)
+
+  const r = await release(store, { rebuild: refreshRef('900') })
+  assert.deepEqual([r.copies, r.deletes], [5, 0])
+  const copies = store.calls.filter((x) => x[0] === 'copy')
+  for (const c of copies) {
+    assert.deepEqual(c[4], { checksum: 'SHA256' })
+    assert.equal(c[2], live)
+  }
+  assert.equal(copies.find((c) => c[3] === 'index.html')[1], `${GOVERNMENT_BUILDS_BUCKET}/${storedKey(site, commit, 'index.html')}`)
+  assert.equal(copies.find((c) => c[3] === 'meetings/index.html')[1], `${GOVERNMENT_BUILDS_BUCKET}/${storedKey(site, commit, 'meetings/index.html', refreshRef('900'))}`)
+  assert.equal((await store.get(live, 'meetings/index.html')).body.toString(), '<h1>meetings, December</h1>')
+  await rm(dir1, { recursive: true })
+  await rm(dir2, { recursive: true })
 })

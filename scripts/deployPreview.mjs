@@ -4,6 +4,7 @@
 //    complete build already stored for that commit, which is what release will publish;
 // 2. writes manifest.json last, so a manifest means a complete build;
 // 3. checks every stored file against the manifest (size and S3's own SHA-256);
+//    (a data refresh, below, checks before it writes its manifest instead);
 // 4. when the commit is still main's head, copies the stored build into sites/<site>/ server-side, deletes what the
 //    build no longer has (refusing a mass delete), and clears the preview cache only if something changed.
 //
@@ -12,7 +13,12 @@
 // same way (write-once, manifest last, checked). It never touches the preview: that shows main's head.
 //
 // A data refresh (platform's `refresh`; refresh-build.yml built it with the feed's secrets) is stored the same way under
-// _builds/<site>/<commit>/refreshes/<run>/, and never touches the preview either.
+// _builds/<site>/<commit>/refreshes/<run>/, and never touches the preview either. A refresh runs every few hours and
+// changes a few percent of its files, so it uploads only what changed (W-2156): each file whose path, size and SHA-256
+// match its base, the newest complete stored build of the same commit stored by the same actions commit (refreshBase),
+// isn't uploaded, and the manifest (version 2, with every file's MD5 for release) names the object the base holds for
+// it instead. Since a refresh's manifest is a later refresh's base, every object it names, reused or new, is checked
+// (size, SHA-256 and, with an MD5, the ETag) before the manifest is written, so a failed check leaves no manifest.
 //
 // A government site (ACCOUNT=government, the workflow's `account` input, which platform writes for a government record)
 // stores its builds the same way in the Government account's Object-Locked bucket, coderizehq-gov-builds-<account>,
@@ -30,6 +36,7 @@ import {
   checkSha,
   checkSite,
   CONTENT_SHA256,
+  isStoredKeyFor,
   DEFAULT_MAX_DELETE_SHARE,
   refreshRef,
   deleteGuard,
@@ -52,11 +59,57 @@ import { output, runIfMain, summary } from './lib/report.mjs'
 const PARALLEL = 8
 
 /**
+ * The stored build a data refresh may reuse files from: the newest complete stored refresh of the same commit (by run
+ * id, found with one delimiter list; this run's own left out), else the commit's own build. It is used only when its
+ * manifest reads as that build's and it was stored by the same actions commit (workflow_sha): a stored object keeps the
+ * Content-Type and Cache-Control the storing run gave it, and release's copy keeps them, so a reused object must have
+ * been stored under this run's header rules.
+ * @returns {Promise<{ files: Map<string, { size: number, sha256: string, key: string }>, from: string } | { files: null, why: string }>}
+ */
+export async function refreshBase({ store, bucket, site, repo, commit, run, workflowSha }) {
+  const runs = (await store.folders(bucket, `${storedPrefix(site, commit)}refreshes/`))
+    .filter((r) => /^[1-9]\d{0,19}$/.test(r) && r !== String(run))
+    .sort((a, b) => (BigInt(b) > BigInt(a) ? 1 : BigInt(b) < BigInt(a) ? -1 : 0))
+  // Newest first, every listed run until one has a manifest (any number of runs may have stopped before theirs), then
+  // the commit's own build. A run's manifest is written only after every object it names was checked (storeBuild).
+  const candidates = [...runs.map((r) => ({ ref: refreshRef(r), what: `data refresh ${r}` })), { ref: null, what: `${commit}'s own build` }]
+  for (const { ref, what } of candidates) {
+    const got = await store.get(bucket, manifestKey(site, commit, ref))
+    if (!got) continue
+    let manifest, files
+    try {
+      manifest = JSON.parse(got.body.toString('utf8'))
+      files = readManifest(manifest, { site, repo, commit, rebuild: ref })
+    } catch (err) {
+      return { files: null, why: `${what}'s manifest doesn't read (${err.message.split('\n')[0]})` }
+    }
+    if (manifest.workflow_sha !== workflowSha) return { files: null, why: `${what} was stored by actions ${manifest.workflow_sha}, not ${workflowSha}` }
+    return { files: new Map(files.map((f) => [f.path, f])), from: what }
+  }
+  return { files: null, why: `no complete stored build of ${commit} yet` }
+}
+
+/**
+ * Checks every object a manifest names, those it reuses from another build included, against it (size and S3's own
+ * SHA-256), and returns its files with each object's ETag.
+ */
+async function checkStored({ store, bucket, files }) {
+  return pool(files, PARALLEL, async (f) => {
+    const head = await store.head(bucket, f.key)
+    if (!head) throw new Error(`stored build is missing ${f.path}`)
+    if (head.size !== f.size) throw new Error(`stored ${f.path} is ${head.size} bytes; the manifest says ${f.size}`)
+    if (head.sha256 !== f.sha256) throw new Error(`stored ${f.path} doesn't match its manifest hash`)
+    if (f.md5 && plainEtag(head.etag) !== f.md5) throw new Error(`stored ${f.path} has an ETag that isn't its manifest MD5`)
+    return { ...f, etag: plainEtag(head.etag) }
+  })
+}
+
+/**
  * Stores the build for `commit` in `bucket` (the site's builds bucket, lib/build.mjs buildsBucket), or reuses the
  * complete one already there, then checks it against its manifest. With
  * `rebuild` ({ run, contentSha256 }), it is that content rebuild's build, stored in its own folder; with `refresh`
  * ({ run }), that data refresh's.
- * @returns {Promise<{ reused: boolean, manifestSha256: string, files: { path: string, size: number, sha256: string, etag: string }[] }>}
+ * @returns {Promise<{ reused: boolean, manifestSha256: string, files: { path: string, size: number, sha256: string, key: string, etag: string }[] }>}
  */
 export async function storeBuild({ store, site, repo, commit, rebuild = null, refresh = null, buildDir, workflowSha, lockfileSha256, bucket = PREVIEW_BUCKET, now = new Date(), log = console.log }) {
   if (rebuild && refresh) throw new Error('a build is a content rebuild or a data refresh, not both')
@@ -64,13 +117,25 @@ export async function storeBuild({ store, site, repo, commit, rebuild = null, re
   const key = manifestKey(site, commit, run)
   let stored = await store.get(bucket, key)
   const reused = Boolean(stored)
+  // Set when this run checked the objects of the manifest it wrote, before writing it.
+  let checked = null
 
   if (stored) {
     log(`a complete build of ${commit} is already stored${refresh ? ` for data refresh ${refresh.run}` : run ? ` for content rebuild ${run}` : ''}; reusing it (this run's build is not used)`)
   } else {
     const local = await walkBuild(buildDir)
-    log(`storing ${local.length} files under ${storedPrefix(site, commit, run)}`)
-    await pool(local, PARALLEL, async (f) => {
+    // A data refresh reuses what its base already holds; every other build stores every file, as it always has.
+    const base = refresh ? await refreshBase({ store, bucket, site, repo, commit, run: refresh.run, workflowSha }) : null
+    const reuse = (f) => {
+      const b = base?.files?.get(f.path)
+      return b && b.size === f.size && b.sha256 === f.sha256 && isStoredKeyFor(b.key, { site, commit, file: f.path }) ? b.key : null
+    }
+    const entries = local.map((f) => ({ ...f, key: reuse(f) ?? storedKey(site, commit, f.path, run) }))
+    const uploads = entries.filter((f) => f.key === storedKey(site, commit, f.path, run))
+    if (base?.files) log(`reusing ${entries.length - uploads.length} unchanged files from ${base.from}`)
+    else if (base) log(`not reusing files: ${base.why}`)
+    log(`storing ${uploads.length} files under ${storedPrefix(site, commit, run)}`)
+    await pool(uploads, PARALLEL, async (f) => {
       const body = await readFile(path.join(buildDir, f.path))
       if (hashes(body).sha256 !== f.sha256) throw new Error(`${f.path} changed while deploying`)
       const result = await store.putIfAbsent(bucket, storedKey(site, commit, f.path, run), body, {
@@ -88,8 +153,12 @@ export async function storeBuild({ store, site, repo, commit, rebuild = null, re
       }
     })
 
-    const manifest = makeManifest({ site, repo, commit, workflowSha, lockfileSha256, created: now.toISOString(), files: local, rebuild, refresh })
+    const manifest = makeManifest({ site, repo, commit, workflowSha, lockfileSha256, created: now.toISOString(), files: entries, rebuild, refresh })
     const body = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`)
+    // A data refresh's manifest is a later refresh's base, so every object it will name, the reused ones included, is
+    // checked before it is written: a failed check leaves no manifest behind. Every other build keeps the order it
+    // always had (manifest written and read back, then checked below).
+    const mine = refresh ? await checkStored({ store, bucket, files: readManifest(manifest, { site, repo, commit, rebuild: run }) }) : null
     const result = await store.putIfAbsent(bucket, key, body, {
       contentType: 'application/json; charset=utf-8',
       cacheControl: 'no-store',
@@ -98,17 +167,13 @@ export async function storeBuild({ store, site, repo, commit, rebuild = null, re
     if (result === 'exists') log('another run stored the manifest first; using that one')
     stored = await store.get(bucket, key)
     if (!stored) throw new Error(`stored ${key} but can't read it back`)
+    // The manifest stored is the one just checked, unless another run's won (then it is checked below like any other).
+    if (mine && stored.body.equals(body)) checked = mine
   }
 
   const manifestSha256 = hashes(stored.body).sha256
   const files = readManifest(JSON.parse(stored.body.toString('utf8')), { site, repo, commit, rebuild: run })
-  const checked = await pool(files, PARALLEL, async (f) => {
-    const head = await store.head(bucket, storedKey(site, commit, f.path, run))
-    if (!head) throw new Error(`stored build is missing ${f.path}`)
-    if (head.size !== f.size) throw new Error(`stored ${f.path} is ${head.size} bytes; the manifest says ${f.size}`)
-    if (head.sha256 !== f.sha256) throw new Error(`stored ${f.path} doesn't match its manifest hash`)
-    return { ...f, etag: plainEtag(head.etag) }
-  })
+  checked ??= await checkStored({ store, bucket, files })
   log(`stored build checked: ${checked.length} files match manifest ${manifestSha256}`)
   return { reused, manifestSha256, files: checked }
 }
@@ -124,9 +189,10 @@ export async function publishPreview({ store, site, commit, files, builds = PREV
   const guard = deleteGuard({ current: current.map((c) => c.key), deletes: plan.deletes, maxShare })
   if (guard.refusal) throw new Error(guard.refusal)
   if (plan.deletes.length) log(guard.summary)
+  const keyOf = new Map(files.map((f) => [f.path, f.key ?? storedKey(site, commit, f.path)]))
 
   // New files first and deletes last, so the preview never links to something already gone.
-  await pool(plan.copies, PARALLEL, (file) => store.copy(builds, storedKey(site, commit, file), PREVIEW_BUCKET, `${prefix}${file}`))
+  await pool(plan.copies, PARALLEL, (file) => store.copy(builds, keyOf.get(file), PREVIEW_BUCKET, `${prefix}${file}`))
   if (plan.deletes.length) await store.deleteMany(PREVIEW_BUCKET, plan.deletes.map((k) => `${prefix}${k}`))
   log(`preview: ${plan.copies.length} copied, ${plan.deletes.length} deleted, ${plan.unchanged} unchanged`)
 

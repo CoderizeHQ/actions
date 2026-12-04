@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { manifestKey, PREVIEW_BUCKET, storedKey } from './lib/build.mjs'
+import { manifestKey, PREVIEW_BUCKET, refreshRef, storedKey } from './lib/build.mjs'
 import { hashes } from './lib/files.mjs'
 import { memoryStore } from './lib/memoryStore.mjs'
 import {
@@ -446,4 +446,53 @@ test("a content rebuild's deployment names its run, what it rebuilt and the cont
   assert.equal('rebuild' in deploymentPayload({ kind: 'version', commit, workflowSha: '2'.repeat(40), domain, runUrl: 'x' }), false)
   assert.ok(KINDS.includes('content'))
   assert.equal(describe({ kind: 'content', commit, rebuild }), 'content rebuild of v1.4.0 (1111111), content cccccccccccc')
+})
+
+// --- A v2 manifest that reuses objects from another stored build of the commit (W-2156) ---
+
+function storedRefresh(store, run, which, reused) {
+  const manifest = { version: 2, site, repo, commit, workflow_sha: '2'.repeat(40), lockfile_sha256: '3'.repeat(64), created: 'x', refresh: { run }, files: {} }
+  for (const [name, body] of Object.entries(which)) {
+    const entry = { size: Buffer.byteLength(body), sha256: hashes(Buffer.from(body)).sha256 }
+    if (reused.includes(name)) entry.key = storedKey(site, commit, name)
+    else store.seed(PREVIEW_BUCKET, storedKey(site, commit, name, refreshRef(run)), body)
+    manifest.files[name] = entry
+  }
+  store.seed(PREVIEW_BUCKET, manifestKey(site, commit, refreshRef(run)), JSON.stringify(manifest))
+}
+
+test('publish: a v2 refresh copies each reused file from the object its manifest names, and checks its bytes first', async () => {
+  const store = memoryStore()
+  storedBuild(store)
+  const fresh = { ...files, 'index.html': '<h1>home, fresh</h1>' }
+  storedRefresh(store, '700', fresh, ['about/index.html', 'robots.txt', 'sitemap-index.xml'])
+  const r = await publishLive({ store, site, repo, commit, rebuild: refreshRef('700'), distributionId: 'E1ABCDEF2GHIJ', ...quiet })
+  assert.deepEqual([r.copies, r.deletes, r.unchanged], [4, 0, 0])
+  const sources = Object.fromEntries(store.calls.filter((x) => x[0] === 'copy').map((x) => [x[3], x[1]]))
+  assert.deepEqual(sources, {
+    'index.html': `${PREVIEW_BUCKET}/${storedKey(site, commit, 'index.html', refreshRef('700'))}`,
+    'about/index.html': `${PREVIEW_BUCKET}/${storedKey(site, commit, 'about/index.html')}`,
+    'robots.txt': `${PREVIEW_BUCKET}/${storedKey(site, commit, 'robots.txt')}`,
+    'sitemap-index.xml': `${PREVIEW_BUCKET}/${storedKey(site, commit, 'sitemap-index.xml')}`,
+  })
+  assert.equal((await store.get(live, 'index.html')).body.toString(), '<h1>home, fresh</h1>')
+  assert.equal((await store.get(live, 'about/index.html')).body.toString(), '<h1>about</h1>')
+  assert.equal(store.calls.filter((x) => x[0] === 'put').length, 0, 'release never writes except by copy')
+
+  // A referenced object that doesn't match stops the release before live is touched.
+  const bad = memoryStore()
+  storedBuild(bad)
+  storedRefresh(bad, '700', fresh, ['about/index.html'])
+  bad.seed(PREVIEW_BUCKET, storedKey(site, commit, 'about/index.html'), 'tampered')
+  await assert.rejects(publishLive({ store: bad, site, repo, commit, rebuild: refreshRef('700'), distributionId: 'E1ABCDEF2GHIJ', ...quiet }), /stored about\/index\.html doesn't match the manifest/)
+  assert.equal(bad.calls.filter((x) => x[0] === 'copy' || x[0] === 'delete').length, 0)
+
+  // A key outside the commit's stored builds is refused before anything is read.
+  const outside = memoryStore()
+  storedRefresh(outside, '700', files, [])
+  const m = JSON.parse((await outside.get(PREVIEW_BUCKET, manifestKey(site, commit, refreshRef('700')))).body)
+  m.files['index.html'].key = storedKey(site, '9'.repeat(40), 'index.html')
+  outside.seed(PREVIEW_BUCKET, manifestKey(site, commit, refreshRef('700')), JSON.stringify(m))
+  await assert.rejects(publishLive({ store: outside, site, repo, commit, rebuild: refreshRef('700'), distributionId: 'E1ABCDEF2GHIJ', ...quiet }), /isn't index\.html in a stored build/)
+  assert.equal(outside.calls.filter((x) => x[0] === 'copy').length, 0)
 })

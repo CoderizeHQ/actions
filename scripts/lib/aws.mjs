@@ -152,6 +152,22 @@ export function awsStore({ s3 = s3Client(), cloudfront = new CloudFrontClient({ 
       return out
     },
 
+    /**
+     * The folder names one level under `prefix` (a delimiter list: one request per 1000 folders, however many objects
+     * each holds).
+     * @returns {Promise<string[]>} names without the prefix or the trailing slash
+     */
+    async folders(bucket, prefix) {
+      const out = []
+      let token
+      do {
+        const res = await s3.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, Delimiter: '/', ContinuationToken: token }))
+        for (const p of res.CommonPrefixes ?? []) out.push(p.Prefix.slice(prefix.length, -1))
+        token = res.IsTruncated ? res.NextContinuationToken : undefined
+      } while (token)
+      return out
+    },
+
     async deleteMany(bucket, keys) {
       for (let i = 0; i < keys.length; i += 1000) {
         const chunk = keys.slice(i, i + 1000)

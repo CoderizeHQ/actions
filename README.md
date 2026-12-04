@@ -256,7 +256,8 @@ still names the run's own commit, which the deploy role trusts as before.
    - reads the manifest for the exact commit (waiting up to 20 minutes for deploy-preview to store it) and records a
      GitHub deployment to `live` whose payload names the commit, the release PR, the approver (or the Renovate PRs),
      the manifest's SHA-256 and the workflow commit;
-   - downloads every stored file and checks its size and SHA-256 against the manifest;
+   - downloads the stored files and checks each one's size and SHA-256 against the manifest: every file, except for a
+     data refresh's version 2 manifest, where only the files live lacks (by MD5 against live's ETags) are downloaded;
    - copies each file with one CopyObject from `_builds/<site>/<commit>/files/` (the only writes the live role may
      make; never a multipart copy, which IAM refuses), deletes what the build doesn't have (same mass-delete guard),
      then checks the bucket holds exactly the build (sizes and MD5 ETags of the checked bytes). A government site
@@ -376,7 +377,25 @@ platform-written refresh workflow (`refresh.yml`, or `refresh-<site>.yml` in an 
    Outside a `data-refresh` dispatch, `commit` must be the run's own commit. It has Contents: read only: no `id-token`, so no AWS role can trust it.
 3. `deploy-preview.yml` with `rebuild-commit` and `refresh-lockfile-sha256`: skips its own build, stores the run's
    `site-build` write-once at `_builds/<site>/<commit>/refreshes/<run>/` (its manifest says `refresh: { run }`), and
-   leaves the preview alone. No secret reaches it.
+   leaves the preview alone. No secret reaches it. It uploads only what changed: its base is the newest complete
+   stored refresh of the same commit (one delimiter list of `refreshes/`, newest run first, passing over any that stopped
+   before its manifest), else the commit's own build, used only if that base was stored by the same actions commit (`workflow_sha`), since a stored object
+   keeps the Content-Type and Cache-Control its storing run gave it. A file whose path, size and SHA-256 match the
+   base's isn't uploaded; its entry in the manifest (`version: 2`) carries `key`, the object the base holds for it,
+   always resolved (never a reference to a reference) and always the same path in a stored build of the same site and
+   commit (`readManifest` refuses anything else, or any `..`). Every object the manifest names, reused ones included,
+   is checked (size and SHA-256) before the manifest is written, so a failed check leaves no manifest for a later
+   refresh to take as its base (another attempt's manifest, if it won the write, is checked too), and release reads, checks and copies each file
+   from its `key`. Stored builds are never deleted, so a referenced object stays put. Version 1 manifests (no `key`)
+   still read and publish as before, and they are still what gets written for everything that reuses nothing: a
+   commit's own build, a content rebuild, and a refresh with no usable base are version 1 in exactly the old format,
+   so a release on an older actions commit (a pinned `v1.x`, or `v1` moved back) reads them. Only a refresh that
+   reuses an object is version 2 (`key` on any other manifest is refused). A version 2 manifest also gives every
+   file's `md5` (its object's ETag, checked with the rest before the manifest is written), so release compares live's
+   ETags (from the listing it already makes) with them and downloads only the files live lacks, checking each against
+   the manifest before anything is written; every other manifest is downloaded in full, as before. Release publishes only its own run's
+   refresh, so a version 2 manifest is read by the actions commit that wrote it; after `v1` moves back, refreshes
+   store in full again as version 1.
 4. `release.yml` with `refresh: true` and `refresh-results` (how build and store ended): verify finds the target again
    and refuses unless both succeeded (so a failed refresh is emailed, never silent); publish copies the run's stored
    refresh, also to a distribution with no names yet (the feed data goes in before an alias move's names move), and
