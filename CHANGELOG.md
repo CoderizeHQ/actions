@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.15.3](https://github.com/CoderizeHQ/actions/compare/v1.15.2...v1.15.3) (2026-12-04)
+
+
+### Bug Fixes
+
+* **deploy-preview:** store data refreshes incrementally, reusing unchanged files through manifest v2 keys ([#80](https://github.com/CoderizeHQ/actions/issues/80)) ([2957c75](https://github.com/CoderizeHQ/actions/commit/2957c75914e9640b6ee98ec6ab7171dca2da6cbb))
+
 ## [1.15.2](https://github.com/CoderizeHQ/actions/compare/v1.15.1...v1.15.2) (2026-12-04)
 
 
