@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.15.2](https://github.com/CoderizeHQ/actions/compare/v1.15.1...v1.15.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* cache only truly content-hashed files as immutable, with one hash rule for cache and delete guard ([#77](https://github.com/CoderizeHQ/actions/issues/77)) ([655c7fb](https://github.com/CoderizeHQ/actions/commit/655c7fb88d0f1d3ea5df0074a06d7ae7b9b62421))
+
 ## [1.15.1](https://github.com/CoderizeHQ/actions/compare/v1.15.0...v1.15.1) (2026-12-03)
 
 
