@@ -49,7 +49,7 @@ export function memoryStore() {
     async head(b, key) {
       calls.push(['head', b, key])
       const o = bucket(b).get(key)
-      return o ? { etag: o.etag, size: o.body.length, sha256: o.sha256 } : null
+      return o ? { etag: o.etag, size: o.body.length, sha256: o.sha256, contentType: o.contentType ?? null, cacheControl: o.cacheControl ?? null } : null
     },
     async putIfAbsent(b, key, body, { contentType, cacheControl, sha256 }) {
       calls.push(['put', b, key])
@@ -80,6 +80,16 @@ export function memoryStore() {
       return [...bucket(b).entries()]
         .filter(([k]) => k.startsWith(prefix))
         .map(([k, o]) => ({ key: k.slice(prefix.length), size: o.body.length, etag: o.etag }))
+    },
+    async folders(b, prefix) {
+      calls.push(['folders', b, prefix])
+      const names = new Set()
+      for (const k of bucket(b).keys()) {
+        if (!k.startsWith(prefix)) continue
+        const rest = k.slice(prefix.length)
+        if (rest.includes('/')) names.add(rest.slice(0, rest.indexOf('/')))
+      }
+      return [...names]
     },
     async deleteMany(b, keys) {
       calls.push(['delete', b, keys.length])

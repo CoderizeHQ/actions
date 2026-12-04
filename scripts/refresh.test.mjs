@@ -136,7 +136,7 @@ test('a refresh is stored write-once in its run\'s own folder, beside the commit
   assert.equal(storedPrefix(site, live, refreshRef(run)), `_builds/${site}/${live}/refreshes/5151/`)
   assert.throws(() => refreshRef('../x'))
 
-  const base = { site, repo, commit: live, workflowSha: '3'.repeat(40), lockfileSha256: '4'.repeat(64), created: 'x', files: [{ path: 'index.html', size: 4, sha256: 'd'.repeat(64) }] }
+  const base = { site, repo, commit: live, workflowSha: '3'.repeat(40), lockfileSha256: '4'.repeat(64), created: 'x', files: [{ path: 'index.html', size: 4, sha256: 'd'.repeat(64), md5: 'e'.repeat(32), contentType: 'text/html; charset=utf-8', cacheControl: 'public, max-age=300', key: storedKey(site, live, 'index.html', refreshRef(run)) }] }
   const m = makeManifest({ ...base, refresh: { run } })
   assert.deepEqual(m.refresh, { run })
   const who = { site, repo, commit: live }

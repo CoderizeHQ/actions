@@ -80,12 +80,21 @@ export function awsStore({ s3 = s3Client(), cloudfront = new CloudFrontClient({ 
       }
     },
 
-    /** @returns {Promise<{ etag: string, size: number, sha256: string | null } | null>} */
+    /**
+     * @returns {Promise<{ etag: string, size: number, sha256: string | null, contentType: string | null,
+     *   cacheControl: string | null } | null>}
+     */
     async head(bucket, key) {
       try {
         const res = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key, ChecksumMode: 'ENABLED' }))
         const sha256 = res.ChecksumSHA256 && res.ChecksumType !== 'COMPOSITE' ? sha256Base64ToHex(res.ChecksumSHA256) : null
-        return { etag: res.ETag, size: res.ContentLength, sha256: sha256 ?? res.Metadata?.sha256 ?? null }
+        return {
+          etag: res.ETag,
+          size: res.ContentLength,
+          sha256: sha256 ?? res.Metadata?.sha256 ?? null,
+          contentType: res.ContentType ?? null,
+          cacheControl: res.CacheControl ?? null,
+        }
       } catch (err) {
         if (missing(err)) return null
         throw err
@@ -147,6 +156,22 @@ export function awsStore({ s3 = s3Client(), cloudfront = new CloudFrontClient({ 
       do {
         const res = await s3.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, ContinuationToken: token }))
         for (const o of res.Contents ?? []) out.push({ key: o.Key.slice(prefix.length), size: o.Size, etag: o.ETag })
+        token = res.IsTruncated ? res.NextContinuationToken : undefined
+      } while (token)
+      return out
+    },
+
+    /**
+     * The folder names directly under `prefix` (ListObjectsV2 with a / delimiter), not the objects in them: a data
+     * refresh's runs under refreshes/, without listing every file each one stored.
+     * @returns {Promise<string[]>}
+     */
+    async folders(bucket, prefix) {
+      const out = []
+      let token
+      do {
+        const res = await s3.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, Delimiter: '/', ContinuationToken: token }))
+        for (const p of res.CommonPrefixes ?? []) out.push(p.Prefix.slice(prefix.length).replace(/\/$/, ''))
         token = res.IsTruncated ? res.NextContinuationToken : undefined
       } while (token)
       return out

@@ -4,7 +4,22 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 
-import { checkRun, DELETE_FLOOR, deleteGuard, liveRoleArn, makeManifest, manifestKey, planSync, previewRoleArn, readManifest, rebuildPrefix, storedKey, storedPrefix } from './build.mjs'
+import {
+  checkRun,
+  DELETE_FLOOR,
+  deleteGuard,
+  hasHashes,
+  isStoredKeyOf,
+  liveRoleArn,
+  makeManifest,
+  manifestKey,
+  planSync,
+  previewRoleArn,
+  readManifest,
+  rebuildPrefix,
+  storedKey,
+  storedPrefix,
+} from './build.mjs'
 import { CACHE_IMMUTABLE, CACHE_SHORT, cacheControlFor, checkPath, contentTypeFor, isContentHashed, walkBuild } from './files.mjs'
 import { checkClaims, decodeClaims } from './oidc.mjs'
 import { notClosedToEveryCrawler, robotsGroups } from './robots.mjs'
@@ -118,6 +133,17 @@ test('an empty build is refused', async () => {
   await assert.rejects(walkBuild(dir), /no files/)
 })
 
+// A version 2 manifest entry for index.html, stored at `key`.
+const entry = (key = storedKey('sbmcdn-com', SHA, 'index.html')) => ({
+  path: 'index.html',
+  size: 4,
+  sha256: 'd'.repeat(64),
+  md5: 'e'.repeat(32),
+  contentType: 'text/html; charset=utf-8',
+  cacheControl: CACHE_SHORT,
+  key,
+})
+
 test('a manifest round-trips, and one for another site, repo or commit is refused', () => {
   const m = makeManifest({
     site: 'sbmcdn-com',
@@ -126,15 +152,74 @@ test('a manifest round-trips, and one for another site, repo or commit is refuse
     workflowSha: 'b'.repeat(40),
     lockfileSha256: 'c'.repeat(64),
     created: '2026-11-14T00:00:00.000Z',
-    files: [{ path: 'index.html', size: 4, sha256: 'd'.repeat(64), md5: 'x' }],
+    files: [entry()],
   })
-  assert.deepEqual(m.files, { 'index.html': { size: 4, sha256: 'd'.repeat(64) } })
+  assert.equal(m.version, 2)
+  assert.deepEqual(m.files, {
+    'index.html': {
+      size: 4,
+      sha256: 'd'.repeat(64),
+      md5: 'e'.repeat(32),
+      content_type: 'text/html; charset=utf-8',
+      cache_control: CACHE_SHORT,
+      key: storedKey('sbmcdn-com', SHA, 'index.html'),
+    },
+  })
   const who = { site: 'sbmcdn-com', repo: 'CoderizeHQ/gate-test-web', commit: SHA }
-  assert.deepEqual(readManifest(m, who), [{ path: 'index.html', size: 4, sha256: 'd'.repeat(64) }])
+  assert.deepEqual(readManifest(m, who), [entry()])
+  assert.equal(hasHashes(readManifest(m, who)), true)
   assert.throws(() => readManifest(m, { ...who, site: 'other-com' }), /site/)
   assert.throws(() => readManifest(m, { ...who, repo: 'CoderizeHQ/x' }), /repo/)
   assert.throws(() => readManifest(m, { ...who, commit: 'e'.repeat(40) }), /commit/)
   assert.throws(() => readManifest({ ...m, files: {} }, who), /no files/)
+  assert.throws(() => readManifest({ ...m, version: 3 }, who), /version 3 is not 1 or 2/)
+  const bad = (change) => readManifest({ ...m, files: { 'index.html': { ...m.files['index.html'], ...change } } }, who)
+  assert.throws(() => bad({ md5: undefined }), /bad entry for index.html/)
+  assert.throws(() => bad({ cache_control: null }), /bad entry for index.html/)
+})
+
+test("a version 1 manifest (stored before version 2) still reads, each file at its own build's key, with no MD5", () => {
+  const v1 = {
+    version: 1,
+    site: 'sbmcdn-com',
+    repo: 'CoderizeHQ/gate-test-web',
+    commit: SHA,
+    workflow_sha: 'b'.repeat(40),
+    lockfile_sha256: 'c'.repeat(64),
+    created: 'x',
+    files: { 'index.html': { size: 4, sha256: 'd'.repeat(64) } },
+  }
+  const who = { site: 'sbmcdn-com', repo: 'CoderizeHQ/gate-test-web', commit: SHA }
+  assert.deepEqual(readManifest(v1, who), [{ path: 'index.html', size: 4, sha256: 'd'.repeat(64), key: storedKey('sbmcdn-com', SHA, 'index.html') }])
+  assert.equal(hasHashes(readManifest(v1, who)), false)
+  const rebuilt = readManifest({ ...v1, rebuild: { run: '4242' } }, { ...who, rebuild: '4242' })
+  assert.equal(rebuilt[0].key, storedKey('sbmcdn-com', SHA, 'index.html', '4242'))
+})
+
+test("a version 2 manifest's keys point only at stored builds of the same site and commit, at the same path", () => {
+  const site = 'sbmcdn-com'
+  assert.ok(isStoredKeyOf(site, SHA, 'index.html', `_builds/${site}/${SHA}/files/index.html`))
+  assert.ok(isStoredKeyOf(site, SHA, 'a/b.html', `_builds/${site}/${SHA}/refreshes/5150/files/a/b.html`))
+  assert.ok(isStoredKeyOf(site, SHA, 'index.html', `_builds/${site}/${SHA}/rebuilds/4242/files/index.html`))
+  for (const key of [
+    `_builds/other-com/${SHA}/files/index.html`,
+    `_builds/${site}/${'e'.repeat(40)}/files/index.html`,
+    `_builds/${site}/${SHA}/files/other.html`,
+    `_builds/${site}/${SHA}/files/x/index.html`,
+    `_builds/${site}/${SHA}/refreshes/x/files/index.html`,
+    `_builds/${site}/${SHA}/refreshes/1/2/files/index.html`,
+    `_builds/${site}/${SHA}/manifest.json`,
+    `sites/${site}/index.html`,
+    undefined,
+  ]) {
+    assert.equal(isStoredKeyOf(site, SHA, 'index.html', key), false, String(key))
+  }
+  const base = { site, repo: 'CoderizeHQ/gate-test-web', commit: SHA, workflowSha: 'b'.repeat(40), lockfileSha256: 'c'.repeat(64), created: 'x' }
+  const elsewhere = makeManifest({ ...base, files: [entry(`_builds/other-com/${SHA}/files/index.html`)] })
+  assert.throws(() => readManifest(elsewhere, { site, repo: base.repo, commit: SHA }), /index.html's key isn't a stored build of sbmcdn-com/)
+  // A refresh pointing at the commit's own build reads, with that key.
+  const reused = makeManifest({ ...base, refresh: { run: '5151' }, files: [entry()] })
+  assert.equal(readManifest(reused, { site, repo: base.repo, commit: SHA, rebuild: { refresh: '5151' } })[0].key, storedKey(site, SHA, 'index.html'))
 })
 
 test('planSync copies new and changed files and deletes the rest', () => {
@@ -318,7 +403,7 @@ test("a content rebuild is stored in its own folder under the commit's, named fo
 })
 
 test("a content rebuild's manifest says which rebuild it is, and only that rebuild's reader takes it", () => {
-  const base = { site: 'sbmcdn-com', repo: 'CoderizeHQ/gate-test-web', commit: SHA, workflowSha: 'b'.repeat(40), lockfileSha256: 'c'.repeat(64), created: 'x', files: [{ path: 'index.html', size: 4, sha256: 'd'.repeat(64) }] }
+  const base = { site: 'sbmcdn-com', repo: 'CoderizeHQ/gate-test-web', commit: SHA, workflowSha: 'b'.repeat(40), lockfileSha256: 'c'.repeat(64), created: 'x', files: [entry(storedKey('sbmcdn-com', SHA, 'index.html', '4242'))] }
   const m = makeManifest({ ...base, rebuild: { run: '4242', contentSha256: 'e'.repeat(64) } })
   assert.deepEqual(m.rebuild, { run: '4242', content_sha256: 'e'.repeat(64) })
   assert.equal('rebuild' in makeManifest(base), false)

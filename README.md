@@ -159,13 +159,32 @@ so its PRs run on GitHub-hosted runners and exercise the fallback end to end:
      Government sites below) at `_builds/<site>/<commit>/files/<path>`, every write
      `If-None-Match: *` with its SHA-256 checksum; an existing complete build for the commit (its `manifest.json` is
      there) is reused, not an error;
-   - writes `_builds/<site>/<commit>/manifest.json` last (the contract's format, with `workflow_sha` from the job's OIDC
-     token), then checks every stored file against it;
+   - checks every file it stored (size, S3's SHA-256, an ETag that is the MD5), then writes
+     `_builds/<site>/<commit>/manifest.json` last (the format below, with `workflow_sha` from the job's OIDC token), so
+     a manifest means a complete, checked build;
    - if the commit is still main's head, copies the stored build into `sites/<site>/` server-side, keeping each file's
      Cache-Control (below), deletes what the build no longer has inside `sites/<site>/` only, behind the mass-delete
      guard (below);
    - invalidates `/sites/<site>/*` on the preview distribution only when something changed, and waits for it.
 3. `notify` (only when `build` or `deploy` failed): emails ops@coderize.dev (see Notifications).
+
+**The manifest** (`makeManifest` and `readManifest` in `scripts/lib/build.mjs`). Version 2, written since C3186,
+lists every file of the build with its `size`, `sha256`, `md5` (the ETag S3 gives it), the `content_type` and
+`cache_control` it is stored with, and `key`: where its bytes are. For a commit's own build and a content rebuild that
+is always the build's own `files/<path>`. A data refresh stores only the files whose bytes or headers differ from its
+**base**, the commit's newest other stored refresh with a manifest (or, before the first, the commit's own build), and
+its manifest points every unchanged file at the base's key for it, so the key may be in another folder of the same
+commit (`base` names the manifest they came from). A key may only be a stored build of the same site and commit at the
+same path; `readManifest` refuses anything else. A reference stays valid for good: stored builds are write-once,
+nothing may delete them, and the lifecycle expires only noncurrent versions (which write-once never makes) and a
+retired site's folder (platform `aws/preview/hosting.tf`; the Government builds bucket is Object-Locked as well). A
+version 1 manifest (every build stored up to 1.15.2) has only `size` and `sha256`, every file at the build's own key,
+and still reads exactly as before, so rollback to any older build works unchanged. A refresh whose base is a version 1
+build asks S3 for each candidate's headers and checksum once (a HEAD), since its manifest doesn't record them.
+
+Measured before (lapeerrealty.com, every 3 hours): a refresh stored all ~15,800 files, a PUT, a HEAD and a GET each, to
+change about 600: about 135,000 PUTs a day, about $22 a month of the preview account's bill, and 1.7 GB a day of
+storage that can never be deleted. Now it stores only the ~600 that changed (plus the manifest).
 
 **Content-hashed files** (`isContentHashed` in `scripts/lib/files.mjs`) are the one rule behind both the cache headers
 and the mass-delete guard, so the two can't disagree. A file is content-hashed when it is in `assets/` or `_astro/` at
@@ -256,10 +275,14 @@ still names the run's own commit, which the deploy role trusts as before.
    - reads the manifest for the exact commit (waiting up to 20 minutes for deploy-preview to store it) and records a
      GitHub deployment to `live` whose payload names the commit, the release PR, the approver (or the Renovate PRs),
      the manifest's SHA-256 and the workflow commit;
-   - downloads every stored file and checks its size and SHA-256 against the manifest;
-   - copies each file with one CopyObject from `_builds/<site>/<commit>/files/` (the only writes the live role may
-     make; never a multipart copy, which IAM refuses), deletes what the build doesn't have (same mass-delete guard),
-     then checks the bucket holds exactly the build (sizes and MD5 ETags of the checked bytes). A government site
+   - downloads the stored files and checks each one's size, SHA-256 and MD5 against the manifest: for a version 2
+     manifest only the files live lacks (live's ETags, from the listing it makes anyway, against the manifest's MD5s),
+     and for a version 1 manifest (a build stored by 1.15.2 or earlier) every file, as before. Nothing is written until every
+     file it will copy has been checked, so a missing or altered file stops the release with live untouched;
+   - copies each of those with one CopyObject from its key under `_builds/<site>/<commit>/` (the only writes the live
+     role may make; never a multipart copy, which IAM refuses; a data refresh's unchanged files are an earlier build's
+     keys), deletes what the build doesn't have (same mass-delete guard), then checks the bucket holds exactly the
+     build (every file's size and MD5 ETag against the manifest's). A government site
      deletes nothing and refuses a dropped page without a redirect (Government sites, below);
    - invalidates `/*` and waits, then checks the live home page and robots.txt are this build's bytes, robots.txt
      doesn't block every crawler and names a sitemap on the site's own host, and the sitemap answers. A site whose
@@ -376,7 +399,8 @@ platform-written refresh workflow (`refresh.yml`, or `refresh-<site>.yml` in an 
    Outside a `data-refresh` dispatch, `commit` must be the run's own commit. It has Contents: read only: no `id-token`, so no AWS role can trust it.
 3. `deploy-preview.yml` with `rebuild-commit` and `refresh-lockfile-sha256`: skips its own build, stores the run's
    `site-build` write-once at `_builds/<site>/<commit>/refreshes/<run>/` (its manifest says `refresh: { run }`), and
-   leaves the preview alone. No secret reaches it.
+   leaves the preview alone. No secret reaches it. It stores only the files that changed since the commit's newest
+   stored refresh, and its manifest points the rest at that refresh's keys (deploy-preview, "The manifest").
 4. `release.yml` with `refresh: true` and `refresh-results` (how build and store ended): verify finds the target again
    and refuses unless both succeeded (so a failed refresh is emailed, never silent); publish copies the run's stored
    refresh, also to a distribution with no names yet (the feed data goes in before an alias move's names move), and
@@ -526,6 +550,12 @@ says how many pages were built and how many scanned, with a row per sampled fami
 
 ## Not done yet
 
+- Platform's fleet report (its `scripts/lib/collect.mjs` and `scripts/lib/drift.mjs` `compareLive`) compares live with
+  the listing of the stored build's own `files/` folder, so it reports a data refresh's reused files (version 2 keys in
+  an earlier build's folder) as missing from the stored build. It should read each file's `key` and `md5` from a
+  version 2 manifest instead. Until then only its lapeerrealty-com row is affected; releases are not.
+- A data refresh's base is a stored build of the same commit only, so a refresh site's first refresh after a release
+  of a new commit (the release with its feed data) stores every file the commit's own build lacks.
 - The canary covers `deploy-preview` only; `release.yml`, `ci-site` and `axe` on the canary channel come later
   (platform's `docs/release-safety.md`). So release's `account` input and never delete (Government sites) are proved by
   the tests, not by a canary run.

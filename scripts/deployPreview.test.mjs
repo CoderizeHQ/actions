@@ -8,7 +8,7 @@ import { test } from 'node:test'
 
 import { publishPreview, storeBuild } from './deployPreview.mjs'
 import { manifestKey, PREVIEW_BUCKET, PREVIEW_DISTRIBUTION, storedKey } from './lib/build.mjs'
-import { CACHE_IMMUTABLE } from './lib/files.mjs'
+import { CACHE_IMMUTABLE, CACHE_SHORT, hashes } from './lib/files.mjs'
 import { memoryStore } from './lib/memoryStore.mjs'
 
 const site = 'sbmcdn-com'
@@ -42,7 +42,16 @@ test('stores the build write-once with its manifest last, then publishes it', as
   const puts = store.calls.filter((c) => c[0] === 'put').map((c) => c[2])
   assert.equal(puts.at(-1), manifestKey(site, commit), 'manifest written last')
   const manifest = JSON.parse((await store.get(PREVIEW_BUCKET, manifestKey(site, commit))).body)
-  assert.equal(manifest.version, 1)
+  assert.equal(manifest.version, 2)
+  assert.deepEqual(manifest.files['index.html'], {
+    size: 13,
+    sha256: hashes(Buffer.from('<h1>home</h1>')).sha256,
+    md5: hashes(Buffer.from('<h1>home</h1>')).md5,
+    content_type: 'text/html; charset=utf-8',
+    cache_control: CACHE_SHORT,
+    key: storedKey(site, commit, 'index.html'),
+  })
+  assert.equal('base' in manifest, false, "a commit's own build stores every file itself")
   assert.equal(manifest.workflow_sha, '2'.repeat(40))
   assert.equal(manifest.lockfile_sha256, '3'.repeat(64))
   assert.ok(manifest.files['manifest.json'], "a site's own manifest.json doesn't collide with the build manifest")

@@ -32,9 +32,12 @@
 //    distribution still serves its domain, so this release publishes to the new one and checks it on its own
 //    *.cloudfront.net name, before the names move over;
 // 1. reads the stored build's manifest for that exact commit, waiting for deploy-preview to finish storing it;
-// 2. downloads every stored file and checks it against the manifest's size and SHA-256;
-// 3. copies it into coderizehq-live-<site> server-side from _builds/<site>/<commit>/ (the only writes the live role
-//    may make), and deletes what the build doesn't have, refusing a mass delete;
+// 2. downloads the stored files and checks each against the manifest's size and SHA-256 (and MD5): every file for a
+//    version 1 manifest (a build stored before version 2), and for a version 2 one only those live doesn't already
+//    have, told by comparing live's ETags with the manifest's MD5s (lib/build.mjs, "The manifest");
+// 3. copies them into coderizehq-live-<site> server-side, each from its key under _builds/<site>/<commit>/ (the only
+//    writes the live role may make; a data refresh's unchanged files are an earlier build's keys), and deletes what
+//    the build doesn't have, refusing a mass delete. Nothing is written until every file to copy has been checked;
 // 4. checks the live bucket again: every file there, by size and ETag (the MD5 of the checked bytes), nothing extra;
 // 5. clears the live cache and waits for that, then checks the live home page and robots.txt serve this build and
 //    the sitemap answers. A site the live home page answers with `X-Robots-Tag: noindex` is noindex on purpose: that
@@ -62,6 +65,7 @@ import {
   checkSite,
   DEFAULT_MAX_DELETE_SHARE,
   GOVERNMENT_REDIRECT_STORE,
+  hasHashes,
   isPage,
   refreshRef,
   deleteGuard,
@@ -73,7 +77,6 @@ import {
   planSync,
   pool,
   readManifest,
-  storedKey,
 } from './lib/build.mjs'
 import { hashes, plainEtag } from './lib/files.mjs'
 import { notClosedToEveryCrawler } from './lib/robots.mjs'
@@ -274,20 +277,35 @@ export async function publishLive({ store, site, repo, commit, rebuild = null, a
   stored ??= await waitForManifest({ store, site, commit, rebuild, account, waitMs, pollMs, log })
   const manifestSha256 = hashes(stored.body).sha256
   const manifest = readManifest(JSON.parse(stored.body.toString('utf8')), { site, repo, commit, rebuild })
+  const keys = new Map(manifest.map((f) => [f.path, f.key]))
 
-  // The bytes themselves, not S3's word for them: this is what goes live.
-  const files = await pool(manifest, PARALLEL, async (f) => {
-    const obj = await store.get(builds, storedKey(site, commit, f.path, rebuild))
-    if (!obj) throw new Error(`stored build is missing ${f.path}`)
+  // The bytes themselves, not S3's word for them: this is what goes live. Each file is read from its key, which in a
+  // data refresh may be an earlier build's (lib/build.mjs, "The manifest").
+  const download = async (f) => {
+    const obj = await store.get(builds, f.key)
+    if (!obj) throw new Error(`stored build is missing ${f.path} (${f.key})`)
     const h = hashes(obj.body)
-    if (h.size !== f.size || h.sha256 !== f.sha256) throw new Error(`stored ${f.path} doesn't match the manifest`)
+    if (h.size !== f.size || h.sha256 !== f.sha256 || (f.md5 && h.md5 !== f.md5)) throw new Error(`stored ${f.path} (${f.key}) doesn't match the manifest`)
     if (plainEtag(obj.etag) !== h.md5) throw new Error(`stored ${f.path} has an ETag that isn't its MD5, so live can't be checked by ETag`)
-    return { ...f, etag: h.md5 }
-  })
-  log(`stored build checked: ${files.length} files match manifest ${manifestSha256}`)
+    return { path: f.path, size: f.size, sha256: f.sha256, etag: h.md5 }
+  }
 
   const bucket = liveBucket(site)
   const current = (await store.list(bucket, '')).map((c) => ({ key: c.key, etag: plainEtag(c.etag) }))
+  let files
+  if (hasHashes(manifest)) {
+    // A version 2 manifest gives each file's MD5, which is the ETag live has for it once published, so only what live
+    // lacks is downloaded (and checked) before anything is written. What live already has is those bytes; step 4 checks
+    // every file there by size and ETag afterwards, as for any release.
+    const lacking = new Set(planSync(manifest.map((f) => ({ path: f.path, etag: f.md5 })), current).copies)
+    await pool(manifest.filter((f) => lacking.has(f.path)), PARALLEL, download)
+    files = manifest.map((f) => ({ path: f.path, size: f.size, sha256: f.sha256, etag: f.md5 }))
+    log(`stored build checked: ${lacking.size} of ${files.length} files downloaded and match manifest ${manifestSha256}; live already has the other ${files.length - lacking.size} by MD5`)
+  } else {
+    // A version 1 manifest (a build stored before version 2) has no MD5s: every file is downloaded, as it always was.
+    files = await pool(manifest, PARALLEL, download)
+    log(`stored build checked: ${files.length} files match manifest ${manifestSha256}`)
+  }
   const plan = planSync(files, current)
 
   // Never delete: what the build no longer has stays on live, and a dropped page needs a redirect, read from the
@@ -311,7 +329,7 @@ export async function publishLive({ store, site, repo, commit, rebuild = null, a
 
   // A locked bucket's writes carry a checksum: copies into one ask S3 for the copy's SHA-256.
   const copyOptions = neverDelete ? [{ checksum: 'SHA256' }] : []
-  await pool(plan.copies, PARALLEL, (file) => store.copy(builds, storedKey(site, commit, file, rebuild), bucket, file, ...copyOptions))
+  await pool(plan.copies, PARALLEL, (file) => store.copy(builds, keys.get(file), bucket, file, ...copyOptions))
   if (plan.deletes.length) await store.deleteMany(bucket, plan.deletes)
   log(`live: ${plan.copies.length} copied, ${plan.deletes.length} deleted, ${plan.unchanged} unchanged`)
 

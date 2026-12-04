@@ -81,6 +81,8 @@ export const rebuildPrefix = (site, commit, run) => `${buildPrefix(site, commit)
 // It is stored the same way, beside the commit's first build, in a folder named for the run that built it:
 // _builds/<site>/<commit>/refreshes/<run>/. IAM is unaffected: every grant is on _builds/<site>/*.
 export const refreshPrefix = (site, commit, run) => `${buildPrefix(site, commit)}refreshes/${checkRun(run)}/`
+/** The folder holding every data refresh of a commit, one subfolder per run. */
+export const refreshesPrefix = (site, commit) => `${buildPrefix(site, commit)}refreshes/`
 
 /**
  * Which stored build of a commit, as the key helpers below take it: null (the commit's own), a run id (a content
@@ -103,18 +105,33 @@ export const previewInvalidationPath = (site) => `/${previewPrefix(site)}*`
 /** A content hash, as platform's content check sends it: SHA-256 in hex. */
 export const CONTENT_SHA256 = /^[0-9a-f]{64}$/
 
+// The manifest. Version 1 (every build stored up to 1.15.2) lists each file's size and SHA-256, and the file is at
+// storedKey(site, commit, path, <the build's own ref>). Version 2 (every build stored since) lists, for each file of
+// the full build, also its MD5 (the ETag S3 gives it, so release can tell what live already has without downloading
+// it), the Content-Type and Cache-Control it is stored with, and `key`: where its bytes are. That is the build's own
+// files/<path>, or, for a data refresh, the same path in an earlier stored build of the same commit whose bytes and
+// headers are identical (deployPreview.mjs storeBuild), so a refresh stores only what changed. Such a reference stays
+// valid for good: stored builds are write-once and undeletable (platform aws/preview/hosting.tf: every write to
+// _builds/* must be If-None-Match: *, s3:DeleteObject and s3:DeleteObjectVersion are denied to everyone, and the
+// lifecycle expires only noncurrent versions, which write-once never makes, and a retired site's whole folder; the
+// Government account's builds bucket is also Object-Locked). `base` names the manifest the references came from.
+export const MANIFEST_VERSION = 2
+
 /**
  * @param {{ site: string, repo: string, commit: string, workflowSha: string, lockfileSha256: string,
- *   created: string, files: { path: string, size: number, sha256: string }[],
- *   rebuild?: { run: string, contentSha256: string | null } | null, refresh?: { run: string } | null }} b `rebuild`: a
- *   content rebuild's run and the content hash platform sent; `refresh`: a data refresh's run (the manifest says which
- *   it is; a commit's first build has neither field)
+ *   created: string, files: { path: string, size: number, sha256: string, md5: string, contentType: string,
+ *   cacheControl: string, key: string }[], rebuild?: { run: string, contentSha256: string | null } | null,
+ *   refresh?: { run: string } | null, base?: { key: string, sha256: string } | null }} b `rebuild`: a content
+ *   rebuild's run and the content hash platform sent; `refresh`: a data refresh's run (the manifest says which it is; a
+ *   commit's first build has neither field); `base`: the stored build a refresh reuses files from
  */
 export function makeManifest(b) {
   const files = {}
-  for (const f of b.files) files[f.path] = { size: f.size, sha256: f.sha256 }
+  for (const f of b.files) {
+    files[f.path] = { size: f.size, sha256: f.sha256, md5: f.md5, content_type: f.contentType, cache_control: f.cacheControl, key: f.key }
+  }
   return {
-    version: 1,
+    version: MANIFEST_VERSION,
     site: checkSite(b.site),
     repo: b.repo,
     commit: checkSha(b.commit),
@@ -123,18 +140,33 @@ export function makeManifest(b) {
     created: b.created,
     ...(b.rebuild ? { rebuild: { run: checkRun(b.rebuild.run), content_sha256: b.rebuild.contentSha256 ?? null } } : {}),
     ...(b.refresh ? { refresh: { run: checkRun(b.refresh.run) } } : {}),
+    ...(b.base ? { base: { key: b.base.key, sha256: b.base.sha256 } } : {}),
     files,
   }
 }
 
 /**
+ * Whether `key` is where a stored build of this site and commit keeps `file`: its own files/, a content rebuild's or a
+ * data refresh's. A version 2 manifest may point only there, never at another site or commit.
+ */
+export function isStoredKeyOf(site, commit, file, key) {
+  const prefix = buildPrefix(site, commit)
+  if (typeof key !== 'string' || !key.startsWith(prefix) || !key.endsWith(`/files/${file}`)) return false
+  const folder = key.slice(prefix.length, key.length - `files/${file}`.length)
+  return folder === '' || /^(rebuilds|refreshes)\/[1-9]\d{0,19}\/$/.test(folder)
+}
+
+/**
  * Checks a stored manifest belongs to this site, repo and commit (and, with `rebuild`, to that content rebuild's run,
- * or to a refreshRef's data refresh) and is well-formed.
- * @returns {{ path: string, size: number, sha256: string }[]} its files, sorted
+ * or to a refreshRef's data refresh) and is well-formed. A version 1 manifest (stored before version 2) reads as it
+ * always did, each file at the build's own key; a version 2 one also gives each file's MD5, headers and key.
+ * @returns {{ path: string, size: number, sha256: string, key: string, md5?: string, contentType?: string,
+ *   cacheControl?: string }[]} its files, sorted; `md5` only from a version 2 manifest
  */
 export function readManifest(manifest, { site, repo, commit, rebuild = null }) {
   const problems = []
-  if (manifest?.version !== 1) problems.push(`manifest version ${manifest?.version} is not 1`)
+  const version = manifest?.version
+  if (version !== 1 && version !== MANIFEST_VERSION) problems.push(`manifest version ${version} is not 1 or ${MANIFEST_VERSION}`)
   if (manifest?.site !== site) problems.push(`manifest is for site ${manifest?.site}, not ${site}`)
   if (manifest?.repo !== repo) problems.push(`manifest is for repo ${manifest?.repo}, not ${repo}`)
   if (manifest?.commit !== commit) problems.push(`manifest is for commit ${manifest?.commit}, not ${commit}`)
@@ -150,10 +182,26 @@ export function readManifest(manifest, { site, repo, commit, rebuild = null }) {
   if (entries.length === 0) problems.push('manifest lists no files')
   for (const [file, f] of entries) {
     if (!Number.isInteger(f?.size) || !/^[0-9a-f]{64}$/.test(f?.sha256 ?? '')) problems.push(`bad entry for ${file}`)
+    else if (version === MANIFEST_VERSION) {
+      if (!/^[0-9a-f]{32}$/.test(f.md5 ?? '') || typeof f.content_type !== 'string' || typeof f.cache_control !== 'string') problems.push(`bad entry for ${file}`)
+      // Only where this site's commit is stored: release reads and copies from the key, so a manifest can't send it
+      // anywhere else (IAM would refuse another site's anyway).
+      else if (!isStoredKeyOf(site, commit, file, f.key)) problems.push(`${file}'s key isn't a stored build of ${site} at ${commit}`)
+    }
   }
   if (problems.length) throw new Error(problems.join('; '))
-  return entries.map(([file, f]) => ({ path: file, size: f.size, sha256: f.sha256 })).sort((a, b) => (a.path < b.path ? -1 : 1))
+  const own = (file) => storedKey(site, commit, file, rebuild)
+  return entries
+    .map(([file, f]) =>
+      version === MANIFEST_VERSION
+        ? { path: file, size: f.size, sha256: f.sha256, md5: f.md5, contentType: f.content_type, cacheControl: f.cache_control, key: f.key }
+        : { path: file, size: f.size, sha256: f.sha256, key: own(file) },
+    )
+    .sort((a, b) => (a.path < b.path ? -1 : 1))
 }
+
+/** Whether every file of a read manifest (readManifest) carries its MD5: a version 2 build. */
+export const hasHashes = (files) => files.length > 0 && files.every((f) => typeof f.md5 === 'string')
 
 /**
  * What to copy and delete so `current` (keys relative to the folder, with their ETags) matches the build.
