@@ -256,7 +256,8 @@ still names the run's own commit, which the deploy role trusts as before.
    - reads the manifest for the exact commit (waiting up to 20 minutes for deploy-preview to store it) and records a
      GitHub deployment to `live` whose payload names the commit, the release PR, the approver (or the Renovate PRs),
      the manifest's SHA-256 and the workflow commit;
-   - downloads every stored file and checks its size and SHA-256 against the manifest;
+   - downloads the stored files and checks each one's size and SHA-256 against the manifest: every file, except for a
+     data refresh's version 2 manifest, where only the files live lacks (by MD5 against live's ETags) are downloaded;
    - copies each file with one CopyObject from `_builds/<site>/<commit>/files/` (the only writes the live role may
      make; never a multipart copy, which IAM refuses), deletes what the build doesn't have (same mass-delete guard),
      then checks the bucket holds exactly the build (sizes and MD5 ETags of the checked bytes). A government site
@@ -389,7 +390,10 @@ platform-written refresh workflow (`refresh.yml`, or `refresh-<site>.yml` in an 
    still read and publish as before, and they are still what gets written for everything that reuses nothing: a
    commit's own build, a content rebuild, and a refresh with no usable base are version 1 in exactly the old format,
    so a release on an older actions commit (a pinned `v1.x`, or `v1` moved back) reads them. Only a refresh that
-   reuses an object is version 2 (`key` on any other manifest is refused). Release publishes only its own run's
+   reuses an object is version 2 (`key` on any other manifest is refused). A version 2 manifest also gives every
+   file's `md5` (its object's ETag, checked with the rest before the manifest is written), so release compares live's
+   ETags (from the listing it already makes) with them and downloads only the files live lacks, checking each against
+   the manifest before anything is written; every other manifest is downloaded in full, as before. Release publishes only its own run's
    refresh, so a version 2 manifest is read by the actions commit that wrote it; after `v1` moves back, refreshes
    store in full again as version 1.
 4. `release.yml` with `refresh: true` and `refresh-results` (how build and store ended): verify finds the target again

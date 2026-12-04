@@ -186,6 +186,7 @@ test('a refresh with a base PUTs only the files that changed, and names the base
   assert.equal('key' in first.manifest.files['listings/a/index.html'], false)
 
   // The next one's base is that refresh; what it reused from the commit's build keeps the commit's key (no chain).
+  const secondFrom = store.calls.length
   const second = await refreshOf(store, { ...listings, 'listings/a/index.html': '<h1>a, $95k</h1>', 'listings/c/index.html': '<h1>c</h1>', 'index.html': '<h1>501 listings</h1>' }, '200')
   assert.deepEqual(putsUnder(store, '200').sort(), [manifestKey(site, commit, refreshRef('200')), storedKey(site, commit, 'index.html', refreshRef('200'))].sort())
   assert.ok(second.lines.includes('reusing 4 unchanged files from data refresh 100'), second.lines.join('\n'))
@@ -202,10 +203,16 @@ test('a refresh with a base PUTs only the files that changed, and names the base
     const o = store.buckets.get(PREVIEW_BUCKET).get(key)
     assert.ok(o, `${file}: ${key} holds the object`)
   }
-  // The check covered every object the manifest names, the reused ones included, and found the base with one folder list.
-  const heads = store.calls.filter((c) => c[0] === 'head').map((c) => c[2])
-  for (const key of Object.values(keys)) assert.ok(heads.includes(key), key)
-  assert.ok(store.calls.some((c) => c[0] === 'folders' && c[2] === `_builds/${site}/${commit}/refreshes/`))
+  // This refresh's own check (its calls only, not the earlier builds') covered every object its manifest names, the
+  // reused ones included, each before the manifest PUT; and it found the base with one folder list.
+  const calls = store.calls.slice(secondFrom)
+  const manifestAt = calls.findIndex((c) => c[0] === 'put' && c[2] === manifestKey(site, commit, refreshRef('200')))
+  assert.ok(manifestAt > 0)
+  for (const key of Object.values(keys)) {
+    const at = calls.findIndex((c) => c[0] === 'head' && c[2] === key)
+    assert.ok(at >= 0 && at < manifestAt, `${key} checked before the manifest PUT`)
+  }
+  assert.ok(calls.some((c) => c[0] === 'folders' && c[2] === `_builds/${site}/${commit}/refreshes/`))
   assert.equal(store.calls.filter((c) => c[0] === 'list').length, 0, 'never lists the objects of old refreshes')
   // The same run again reuses its own stored refresh, as before.
   assert.equal((await refreshOf(store, listings, '200')).stored.reused, true)

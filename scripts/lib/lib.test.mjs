@@ -340,7 +340,7 @@ test('only a data refresh that reuses an object writes version 2; a key anywhere
   const sha = (c) => c.repeat(64)
   const fields = { site, repo, commit: SHA, workflowSha: 'b'.repeat(40), lockfileSha256: 'c'.repeat(64), created: 'x' }
   const plain = [{ path: 'index.html', size: 4, sha256: sha('d') }]
-  const reused = [{ path: 'index.html', size: 4, sha256: sha('d'), key: storedKey(site, SHA, 'index.html') }]
+  const reused = [{ path: 'index.html', size: 4, sha256: sha('d'), key: storedKey(site, SHA, 'index.html'), md5: '0'.repeat(32) }]
   const v1Shape = (m) => {
     assert.equal(m.version, 1)
     assert.deepEqual(m.files, { 'index.html': { size: 4, sha256: sha('d') } })
@@ -378,10 +378,10 @@ test('manifest v2: a reused entry keeps its key, and readManifest resolves and c
   const m = makeManifest({
     ...base,
     files: [
-      { path: 'index.html', size: 4, sha256: sha('d'), key: own },
-      { path: 'listings/a/index.html', size: 5, sha256: sha('e'), key: storedKey(site, SHA, 'listings/a/index.html', refreshRef('100')) },
-      { path: 'listings/b/index.html', size: 6, sha256: sha('f'), key: storedKey(site, SHA, 'listings/b/index.html', refreshRef('200')) },
-      { path: 'new.html', size: 7, sha256: sha('a') },
+      { path: 'index.html', size: 4, sha256: sha('d'), md5: 'd'.repeat(32), key: own },
+      { path: 'listings/a/index.html', size: 5, sha256: sha('e'), md5: 'e'.repeat(32), key: storedKey(site, SHA, 'listings/a/index.html', refreshRef('100')) },
+      { path: 'listings/b/index.html', size: 6, sha256: sha('f'), md5: 'f'.repeat(32), key: storedKey(site, SHA, 'listings/b/index.html', refreshRef('200')) },
+      { path: 'new.html', size: 7, sha256: sha('a'), md5: 'a'.repeat(32) },
     ],
   })
   assert.equal(m.version, 2)

@@ -152,6 +152,14 @@ export function makeManifest(b) {
     files[f.path] = { size: f.size, sha256: f.sha256, ...(foreign ? { key: f.key } : {}) }
     reuses ||= foreign
   }
+  // A version 2 manifest also gives every file's MD5 (the ETag S3 gives its object), so release can tell what live
+  // already has from its listing and download only the rest. A version 1 manifest stays exactly as it was.
+  if (reuses) {
+    for (const f of b.files) {
+      if (!/^[0-9a-f]{32}$/.test(f.md5 ?? '')) throw new Error(`${f.path} has no MD5, which a version 2 manifest gives every file`)
+      files[f.path].md5 = f.md5
+    }
+  }
   return {
     version: reuses ? MANIFEST_VERSION : 1,
     site,
@@ -170,8 +178,9 @@ export function makeManifest(b) {
  * Checks a stored manifest belongs to this site, repo and commit (and, with `rebuild`, to that content rebuild's run,
  * or to a refreshRef's data refresh) and is well-formed. Reads version 1 and 2 (MANIFEST_VERSION above); only a data
  * refresh's entries may carry `key`.
- * @returns {{ path: string, size: number, sha256: string, key: string }[]} its files, sorted, each with the key of the
- *   object that holds it: its `key` (version 2), or its place in this build's own files/
+ * @returns {{ path: string, size: number, sha256: string, key: string, md5?: string }[]} its files, sorted, each with the
+ *   key of the object that holds it: its `key` (version 2), or its place in this build's own files/; `md5` only from a
+ *   version 2 manifest that gives it
  */
 export function readManifest(manifest, { site, repo, commit, rebuild = null }) {
   const problems = []
@@ -197,12 +206,22 @@ export function readManifest(manifest, { site, repo, commit, rebuild = null }) {
       else if (!refreshRun) problems.push(`${file} names a key, which only a data refresh's manifest can`)
       else if (!isStoredKeyFor(f.key, { site, commit, file })) problems.push(`${file}'s key ${JSON.stringify(f.key)} isn't ${file} in a stored build of ${site} ${commit}`)
     }
+    if (version === 2 && f && Object.hasOwn(f, 'md5') && !/^[0-9a-f]{32}$/.test(f.md5 ?? '')) problems.push(`bad MD5 for ${file}`)
   }
   if (problems.length) throw new Error(problems.join('; '))
   return entries
-    .map(([file, f]) => ({ path: file, size: f.size, sha256: f.sha256, key: f.key ?? storedKey(site, commit, file, rebuild) }))
+    .map(([file, f]) => ({
+      path: file,
+      size: f.size,
+      sha256: f.sha256,
+      key: f.key ?? storedKey(site, commit, file, rebuild),
+      ...(version === 2 && f.md5 ? { md5: f.md5 } : {}),
+    }))
     .sort((a, b) => (a.path < b.path ? -1 : 1))
 }
+
+/** Whether every file of a read manifest (readManifest) gives its MD5: a data refresh's version 2 manifest. */
+export const hasMd5s = (files) => files.length > 0 && files.every((f) => typeof f.md5 === 'string')
 
 /**
  * What to copy and delete so `current` (keys relative to the folder, with their ETags) matches the build.
