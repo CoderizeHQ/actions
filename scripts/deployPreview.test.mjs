@@ -226,6 +226,58 @@ test("a refresh reuses nothing from a base another actions commit stored, or whe
   await refreshOf(store, { ...listings, 'index.html': 'x' }, '1000', { workflowSha: '9'.repeat(40) })
   const later = await refreshOf(store, { ...listings, 'index.html': 'x' }, '1001', { workflowSha: '9'.repeat(40) })
   assert.ok(later.lines.includes('reusing 4 unchanged files from data refresh 1000'), later.lines.join('\n'))
+
+  // Any number of newer runs that stopped early are passed over: the base is still the newest complete refresh, not
+  // the commit's own build and not a full store.
+  for (const r of ['2000', '2001', '2002', '2003', '2004']) store.seed(PREVIEW_BUCKET, storedKey(site, commit, 'index.html', refreshRef(r)), 'half')
+  const past = await refreshOf(store, { ...listings, 'index.html': 'x' }, '3000', { workflowSha: '9'.repeat(40) })
+  assert.ok(past.lines.includes('reusing 4 unchanged files from data refresh 1001'), past.lines.join('\n'))
+  assert.equal(putsUnder(store, '3000').length, 1, 'only the manifest')
+})
+
+test("a refresh whose reused object fails the check writes no manifest, so no later refresh takes it as a base", async () => {
+  const store = memoryStore()
+  await storeBuild({ store, buildDir: await build(listings), ...common })
+  // The commit's build object listings/b went bad after its manifest was written.
+  store.seed(PREVIEW_BUCKET, storedKey(site, commit, 'listings/b/index.html'), 'tampered')
+  await assert.rejects(refreshOf(store, listings, '100'), /listings\/b\/index\.html/)
+  assert.equal(await store.get(PREVIEW_BUCKET, manifestKey(site, commit, refreshRef('100'))), null, 'no manifest for a build that failed its check')
+  const manifestPut = store.calls.findIndex((c) => c[0] === 'put' && c[2] === manifestKey(site, commit, refreshRef('100')))
+  assert.equal(manifestPut, -1)
+
+  // The next refresh doesn't inherit the bad reference from run 100: its base is the commit's own build again, and
+  // it fails the same way rather than storing a manifest that names the bad object.
+  await assert.rejects(refreshOf(store, listings, '200'), /listings\/b\/index\.html/)
+  assert.equal(await store.get(PREVIEW_BUCKET, manifestKey(site, commit, refreshRef('200'))), null)
+})
+
+test("a refresh checks its objects before its manifest, once, and checks another run's manifest if that one won", async () => {
+  const store = memoryStore()
+  await storeBuild({ store, buildDir: await build(listings), ...common })
+  const before = store.calls.length
+  await refreshOf(store, { ...listings, 'index.html': 'changed' }, '100')
+  const calls = store.calls.slice(before)
+  const manifestAt = calls.findIndex((c) => c[0] === 'put' && c[2] === manifestKey(site, commit, refreshRef('100')))
+  const heads = calls.map((c, i) => [c, i]).filter(([c]) => c[0] === 'head')
+  assert.equal(heads.length, 4, 'one HEAD per file, none repeated after the manifest')
+  assert.ok(heads.every(([, i]) => i < manifestAt), 'every HEAD before the manifest PUT')
+
+  // Another attempt of the same run wrote its manifest between this run's check and its write: that manifest is the
+  // one used, so it is checked too, and a bad object it names stops the run.
+  const race = memoryStore()
+  await storeBuild({ store: race, buildDir: await build(listings), ...common })
+  const putIfAbsent = race.putIfAbsent.bind(race)
+  const theirs = manifestKey(site, commit, refreshRef('100'))
+  race.putIfAbsent = async (b, key, body, opts) => {
+    if (key === theirs) {
+      const other = JSON.parse(body)
+      other.created = '2000-01-01T00:00:00.000Z'
+      race.seed(b, key, `${JSON.stringify(other, null, 2)}\n`)
+      race.seed(PREVIEW_BUCKET, storedKey(site, commit, 'listings/b/index.html'), 'tampered')
+    }
+    return putIfAbsent(b, key, body, opts)
+  }
+  await assert.rejects(refreshOf(race, listings, '100'), /listings\/b\/index\.html/)
 })
 
 test("a refresh's check fails on a reused object that doesn't match, and a commit's own build or content rebuild never looks for a base", async () => {

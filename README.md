@@ -377,13 +377,14 @@ platform-written refresh workflow (`refresh.yml`, or `refresh-<site>.yml` in an 
 3. `deploy-preview.yml` with `rebuild-commit` and `refresh-lockfile-sha256`: skips its own build, stores the run's
    `site-build` write-once at `_builds/<site>/<commit>/refreshes/<run>/` (its manifest says `refresh: { run }`), and
    leaves the preview alone. No secret reaches it. It uploads only what changed: its base is the newest complete
-   stored refresh of the same commit (one delimiter list of `refreshes/`, at most 3 manifests tried), else the commit's
-   own build, used only if that base was stored by the same actions commit (`workflow_sha`), since a stored object
+   stored refresh of the same commit (one delimiter list of `refreshes/`, newest run first, passing over any that stopped
+   before its manifest), else the commit's own build, used only if that base was stored by the same actions commit (`workflow_sha`), since a stored object
    keeps the Content-Type and Cache-Control its storing run gave it. A file whose path, size and SHA-256 match the
    base's isn't uploaded; its entry in the manifest (`version: 2`) carries `key`, the object the base holds for it,
    always resolved (never a reference to a reference) and always the same path in a stored build of the same site and
    commit (`readManifest` refuses anything else, or any `..`). Every object the manifest names, reused ones included,
-   is checked (size and SHA-256) before the refresh counts as stored, and release reads, checks and copies each file
+   is checked (size and SHA-256) before the manifest is written, so a failed check leaves no manifest for a later
+   refresh to take as its base (another attempt's manifest, if it won the write, is checked too), and release reads, checks and copies each file
    from its `key`. Stored builds are never deleted, so a referenced object stays put. Version 1 manifests (no `key`)
    still read and publish as before.
 4. `release.yml` with `refresh: true` and `refresh-results` (how build and store ended): verify finds the target again
