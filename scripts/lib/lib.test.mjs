@@ -130,7 +130,7 @@ test('a manifest round-trips, and one for another site, repo or commit is refuse
   })
   assert.deepEqual(m.files, { 'index.html': { size: 4, sha256: 'd'.repeat(64) } })
   const who = { site: 'sbmcdn-com', repo: 'CoderizeHQ/gate-test-web', commit: SHA }
-  assert.equal(m.version, 2)
+  assert.equal(m.version, 1, "a commit's own build is still version 1, so an older release reads it")
   assert.deepEqual(readManifest(m, who), [{ path: 'index.html', size: 4, sha256: 'd'.repeat(64), key: storedKey('sbmcdn-com', SHA, 'index.html') }])
   assert.throws(() => readManifest(m, { ...who, site: 'other-com' }), /site/)
   assert.throws(() => readManifest(m, { ...who, repo: 'CoderizeHQ/x' }), /repo/)
@@ -328,6 +328,43 @@ test("a content rebuild's manifest says which rebuild it is, and only that rebui
   assert.throws(() => readManifest(m, who), /is a content rebuild, not the commit's own build/)
   assert.throws(() => readManifest(m, { ...who, rebuild: '4243' }), /isn't content rebuild 4243's/)
   assert.throws(() => readManifest(makeManifest(base), { ...who, rebuild: '4242' }), /isn't content rebuild 4242's/)
+  assert.equal(m.version, 1, 'a content rebuild is still version 1, so an older release reads it')
+})
+
+// W-2156 review of 8bbada1: only a data refresh that reuses objects is written as version 2. Everything else keeps the
+// version 1 format an older release (a pinned v1.x, or v1 moved back) reads, since a write-once manifest can't be
+// rewritten for it later.
+test('only a data refresh that reuses an object writes version 2; a key anywhere else is refused', () => {
+  const site = 'lapeerrealty-com'
+  const repo = 'CoderizeHQ/lapeerrealty-com-mono'
+  const sha = (c) => c.repeat(64)
+  const fields = { site, repo, commit: SHA, workflowSha: 'b'.repeat(40), lockfileSha256: 'c'.repeat(64), created: 'x' }
+  const plain = [{ path: 'index.html', size: 4, sha256: sha('d') }]
+  const reused = [{ path: 'index.html', size: 4, sha256: sha('d'), key: storedKey(site, SHA, 'index.html') }]
+  const v1Shape = (m) => {
+    assert.equal(m.version, 1)
+    assert.deepEqual(m.files, { 'index.html': { size: 4, sha256: sha('d') } })
+  }
+  v1Shape(makeManifest({ ...fields, files: plain }))
+  v1Shape(makeManifest({ ...fields, files: plain, rebuild: { run: '4242', contentSha256: null } }))
+  v1Shape(makeManifest({ ...fields, files: plain, refresh: { run: '200' } }))
+  // A key naming the file's own place in this build is no reuse: still version 1, no key written.
+  v1Shape(makeManifest({ ...fields, files: [{ ...plain[0], key: storedKey(site, SHA, 'index.html', refreshRef('200')) }], refresh: { run: '200' } }))
+  v1Shape(makeManifest({ ...fields, files: [{ ...plain[0], key: storedKey(site, SHA, 'index.html') }] }))
+  assert.equal(makeManifest({ ...fields, files: reused, refresh: { run: '200' } }).version, 2)
+
+  // A commit's own build or a content rebuild can't reuse another build's object, in either direction.
+  assert.throws(() => makeManifest({ ...fields, files: [{ ...plain[0], key: storedKey(site, SHA, 'index.html', refreshRef('100')) }] }), /only a data refresh reuses/)
+  assert.throws(() => makeManifest({ ...fields, files: reused, rebuild: { run: '4242', contentSha256: null } }), /only a data refresh reuses/)
+  const keyed = { ...makeManifest({ ...fields, files: reused, refresh: { run: '200' } }) }
+  const who = { site, repo, commit: SHA }
+  assert.throws(() => readManifest({ ...keyed, refresh: undefined }, who), /only a data refresh's manifest can/)
+  assert.throws(
+    () => readManifest({ ...keyed, refresh: undefined, rebuild: { run: '4242', content_sha256: null } }, { ...who, rebuild: '4242' }),
+    /only a data refresh's manifest can/,
+  )
+  // A version 2 manifest without keys (never written, but well-formed) still reads.
+  assert.equal(readManifest({ ...makeManifest({ ...fields, files: plain, refresh: { run: '200' } }), version: 2 }, { ...who, rebuild: refreshRef('200') }).length, 1)
 })
 
 // Manifest version 2 (W-2156): a refresh's entry may name the object another stored build of the same commit holds.

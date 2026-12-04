@@ -42,8 +42,11 @@ test('stores the build write-once with its manifest last, then publishes it', as
   const puts = store.calls.filter((c) => c[0] === 'put').map((c) => c[2])
   assert.equal(puts.at(-1), manifestKey(site, commit), 'manifest written last')
   const manifest = JSON.parse((await store.get(PREVIEW_BUCKET, manifestKey(site, commit))).body)
-  assert.equal(manifest.version, 2)
-  assert.ok(Object.values(manifest.files).every((e) => !('key' in e)), "a commit's own build reuses nothing")
+  // A commit's own build reuses nothing, so its manifest is still version 1 in exactly the old shape: a release on an
+  // older actions commit (a pinned v1.x, or v1 moved back) reads it, and a write-once manifest can't be rewritten later.
+  assert.equal(manifest.version, 1)
+  assert.deepEqual(Object.keys(manifest).sort(), ['commit', 'created', 'files', 'lockfile_sha256', 'repo', 'site', 'version', 'workflow_sha'])
+  assert.ok(Object.values(manifest.files).every((e) => Object.keys(e).sort().join() === 'sha256,size'), "a commit's own build reuses nothing")
   assert.equal(manifest.workflow_sha, '2'.repeat(40))
   assert.equal(manifest.lockfile_sha256, '3'.repeat(64))
   assert.ok(manifest.files['manifest.json'], "a site's own manifest.json doesn't collide with the build manifest")
@@ -132,6 +135,9 @@ test("a content rebuild is stored write-once in its run's own folder, beside the
   const manifest = JSON.parse((await store.get(PREVIEW_BUCKET, manifestKey(site, commit, '4242'))).body)
   assert.deepEqual(manifest.rebuild, { run: '4242', content_sha256: 'c'.repeat(64) })
   assert.equal(manifest.commit, commit)
+  // A content rebuild never reuses, so it stays version 1 with no keys, readable by an older release.
+  assert.equal(manifest.version, 1)
+  assert.ok(Object.values(manifest.files).every((e) => Object.keys(e).sort().join() === 'sha256,size'))
   assert.equal((await store.get(PREVIEW_BUCKET, storedKey(site, commit, 'index.html', '4242'))).body.toString(), '<h1>home, with new events</h1>')
   // The first build is still exactly what it was.
   assert.equal((await store.get(PREVIEW_BUCKET, storedKey(site, commit, 'index.html'))).body.toString(), '<h1>home</h1>')
@@ -210,12 +216,14 @@ test("a refresh reuses nothing from a base another actions commit stored, or whe
   const none = await refreshOf(store, listings, '100')
   assert.ok(none.lines.includes(`not reusing files: no complete stored build of ${commit} yet`), none.lines.join('\n'))
   assert.equal(putsUnder(store, '100').length, 5)
+  assert.equal(none.manifest.version, 1, 'a refresh that reuses nothing is still version 1')
 
   // Stored by another actions commit: its objects may carry other header rules, so everything is stored again.
   const other = await refreshOf(store, listings, '200', { workflowSha: '9'.repeat(40) })
   assert.ok(other.lines.includes(`not reusing files: data refresh 100 was stored by actions ${'2'.repeat(40)}, not ${'9'.repeat(40)}`), other.lines.join('\n'))
   assert.equal(putsUnder(store, '200').length, 5)
   assert.ok(Object.values(other.manifest.files).every((e) => !('key' in e)))
+  assert.equal(other.manifest.version, 1)
 
   // A newer run that stopped before its manifest is no base; the newest complete one with this actions commit is.
   store.seed(PREVIEW_BUCKET, storedKey(site, commit, 'index.html', refreshRef('300')), 'half')
@@ -292,6 +300,9 @@ test("a refresh's check fails on a reused object that doesn't match, and a commi
   await storeBuild({ store: plain, buildDir: await build(listings), ...common, commit: '5'.repeat(40) })
   assert.equal(plain.calls.filter((c) => c[0] === 'folders').length, 0)
   assert.equal(plain.calls.filter((c) => c[0] === 'put').length, 10, 'every file and the manifest, twice')
+  const plainManifests = plain.calls.filter((c) => c[0] === 'put' && c[2].endsWith('/manifest.json')).map((c) => c[2])
+  assert.equal(plainManifests.length, 2)
+  for (const key of plainManifests) assert.equal(JSON.parse((await plain.get(PREVIEW_BUCKET, key)).body).version, 1, key)
 })
 
 test("the S3 store's folders(): one delimiter list per page, names without the prefix or slash", async () => {

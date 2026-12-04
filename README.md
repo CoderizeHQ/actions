@@ -386,7 +386,12 @@ platform-written refresh workflow (`refresh.yml`, or `refresh-<site>.yml` in an 
    is checked (size and SHA-256) before the manifest is written, so a failed check leaves no manifest for a later
    refresh to take as its base (another attempt's manifest, if it won the write, is checked too), and release reads, checks and copies each file
    from its `key`. Stored builds are never deleted, so a referenced object stays put. Version 1 manifests (no `key`)
-   still read and publish as before.
+   still read and publish as before, and they are still what gets written for everything that reuses nothing: a
+   commit's own build, a content rebuild, and a refresh with no usable base are version 1 in exactly the old format,
+   so a release on an older actions commit (a pinned `v1.x`, or `v1` moved back) reads them. Only a refresh that
+   reuses an object is version 2 (`key` on any other manifest is refused). Release publishes only its own run's
+   refresh, so a version 2 manifest is read by the actions commit that wrote it; after `v1` moves back, refreshes
+   store in full again as version 1.
 4. `release.yml` with `refresh: true` and `refresh-results` (how build and store ended): verify finds the target again
    and refuses unless both succeeded (so a failed refresh is emailed, never silent); publish copies the run's stored
    refresh, also to a distribution with no names yet (the feed data goes in before an alias move's names move), and

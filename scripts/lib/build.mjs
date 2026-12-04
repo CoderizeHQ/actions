@@ -106,6 +106,10 @@ export const previewInvalidationPath = (site) => `/${previewPrefix(site)}*`
 // (_builds/<site>/<commit>/[(rebuilds|refreshes)/<run>/]files/<path>), never a chain, since a reused entry takes the
 // base's resolved key. An entry without `key` is in this build's own files/, which is every entry of a version 1
 // manifest. Stored builds are never deleted (the bucket denies it on _builds/*), so a referenced object stays put.
+// Only a data refresh that reuses at least one object is written as version 2. A commit's own build, a content
+// rebuild and a refresh that stores everything are still version 1, exactly as before, so a release on an older
+// actions commit (a pinned v1.x, or v1 moved back) still reads them: stored builds are write-once, so a manifest
+// written in a format it can't read could never be rewritten for it.
 export const MANIFEST_VERSION = 2
 const ANY_RUN = String.raw`[1-9]\d{0,19}`
 
@@ -131,20 +135,25 @@ export const CONTENT_SHA256 = /^[0-9a-f]{64}$/
  *   rebuild?: { run: string, contentSha256: string | null } | null, refresh?: { run: string } | null }} b `rebuild`: a
  *   content rebuild's run and the content hash platform sent; `refresh`: a data refresh's run (the manifest says which
  *   it is; a commit's first build has neither field). A file's `key` is the object it reuses from another stored build
- *   of the commit; it is written only when it isn't the file's place in this build's own files/.
+ *   of the commit (a data refresh only); it is written only when it isn't the file's place in this build's own files/,
+ *   and the manifest is version 2 only when some entry carries one (else version 1, as before).
  */
 export function makeManifest(b) {
   const site = checkSite(b.site)
   const commit = checkSha(b.commit)
   const ref = b.refresh ? refreshRef(b.refresh.run) : b.rebuild ? checkRun(b.rebuild.run) : null
   const files = {}
+  let reuses = false
   for (const f of b.files) {
     const own = storedKey(site, commit, f.path, ref)
-    if (f.key && f.key !== own && !isStoredKeyFor(f.key, { site, commit, file: f.path })) throw new Error(`${f.path} can't reuse ${f.key}`)
-    files[f.path] = { size: f.size, sha256: f.sha256, ...(f.key && f.key !== own ? { key: f.key } : {}) }
+    const foreign = Boolean(f.key) && f.key !== own
+    if (foreign && !b.refresh) throw new Error(`${f.path} can't reuse ${f.key}: only a data refresh reuses stored objects`)
+    if (foreign && !isStoredKeyFor(f.key, { site, commit, file: f.path })) throw new Error(`${f.path} can't reuse ${f.key}`)
+    files[f.path] = { size: f.size, sha256: f.sha256, ...(foreign ? { key: f.key } : {}) }
+    reuses ||= foreign
   }
   return {
-    version: MANIFEST_VERSION,
+    version: reuses ? MANIFEST_VERSION : 1,
     site,
     repo: b.repo,
     commit,
@@ -159,7 +168,8 @@ export function makeManifest(b) {
 
 /**
  * Checks a stored manifest belongs to this site, repo and commit (and, with `rebuild`, to that content rebuild's run,
- * or to a refreshRef's data refresh) and is well-formed. Reads version 1 and 2 (MANIFEST_VERSION above).
+ * or to a refreshRef's data refresh) and is well-formed. Reads version 1 and 2 (MANIFEST_VERSION above); only a data
+ * refresh's entries may carry `key`.
  * @returns {{ path: string, size: number, sha256: string, key: string }[]} its files, sorted, each with the key of the
  *   object that holds it: its `key` (version 2), or its place in this build's own files/
  */
@@ -184,6 +194,7 @@ export function readManifest(manifest, { site, repo, commit, rebuild = null }) {
     if (!Number.isInteger(f?.size) || !/^[0-9a-f]{64}$/.test(f?.sha256 ?? '')) problems.push(`bad entry for ${file}`)
     if (f && Object.hasOwn(f, 'key')) {
       if (version !== 2) problems.push(`${file} names a key, which a version ${version} manifest can't`)
+      else if (!refreshRun) problems.push(`${file} names a key, which only a data refresh's manifest can`)
       else if (!isStoredKeyFor(f.key, { site, commit, file })) problems.push(`${file}'s key ${JSON.stringify(f.key)} isn't ${file} in a stored build of ${site} ${commit}`)
     }
   }
