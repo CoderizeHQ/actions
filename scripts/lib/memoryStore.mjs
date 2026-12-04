@@ -81,6 +81,16 @@ export function memoryStore() {
         .filter(([k]) => k.startsWith(prefix))
         .map(([k, o]) => ({ key: k.slice(prefix.length), size: o.body.length, etag: o.etag }))
     },
+    async folders(b, prefix) {
+      calls.push(['folders', b, prefix])
+      const names = new Set()
+      for (const k of bucket(b).keys()) {
+        if (!k.startsWith(prefix)) continue
+        const slash = k.indexOf('/', prefix.length)
+        if (slash > prefix.length) names.add(k.slice(prefix.length, slash))
+      }
+      return [...names]
+    },
     async deleteMany(b, keys) {
       calls.push(['delete', b, keys.length])
       if (BUILD_BUCKETS.includes(b) && keys.some((k) => k.startsWith('_builds/'))) throw denied('stored builds are undeletable')

@@ -100,24 +100,54 @@ export const previewPrefix = (site) => `sites/${checkSite(site)}/`
 // site's cached pages and nobody else's.
 export const previewInvalidationPath = (site) => `/${previewPrefix(site)}*`
 
+// Manifest version 2 (W-2156): a data refresh stores only the files that changed since an earlier stored build of the
+// same commit, and its manifest points each unchanged file at the object that build already holds. Such a file entry
+// carries `key`, that object's full key: always the same path in another build of this site and commit
+// (_builds/<site>/<commit>/[(rebuilds|refreshes)/<run>/]files/<path>), never a chain, since a reused entry takes the
+// base's resolved key. An entry without `key` is in this build's own files/, which is every entry of a version 1
+// manifest. Stored builds are never deleted (the bucket denies it on _builds/*), so a referenced object stays put.
+export const MANIFEST_VERSION = 2
+const ANY_RUN = String.raw`[1-9]\d{0,19}`
+
+/**
+ * Whether `key` may stand for `file` in a manifest of this site and commit: the same path in this commit's own build,
+ * a content rebuild's or a data refresh's, with no `..` anywhere.
+ */
+export function isStoredKeyFor(key, { site, commit, file }) {
+  if (typeof key !== 'string' || typeof file !== 'string' || key.includes('..')) return false
+  const prefix = buildPrefix(site, commit)
+  if (!key.startsWith(prefix)) return false
+  const rest = key.slice(prefix.length)
+  const m = new RegExp(`^(?:(?:rebuilds|refreshes)/${ANY_RUN}/)?files/`).exec(rest)
+  return Boolean(m) && rest.slice(m[0].length) === file
+}
+
 /** A content hash, as platform's content check sends it: SHA-256 in hex. */
 export const CONTENT_SHA256 = /^[0-9a-f]{64}$/
 
 /**
  * @param {{ site: string, repo: string, commit: string, workflowSha: string, lockfileSha256: string,
- *   created: string, files: { path: string, size: number, sha256: string }[],
+ *   created: string, files: { path: string, size: number, sha256: string, key?: string }[],
  *   rebuild?: { run: string, contentSha256: string | null } | null, refresh?: { run: string } | null }} b `rebuild`: a
  *   content rebuild's run and the content hash platform sent; `refresh`: a data refresh's run (the manifest says which
- *   it is; a commit's first build has neither field)
+ *   it is; a commit's first build has neither field). A file's `key` is the object it reuses from another stored build
+ *   of the commit; it is written only when it isn't the file's place in this build's own files/.
  */
 export function makeManifest(b) {
+  const site = checkSite(b.site)
+  const commit = checkSha(b.commit)
+  const ref = b.refresh ? refreshRef(b.refresh.run) : b.rebuild ? checkRun(b.rebuild.run) : null
   const files = {}
-  for (const f of b.files) files[f.path] = { size: f.size, sha256: f.sha256 }
+  for (const f of b.files) {
+    const own = storedKey(site, commit, f.path, ref)
+    if (f.key && f.key !== own && !isStoredKeyFor(f.key, { site, commit, file: f.path })) throw new Error(`${f.path} can't reuse ${f.key}`)
+    files[f.path] = { size: f.size, sha256: f.sha256, ...(f.key && f.key !== own ? { key: f.key } : {}) }
+  }
   return {
-    version: 1,
-    site: checkSite(b.site),
+    version: MANIFEST_VERSION,
+    site,
     repo: b.repo,
-    commit: checkSha(b.commit),
+    commit,
     workflow_sha: checkSha(b.workflowSha, 'workflow'),
     lockfile_sha256: b.lockfileSha256,
     created: b.created,
@@ -129,12 +159,14 @@ export function makeManifest(b) {
 
 /**
  * Checks a stored manifest belongs to this site, repo and commit (and, with `rebuild`, to that content rebuild's run,
- * or to a refreshRef's data refresh) and is well-formed.
- * @returns {{ path: string, size: number, sha256: string }[]} its files, sorted
+ * or to a refreshRef's data refresh) and is well-formed. Reads version 1 and 2 (MANIFEST_VERSION above).
+ * @returns {{ path: string, size: number, sha256: string, key: string }[]} its files, sorted, each with the key of the
+ *   object that holds it: its `key` (version 2), or its place in this build's own files/
  */
 export function readManifest(manifest, { site, repo, commit, rebuild = null }) {
   const problems = []
-  if (manifest?.version !== 1) problems.push(`manifest version ${manifest?.version} is not 1`)
+  const version = manifest?.version
+  if (version !== 1 && version !== 2) problems.push(`manifest version ${version} is not 1 or 2`)
   if (manifest?.site !== site) problems.push(`manifest is for site ${manifest?.site}, not ${site}`)
   if (manifest?.repo !== repo) problems.push(`manifest is for repo ${manifest?.repo}, not ${repo}`)
   if (manifest?.commit !== commit) problems.push(`manifest is for commit ${manifest?.commit}, not ${commit}`)
@@ -150,9 +182,15 @@ export function readManifest(manifest, { site, repo, commit, rebuild = null }) {
   if (entries.length === 0) problems.push('manifest lists no files')
   for (const [file, f] of entries) {
     if (!Number.isInteger(f?.size) || !/^[0-9a-f]{64}$/.test(f?.sha256 ?? '')) problems.push(`bad entry for ${file}`)
+    if (f && Object.hasOwn(f, 'key')) {
+      if (version !== 2) problems.push(`${file} names a key, which a version ${version} manifest can't`)
+      else if (!isStoredKeyFor(f.key, { site, commit, file })) problems.push(`${file}'s key ${JSON.stringify(f.key)} isn't ${file} in a stored build of ${site} ${commit}`)
+    }
   }
   if (problems.length) throw new Error(problems.join('; '))
-  return entries.map(([file, f]) => ({ path: file, size: f.size, sha256: f.sha256 })).sort((a, b) => (a.path < b.path ? -1 : 1))
+  return entries
+    .map(([file, f]) => ({ path: file, size: f.size, sha256: f.sha256, key: f.key ?? storedKey(site, commit, file, rebuild) }))
+    .sort((a, b) => (a.path < b.path ? -1 : 1))
 }
 
 /**

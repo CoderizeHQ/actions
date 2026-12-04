@@ -7,7 +7,7 @@ import path from 'node:path'
 import { test } from 'node:test'
 
 import { publishPreview, storeBuild } from './deployPreview.mjs'
-import { manifestKey, PREVIEW_BUCKET, PREVIEW_DISTRIBUTION, storedKey } from './lib/build.mjs'
+import { manifestKey, PREVIEW_BUCKET, PREVIEW_DISTRIBUTION, refreshRef, storedKey } from './lib/build.mjs'
 import { CACHE_IMMUTABLE } from './lib/files.mjs'
 import { memoryStore } from './lib/memoryStore.mjs'
 
@@ -42,7 +42,8 @@ test('stores the build write-once with its manifest last, then publishes it', as
   const puts = store.calls.filter((c) => c[0] === 'put').map((c) => c[2])
   assert.equal(puts.at(-1), manifestKey(site, commit), 'manifest written last')
   const manifest = JSON.parse((await store.get(PREVIEW_BUCKET, manifestKey(site, commit))).body)
-  assert.equal(manifest.version, 1)
+  assert.equal(manifest.version, 2)
+  assert.ok(Object.values(manifest.files).every((e) => !('key' in e)), "a commit's own build reuses nothing")
   assert.equal(manifest.workflow_sha, '2'.repeat(40))
   assert.equal(manifest.lockfile_sha256, '3'.repeat(64))
   assert.ok(manifest.files['manifest.json'], "a site's own manifest.json doesn't collide with the build manifest")
@@ -139,4 +140,120 @@ test("a content rebuild is stored write-once in its run's own folder, beside the
   assert.equal((await storeBuild({ store, buildDir: rebuilt, ...common, rebuild })).reused, true)
   await rm(first, { recursive: true })
   await rm(rebuilt, { recursive: true })
+})
+
+// --- Incremental data refreshes (W-2156) ---
+
+const listings = {
+  'index.html': '<h1>500 listings</h1>',
+  'listings/a/index.html': '<h1>a, $100k</h1>',
+  'listings/b/index.html': '<h1>b, $200k</h1>',
+  '_astro/app.DQ3k2zL8.js': 'console.log(1)',
+}
+const refreshOf = async (store, files, run, extra = {}) => {
+  const dir = await build(files)
+  const lines = []
+  try {
+    const stored = await storeBuild({ store, buildDir: dir, ...common, refresh: { run }, ...extra, log: (l) => lines.push(l) })
+    const manifest = JSON.parse((await store.get(PREVIEW_BUCKET, manifestKey(site, commit, refreshRef(run)))).body)
+    return { stored, manifest, lines }
+  } finally {
+    await rm(dir, { recursive: true })
+  }
+}
+const putsUnder = (store, run) => store.calls.filter((c) => c[0] === 'put' && c[2].includes(`/refreshes/${run}/`)).map((c) => c[2])
+
+test('a refresh with a base PUTs only the files that changed, and names the base objects for the rest', async () => {
+  const store = memoryStore()
+  // The first refresh of the commit has no earlier refresh: it reuses the commit's own build.
+  await storeBuild({ store, buildDir: await build(listings), ...common })
+  const first = await refreshOf(store, { ...listings, 'listings/a/index.html': '<h1>a, $95k</h1>', 'listings/c/index.html': '<h1>c</h1>' }, '100')
+  assert.deepEqual(putsUnder(store, '100').sort(), [
+    manifestKey(site, commit, refreshRef('100')),
+    storedKey(site, commit, 'listings/a/index.html', refreshRef('100')),
+    storedKey(site, commit, 'listings/c/index.html', refreshRef('100')),
+  ].sort())
+  assert.ok(first.lines.includes(`reusing 3 unchanged files from ${commit}'s own build`), first.lines.join('\n'))
+  assert.ok(first.lines.includes(`storing 2 files under _builds/${site}/${commit}/refreshes/100/`), first.lines.join('\n'))
+  assert.equal(first.manifest.version, 2)
+  assert.equal(first.manifest.files['index.html'].key, storedKey(site, commit, 'index.html'))
+  assert.equal('key' in first.manifest.files['listings/a/index.html'], false)
+
+  // The next one's base is that refresh; what it reused from the commit's build keeps the commit's key (no chain).
+  const second = await refreshOf(store, { ...listings, 'listings/a/index.html': '<h1>a, $95k</h1>', 'listings/c/index.html': '<h1>c</h1>', 'index.html': '<h1>501 listings</h1>' }, '200')
+  assert.deepEqual(putsUnder(store, '200').sort(), [manifestKey(site, commit, refreshRef('200')), storedKey(site, commit, 'index.html', refreshRef('200'))].sort())
+  assert.ok(second.lines.includes('reusing 4 unchanged files from data refresh 100'), second.lines.join('\n'))
+  const keys = Object.fromEntries(second.stored.files.map((f) => [f.path, f.key]))
+  assert.deepEqual(keys, {
+    '_astro/app.DQ3k2zL8.js': storedKey(site, commit, '_astro/app.DQ3k2zL8.js'),
+    'index.html': storedKey(site, commit, 'index.html', refreshRef('200')),
+    'listings/a/index.html': storedKey(site, commit, 'listings/a/index.html', refreshRef('100')),
+    'listings/b/index.html': storedKey(site, commit, 'listings/b/index.html'),
+    'listings/c/index.html': storedKey(site, commit, 'listings/c/index.html', refreshRef('100')),
+  })
+  // Every key is an object that really is there: the resolved key, never one that is itself a reference.
+  for (const [file, key] of Object.entries(keys)) {
+    const o = store.buckets.get(PREVIEW_BUCKET).get(key)
+    assert.ok(o, `${file}: ${key} holds the object`)
+  }
+  // The check covered every object the manifest names, the reused ones included, and found the base with one folder list.
+  const heads = store.calls.filter((c) => c[0] === 'head').map((c) => c[2])
+  for (const key of Object.values(keys)) assert.ok(heads.includes(key), key)
+  assert.ok(store.calls.some((c) => c[0] === 'folders' && c[2] === `_builds/${site}/${commit}/refreshes/`))
+  assert.equal(store.calls.filter((c) => c[0] === 'list').length, 0, 'never lists the objects of old refreshes')
+  // The same run again reuses its own stored refresh, as before.
+  assert.equal((await refreshOf(store, listings, '200')).stored.reused, true)
+})
+
+test("a refresh reuses nothing from a base another actions commit stored, or when there's no base, and skips a run that never finished", async () => {
+  const store = memoryStore()
+  const none = await refreshOf(store, listings, '100')
+  assert.ok(none.lines.includes(`not reusing files: no complete stored build of ${commit} yet`), none.lines.join('\n'))
+  assert.equal(putsUnder(store, '100').length, 5)
+
+  // Stored by another actions commit: its objects may carry other header rules, so everything is stored again.
+  const other = await refreshOf(store, listings, '200', { workflowSha: '9'.repeat(40) })
+  assert.ok(other.lines.includes(`not reusing files: data refresh 100 was stored by actions ${'2'.repeat(40)}, not ${'9'.repeat(40)}`), other.lines.join('\n'))
+  assert.equal(putsUnder(store, '200').length, 5)
+  assert.ok(Object.values(other.manifest.files).every((e) => !('key' in e)))
+
+  // A newer run that stopped before its manifest is no base; the newest complete one with this actions commit is.
+  store.seed(PREVIEW_BUCKET, storedKey(site, commit, 'index.html', refreshRef('300')), 'half')
+  const next = await refreshOf(store, listings, '400', { workflowSha: '9'.repeat(40) })
+  assert.ok(next.lines.includes('reusing 4 unchanged files from data refresh 200'), next.lines.join('\n'))
+  assert.equal(putsUnder(store, '400').length, 1, 'only the manifest')
+  // Run ids sort as numbers, not strings: 1000 is newer than 400.
+  await refreshOf(store, { ...listings, 'index.html': 'x' }, '1000', { workflowSha: '9'.repeat(40) })
+  const later = await refreshOf(store, { ...listings, 'index.html': 'x' }, '1001', { workflowSha: '9'.repeat(40) })
+  assert.ok(later.lines.includes('reusing 4 unchanged files from data refresh 1000'), later.lines.join('\n'))
+})
+
+test("a refresh's check fails on a reused object that doesn't match, and a commit's own build or content rebuild never looks for a base", async () => {
+  const store = memoryStore()
+  await refreshOf(store, listings, '100')
+  store.seed(PREVIEW_BUCKET, storedKey(site, commit, 'listings/b/index.html', refreshRef('100')), 'tampered')
+  // The manifest's entry still says what it was stored as, so the reuse is decided on it, and the check catches the bytes.
+  await assert.rejects(refreshOf(store, listings, '200'), /stored listings\/b\/index\.html is \d+ bytes; the manifest says|doesn't match its manifest hash/)
+
+  const plain = memoryStore()
+  await storeBuild({ store: plain, buildDir: await build(listings), ...common, rebuild: { run: '4242', contentSha256: null } })
+  await storeBuild({ store: plain, buildDir: await build(listings), ...common, commit: '5'.repeat(40) })
+  assert.equal(plain.calls.filter((c) => c[0] === 'folders').length, 0)
+  assert.equal(plain.calls.filter((c) => c[0] === 'put').length, 10, 'every file and the manifest, twice')
+})
+
+test("the S3 store's folders(): one delimiter list per page, names without the prefix or slash", async () => {
+  const { awsStore } = await import('./lib/aws.mjs')
+  const sent = []
+  const prefix = `_builds/${site}/${commit}/refreshes/`
+  const pages = [
+    { CommonPrefixes: [{ Prefix: `${prefix}100/` }, { Prefix: `${prefix}200/` }], IsTruncated: true, NextContinuationToken: 't2' },
+    { CommonPrefixes: [{ Prefix: `${prefix}1000/` }], IsTruncated: false },
+  ]
+  const store = awsStore({ s3: { send: async (cmd) => (sent.push(cmd.input), pages[sent.length - 1]) }, cloudfront: {} })
+  assert.deepEqual(await store.folders(PREVIEW_BUCKET, prefix), ['100', '200', '1000'])
+  assert.deepEqual(sent, [
+    { Bucket: PREVIEW_BUCKET, Prefix: prefix, Delimiter: '/', ContinuationToken: undefined },
+    { Bucket: PREVIEW_BUCKET, Prefix: prefix, Delimiter: '/', ContinuationToken: 't2' },
+  ])
 })

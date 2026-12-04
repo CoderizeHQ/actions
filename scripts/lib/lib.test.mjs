@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 
-import { checkRun, DELETE_FLOOR, deleteGuard, liveRoleArn, makeManifest, manifestKey, planSync, previewRoleArn, readManifest, rebuildPrefix, storedKey, storedPrefix } from './build.mjs'
+import { checkRun, DELETE_FLOOR, deleteGuard, isStoredKeyFor, liveRoleArn, makeManifest, manifestKey, planSync, previewRoleArn, readManifest, rebuildPrefix, refreshRef, storedKey, storedPrefix } from './build.mjs'
 import { CACHE_IMMUTABLE, CACHE_SHORT, cacheControlFor, checkPath, contentTypeFor, isContentHashed, walkBuild } from './files.mjs'
 import { checkClaims, decodeClaims } from './oidc.mjs'
 import { notClosedToEveryCrawler, robotsGroups } from './robots.mjs'
@@ -130,7 +130,8 @@ test('a manifest round-trips, and one for another site, repo or commit is refuse
   })
   assert.deepEqual(m.files, { 'index.html': { size: 4, sha256: 'd'.repeat(64) } })
   const who = { site: 'sbmcdn-com', repo: 'CoderizeHQ/gate-test-web', commit: SHA }
-  assert.deepEqual(readManifest(m, who), [{ path: 'index.html', size: 4, sha256: 'd'.repeat(64) }])
+  assert.equal(m.version, 2)
+  assert.deepEqual(readManifest(m, who), [{ path: 'index.html', size: 4, sha256: 'd'.repeat(64), key: storedKey('sbmcdn-com', SHA, 'index.html') }])
   assert.throws(() => readManifest(m, { ...who, site: 'other-com' }), /site/)
   assert.throws(() => readManifest(m, { ...who, repo: 'CoderizeHQ/x' }), /repo/)
   assert.throws(() => readManifest(m, { ...who, commit: 'e'.repeat(40) }), /commit/)
@@ -327,4 +328,56 @@ test("a content rebuild's manifest says which rebuild it is, and only that rebui
   assert.throws(() => readManifest(m, who), /is a content rebuild, not the commit's own build/)
   assert.throws(() => readManifest(m, { ...who, rebuild: '4243' }), /isn't content rebuild 4243's/)
   assert.throws(() => readManifest(makeManifest(base), { ...who, rebuild: '4242' }), /isn't content rebuild 4242's/)
+})
+
+// Manifest version 2 (W-2156): a refresh's entry may name the object another stored build of the same commit holds.
+test('manifest v2: a reused entry keeps its key, and readManifest resolves and checks every key', () => {
+  const site = 'lapeerrealty-com'
+  const repo = 'CoderizeHQ/lapeerrealty-com-mono'
+  const who = { site, repo, commit: SHA, rebuild: refreshRef('200') }
+  const sha = (c) => c.repeat(64)
+  const own = storedKey(site, SHA, 'index.html')
+  const base = { site, repo, commit: SHA, workflowSha: 'b'.repeat(40), lockfileSha256: 'c'.repeat(64), created: 'x', refresh: { run: '200' } }
+  const m = makeManifest({
+    ...base,
+    files: [
+      { path: 'index.html', size: 4, sha256: sha('d'), key: own },
+      { path: 'listings/a/index.html', size: 5, sha256: sha('e'), key: storedKey(site, SHA, 'listings/a/index.html', refreshRef('100')) },
+      { path: 'listings/b/index.html', size: 6, sha256: sha('f'), key: storedKey(site, SHA, 'listings/b/index.html', refreshRef('200')) },
+      { path: 'new.html', size: 7, sha256: sha('a') },
+    ],
+  })
+  assert.equal(m.version, 2)
+  assert.equal(m.files['index.html'].key, own)
+  assert.equal('key' in m.files['listings/b/index.html'], false, "its own folder's key isn't written")
+  assert.equal('key' in m.files['new.html'], false)
+  assert.deepEqual(
+    readManifest(m, who).map((f) => f.key),
+    [own, storedKey(site, SHA, 'listings/a/index.html', refreshRef('100')), storedKey(site, SHA, 'listings/b/index.html', refreshRef('200')), storedKey(site, SHA, 'new.html', refreshRef('200'))],
+  )
+  // A content rebuild's object is a stored build of the commit too.
+  assert.ok(isStoredKeyFor(storedKey(site, SHA, 'index.html', '4242'), { site, commit: SHA, file: 'index.html' }))
+
+  const withKey = (key) => ({ ...m, files: { ...m.files, 'index.html': { size: 4, sha256: sha('d'), key } } })
+  const refused = {
+    'another commit': storedKey(site, 'e'.repeat(40), 'index.html'),
+    'another site': storedKey('sbmcdn-com', SHA, 'index.html'),
+    'a parent folder': `_builds/${site}/${SHA}/files/../${SHA}/files/index.html`,
+    '.. in the run': `_builds/${site}/${SHA}/refreshes/../files/index.html`,
+    'not a files/ object': manifestKey(site, SHA),
+    'another file': storedKey(site, SHA, 'about/index.html'),
+    'another folder kind': `_builds/${site}/${SHA}/other/100/files/index.html`,
+    'a live key': 'index.html',
+    'a number': 7,
+    'an empty key': '',
+  }
+  for (const [what, key] of Object.entries(refused)) {
+    assert.throws(() => readManifest(withKey(key), who), /isn't index\.html in a stored build of lapeerrealty-com/, what)
+    if (typeof key === 'string' && key) assert.throws(() => makeManifest({ ...base, files: [{ path: 'index.html', size: 4, sha256: sha('d'), key }] }), /can't reuse/, what)
+  }
+  // Version 1 never had keys: one there is refused, and a v1 manifest without keys reads with its own folder's.
+  assert.throws(() => readManifest({ ...withKey(own), version: 1 }, who), /names a key, which a version 1 manifest can't/)
+  const v1 = { ...m, version: 1, files: { 'index.html': { size: 4, sha256: sha('d') } } }
+  assert.deepEqual(readManifest(v1, who), [{ path: 'index.html', size: 4, sha256: sha('d'), key: storedKey(site, SHA, 'index.html', refreshRef('200')) }])
+  assert.throws(() => readManifest({ ...m, version: 3 }, who), /manifest version 3 is not 1 or 2/)
 })

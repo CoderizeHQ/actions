@@ -73,7 +73,6 @@ import {
   planSync,
   pool,
   readManifest,
-  storedKey,
 } from './lib/build.mjs'
 import { hashes, plainEtag } from './lib/files.mjs'
 import { notClosedToEveryCrawler } from './lib/robots.mjs'
@@ -277,7 +276,7 @@ export async function publishLive({ store, site, repo, commit, rebuild = null, a
 
   // The bytes themselves, not S3's word for them: this is what goes live.
   const files = await pool(manifest, PARALLEL, async (f) => {
-    const obj = await store.get(builds, storedKey(site, commit, f.path, rebuild))
+    const obj = await store.get(builds, f.key)
     if (!obj) throw new Error(`stored build is missing ${f.path}`)
     const h = hashes(obj.body)
     if (h.size !== f.size || h.sha256 !== f.sha256) throw new Error(`stored ${f.path} doesn't match the manifest`)
@@ -289,6 +288,8 @@ export async function publishLive({ store, site, repo, commit, rebuild = null, a
   const bucket = liveBucket(site)
   const current = (await store.list(bucket, '')).map((c) => ({ key: c.key, etag: plainEtag(c.etag) }))
   const plan = planSync(files, current)
+  // Each file is copied from the object its manifest names (its own build's, or one it reuses, manifest version 2).
+  const keyOf = new Map(files.map((f) => [f.path, f.key]))
 
   // Never delete: what the build no longer has stays on live, and a dropped page needs a redirect, read from the
   // account's redirect store only when a page is dropped. Refused before anything is written.
@@ -311,7 +312,7 @@ export async function publishLive({ store, site, repo, commit, rebuild = null, a
 
   // A locked bucket's writes carry a checksum: copies into one ask S3 for the copy's SHA-256.
   const copyOptions = neverDelete ? [{ checksum: 'SHA256' }] : []
-  await pool(plan.copies, PARALLEL, (file) => store.copy(builds, storedKey(site, commit, file, rebuild), bucket, file, ...copyOptions))
+  await pool(plan.copies, PARALLEL, (file) => store.copy(builds, keyOf.get(file), bucket, file, ...copyOptions))
   if (plan.deletes.length) await store.deleteMany(bucket, plan.deletes)
   log(`live: ${plan.copies.length} copied, ${plan.deletes.length} deleted, ${plan.unchanged} unchanged`)
 
