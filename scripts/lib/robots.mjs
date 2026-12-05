@@ -70,6 +70,10 @@ export function notClosedToEveryCrawler(text) {
 //   the URL path as a browser sends it (upper-case hex), or with lower-case hex for the readings that don't normalize.
 // - Google's extra Allow for /index.html (it also allows the folder, `/dir/`) is never granted, since other crawlers
 //   don't have it.
+// - Keys and values are trimmed of ASCII whitespace only, as Google's parser does, so a non-breaking space at the end
+//   of an Allow stays in it (and the Allow then opens nothing). A Disallow is also tried with Unicode spaces trimmed.
+// - Each page is checked bare and with a query string (`/about?ref=directory`, the same page): `Disallow: /about?`
+//   blocks it unless an Allow at least as long opens every query.
 
 // Google's parser reads a key by prefix, case-insensitively, and takes these misspellings of disallow.
 const LOOSE_DISALLOW = ['disallow', 'dissallow', 'dissalow', 'disalow', 'diasllow', 'disallaw']
@@ -77,6 +81,13 @@ const SITEMAP_KEYS = ['sitemap', 'site-map']
 
 const UNRESERVED = /^[A-Za-z0-9\-._~]$/
 const HEX = /^[0-9A-Fa-f]{2}$/
+
+/**
+ * Trims ASCII whitespace only, as Google's parser does: a non-breaking space or another Unicode space at either end
+ * stays part of the key or value (JavaScript's trim() would drop it, and with it the difference between readings).
+ * @param {string} value
+ */
+export const asciiTrim = (value) => value.replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, '')
 
 /**
  * A URL path or rule path in RFC 9309's canonical form, so the two compare as it says: each non-ASCII character (and
@@ -149,6 +160,29 @@ export const READINGS = [
   ["RFC 9309's", normalizeRobotsPath, (p) => normalizeRobotsPath(crawlPath(p))],
 ]
 
+/**
+ * Whether a rule (a crawler's form of it, as ruleMatches takes) matches some URL made of `urlPath`, a `?` and any
+ * query string: the same page, requested from a link that carries a query (`/about?ref=directory`).
+ * @param {string} rule @param {string} urlPath
+ */
+export function ruleMatchesSomeQuery(rule, urlPath) {
+  const url = `${urlPath}?`
+  const anchored = rule.endsWith('$')
+  const body = anchored ? rule.slice(0, -1) : rule
+  const star = body.indexOf('*')
+  // Up to its first `*` the rule is literal; after it, the `*` can take the rest of `url` and the query can be
+  // whatever the rest of the rule asks for.
+  if (star >= 0) return url.startsWith(body.slice(0, star)) || body.slice(0, star).startsWith(url)
+  return body.startsWith(url) || (!anchored && url.startsWith(body))
+}
+
+/**
+ * Whether an Allow (a crawler's form of it) matches every URL made of `urlPath` and a query: it matches a prefix of
+ * `urlPath?` and has no `$` anchor.
+ * @param {string} rule @param {string} urlPath
+ */
+export const ruleMatchesEveryQuery = (rule, urlPath) => !rule.endsWith('$') && ruleMatches(rule, `${urlPath}?`)
+
 const compiled = new Map()
 
 /**
@@ -191,7 +225,7 @@ export function delistedRobots(text) {
     .forEach((raw, n) => {
       const line = n + 1
       const comment = raw.indexOf('#')
-      const content = (comment >= 0 ? raw.slice(0, comment) : raw).trim()
+      const content = asciiTrim(comment >= 0 ? raw.slice(0, comment) : raw)
       if (!content) {
         if (comment < 0) end() // a blank line ends a run; a comment-only line doesn't
         return
@@ -200,8 +234,8 @@ export function delistedRobots(text) {
       let key
       let value
       if (colon >= 0) {
-        key = content.slice(0, colon).trim().toLowerCase()
-        value = content.slice(colon + 1).trim()
+        key = asciiTrim(content.slice(0, colon)).toLowerCase()
+        value = asciiTrim(content.slice(colon + 1))
       } else {
         const words = content.split(/[ \t]+/)
         if (words.length !== 2) return end()
@@ -216,15 +250,19 @@ export function delistedRobots(text) {
         return
       }
       end()
-      if (LOOSE_DISALLOW.some((k) => key.startsWith(k))) runs.push([{ field: 'disallow', value, line, raw: content }])
+      // A key with Unicode spaces around it (`\u00a0Disallow`) is a Disallow to a parser that trims them all.
+      if (LOOSE_DISALLOW.some((k) => key.trim().startsWith(k))) runs.push([{ field: 'disallow', value, line, raw: content }])
     })
   return { sitemaps, runs }
 }
 
 /**
  * The first rule in robots.txt that blocks some crawler from each URL path (none: every crawler may fetch it), read as
- * above. A Disallow whose value starts with neither `/` nor `*` is also tried with a `/` in front, as a crawler may
- * read it; an Allow is taken only as written. Empty rules match nothing.
+ * above. Each path is checked bare and with a query string (`/about?…`): a Disallow that matches some query blocks
+ * the path unless an Allow at least as long opens every query (ruleMatchesSomeQuery, ruleMatchesEveryQuery). A
+ * Disallow whose value starts with neither `/` nor `*` is also tried with a `/` in front, as a crawler may read it,
+ * and one with Unicode spaces at an end is also tried without them; an Allow is taken only as written. Empty rules
+ * match nothing.
  * @param {string} text @param {string[]} urlPaths the URL paths to check, unencoded (`/café`)
  * @returns {{ path: string, line: number, rule: string, reading: string }[]}
  */
@@ -235,15 +273,18 @@ export function blockedPaths(text, urlPaths) {
     find: for (const run of runs) {
       for (const d of run) {
         if (d.field !== 'disallow' || d.value === '') continue
-        const values = /^[/*]/.test(d.value) ? [d.value] : [d.value, `/${d.value}`]
+        const values = [...new Set([d.value, d.value.trim()])].filter((v) => v !== '').flatMap((v) => (/^[/*]/.test(v) ? [v] : [v, `/${v}`]))
         for (const [reading, rule, url] of READINGS) {
           const u = url(p)
+          const allows = run.filter((a) => a.field === 'allow' && a.value !== '').map((a) => rule(a.value))
           for (const v of values) {
             const dv = rule(v)
-            if (!ruleMatches(dv, u)) continue
-            const opened = run.some((a) => a.field === 'allow' && a.value !== '' && rule(a.value).length >= dv.length && ruleMatches(rule(a.value), u))
-            if (!opened) {
+            if (ruleMatches(dv, u) && !allows.some((a) => a.length >= dv.length && ruleMatches(a, u))) {
               blocked.push({ path: p, line: d.line, rule: d.raw, reading })
+              break find
+            }
+            if (ruleMatchesSomeQuery(dv, u) && !allows.some((a) => a.length >= dv.length && ruleMatchesEveryQuery(a, u))) {
+              blocked.push({ path: `${p}?…`, line: d.line, rule: d.raw, reading })
               break find
             }
           }

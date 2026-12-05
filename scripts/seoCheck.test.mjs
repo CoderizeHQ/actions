@@ -6,8 +6,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-import { crawlPath, googleRulePath, normalizeRobotsPath, robotsGroups, ruleMatches } from './lib/robots.mjs'
-import { checkBuild, decodeReferences, delistedRedirect, htmlTokens, modeFrom, parsePage, parseRefresh, parseRobots, parseSitemap, readDelistedPage, servedUrls, siteUrlFor } from './seoCheck.mjs'
+import { asciiTrim, crawlPath, googleRulePath, normalizeRobotsPath, robotsGroups, ruleMatches, ruleMatchesEveryQuery, ruleMatchesSomeQuery } from './lib/robots.mjs'
+import { checkBuild, decodeReferences, delistedRedirect, htmlTokens, modeFrom, parsePage, parseRefresh, parseRobots, parseSitemap, readDelistedPage, refreshActedOn, servedUrls, siteUrlFor } from './seoCheck.mjs'
 
 const page = ({ title = 'Home', canonical = 'https://x.com/', links = [], extra = '' } = {}) =>
   `<!doctype html><html><head><title>${title}</title>${canonical === null ? '' : `<link rel="canonical" href="${canonical}">`}${extra}</head>` +
@@ -301,7 +301,8 @@ test('delisted mode: every URL the router answers from a page must be crawlable,
   const problems = (robots) => delistedSite({ 'robots.txt': robots }).problems
   // /about/ 301s to /about: a crawler shut out of /about/ never learns that, and the URL stays indexed.
   assert.deepEqual(problems('User-agent: *\nDisallow: /about/\n'), ['/about/index.html', '/about/', '/about/index.html/'].map((p) => blocks(p, 2, 'Disallow: /about/')))
-  assert.deepEqual(problems('User-agent: *\nDisallow: /*/$\n').length, 6) // every trailing-slash form but /
+  // Every trailing-slash form but /, and every page with a query ending in a slash (/about?x/).
+  assert.deepEqual(problems('User-agent: *\nDisallow: /*/$\n').length, 13)
   assert.deepEqual(problems('User-agent: *\nDisallow: /index.html\n'), ['/index.html', '/index.html/'].map((p) => blocks(p, 2, 'Disallow: /index.html')))
 })
 
@@ -552,4 +553,100 @@ test('delisted mode: a byte order mark is not text, and a page named with # or ?
   const files = new Set(['a#b/index.html', 'about/index.html'])
   assert.equal(delistedRedirect({ delay: 0, url: '/a%23b' }, 'a#b/index.html', files, 'https://x.com'), false) // itself
   assert.equal(delistedRedirect({ delay: 0, url: '/about' }, 'a#b/index.html', files, 'https://x.com'), true)
+})
+
+test('delisted mode: a page requested with a query string must be crawlable too', () => {
+  const problems = (robots) => delistedSite({ 'robots.txt': robots }).problems
+  const queried = (p, line, rule) => blocks(`${p}?…`, line, rule)
+  // `Disallow: /about?` blocks /about?ref=directory, which serves the same page.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?\n'), [queried('/about', 2, 'Disallow: /about?')])
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?$\n'), [queried('/about', 2, 'Disallow: /about?$')])
+  // `Disallow: /*?` blocks a query on every URL a page is served at; `Allow: /` is shorter, so it doesn't open them.
+  const all = ['/', ...URLS[404], ...URLS.about, '/index.html', '/index.html/', ...URLS.old]
+  assert.deepEqual(problems('User-agent: *\nDisallow: /*?\nAllow: /\n'), all.map((p) => queried(p, 2, 'Disallow: /*?')))
+  // An Allow at least as long that matches every query opens them; one anchored with $ opens only the empty query.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?\nAllow: /about?\n'), [])
+  assert.deepEqual(problems('User-agent: *\nDisallow: /*?\nAllow: /\nAllow: /*?\n'), [])
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?\nAllow: /about?$\n'), [queried('/about', 2, 'Disallow: /about?')])
+  // An Allow that matches only some queries doesn't open them all.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?\nAllow: /about?ref*\n'), [queried('/about', 2, 'Disallow: /about?')])
+  // Disallow: / beside Allow: / still passes, queries included.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow: /\n'), [])
+  assert.equal(ruleMatchesSomeQuery('/about?', '/about'), true)
+  assert.equal(ruleMatchesSomeQuery('/about?ref=directory', '/about'), true)
+  assert.equal(ruleMatchesSomeQuery('/*.pdf$', '/about'), true) // /about?x.pdf
+  assert.equal(ruleMatchesSomeQuery('/team?', '/about'), false)
+  assert.equal(ruleMatchesSomeQuery('/about$', '/about'), false)
+  assert.equal(ruleMatchesSomeQuery('/a*', '/about'), true)
+  assert.equal(ruleMatchesSomeQuery('/b*', '/about'), false)
+  assert.equal(ruleMatchesEveryQuery('/about', '/about'), true)
+  assert.equal(ruleMatchesEveryQuery('/about?', '/about'), true)
+  assert.equal(ruleMatchesEveryQuery('/about?$', '/about'), false)
+  assert.equal(ruleMatchesEveryQuery('/about?r', '/about'), false)
+})
+
+test('delisted mode: robots.txt is trimmed of ASCII whitespace only, so a non-breaking space stays in a rule', () => {
+  const problems = (robots) => delistedSite({ 'robots.txt': robots }).problems
+  assert.equal(asciiTrim(' \t/a  \r'), '/a ')
+  // Google keeps the trailing U+00A0 (and percent-encodes it), so this Allow opens nothing: every URL is blocked.
+  const all = ['/', ...URLS[404], ...URLS.about, '/index.html', '/index.html/', ...URLS.old]
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow: / \n'), all.map((p) => blocks(p, 2, 'Disallow: /')))
+  // A crawler that trims every space reads `Disallow: /about ` as `Disallow: /about`, and a key with a leading
+  // U+00A0 as Disallow.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about \n'), URLS.about.map((p) => blocks(p, 2, 'Disallow: /about ')))
+  assert.deepEqual(problems('User-agent: *\nAllow: /\n Disallow: /about\n'), URLS.about.map((p) => blocks(p, 3, ' Disallow: /about')))
+})
+
+test('delisted mode: SVG and MathML inside a template are foreign content, and no meta after them counts', () => {
+  const head = (inner) => `<!doctype html><html><head><title>T</title>${inner}</head><body><p>x</p></body></html>`
+  const meta = '<meta name="robots" content="noindex">'
+  const refresh = '<meta http-equiv="refresh" content="0; url=/about">'
+  // In SVG a CDATA section is text, so `</template>` and the meta inside it stay text inside the template.
+  for (const [what, tag] of [['noindex', meta], ['refresh', refresh]]) {
+    const page = readDelistedPage(head(`<template><svg><![CDATA[></template>${tag}]]></svg></template>`))
+    assert.equal(page.noindex, false, what)
+    assert.equal(page.refresh, null, what)
+    const math = readDelistedPage(head(`<template><math><![CDATA[></template>${tag}]]></math></template>`))
+    assert.equal(math.noindex, false, what)
+    assert.equal(math.refresh, null, what)
+    // HTML integration points (<foreignObject>) aren't modelled, so anything after a template's SVG fails safe.
+    const fo = readDelistedPage(head(`<template><svg><foreignObject><div></div><![CDATA[></template>${tag}]]></foreignObject></svg></template>`))
+    assert.equal(fo.noindex, false, what)
+    assert.equal(fo.refresh, null, what)
+    const after = readDelistedPage(head(`<template><svg></svg></template>${tag}`))
+    assert.equal(after.noindex, false, what)
+    assert.equal(after.refresh, null, what)
+  }
+  // A meta before the template's SVG still counts.
+  assert.equal(readDelistedPage(head(`${meta}<template><svg></svg></template>`)).noindex, true)
+  assert.deepEqual(readDelistedPage(head(`${refresh}<template><svg></svg></template>`)).refresh, { delay: 0, url: '/about' })
+  // So a page whose noindex or refresh sits after a template's SVG is checked and named.
+  const r = delistedSite({
+    'team/index.html': head(`<template><svg><![CDATA[></template>${meta}]]></svg></template>`).replace('<title>T</title>', '<title>Team</title>'),
+    'old/index.html': head(`<template><svg><![CDATA[></template>${refresh}]]></svg></template>`).replace('<title>T</title>', '<title>Old</title>'),
+  })
+  assert.deepEqual(r.problems, ['/old', '/team'].map((p) => `${p} is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page`))
+})
+
+test('delisted mode: a javascript: refresh is ignored, as browsers ignore it, so it makes no redirect', () => {
+  const head = (inner) => `<head><title>Old</title>${inner}</head>`
+  const meta = (content) => `<meta http-equiv="refresh" content="${content}">`
+  assert.equal(refreshActedOn({ delay: 0, url: 'javascript:location="/about"' }), false)
+  assert.equal(refreshActedOn({ delay: 0, url: ' JavaScript:void(0)' }), false)
+  assert.equal(refreshActedOn({ delay: 0, url: 'https://[' }), false)
+  assert.equal(refreshActedOn({ delay: 0, url: '/about' }), true)
+  assert.equal(refreshActedOn({ delay: 0, url: null }), true)
+  assert.equal(readDelistedPage(head(meta('0; url=javascript:location=%22/about%22'))).refresh, null)
+  // The refresh after an ignored one is the one a browser follows.
+  assert.deepEqual(readDelistedPage(head(meta('0; url=javascript:void(0)') + meta('0; url=/about'))).refresh, { delay: 0, url: '/about' })
+  assert.deepEqual(readDelistedPage(head(meta('0; url=https://[') + meta('0; url=/about'))).refresh, { delay: 0, url: '/about' })
+  // Only an http or https destination is a redirect.
+  const files = new Set(['old/index.html', 'about/index.html'])
+  for (const url of ['javascript:void(0)', 'data:text/html,hi', 'mailto:a@x.com', 'ftp://x.com/about']) {
+    assert.equal(delistedRedirect({ delay: 0, url }, 'old/index.html', files, 'https://x.com'), false, url)
+  }
+  assert.equal(delistedRedirect({ delay: 0, url: 'http://y.com/' }, 'old/index.html', files, 'https://x.com'), true)
+  // A page whose only refresh is javascript: is a page, and is named without its noindex.
+  const r = delistedSite({ 'old/index.html': head(meta('0; url=javascript:location=%22/about%22')) })
+  assert.deepEqual(r.problems, ['/old is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page'])
 })

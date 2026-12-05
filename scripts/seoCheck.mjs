@@ -20,8 +20,9 @@
 // Delisted mode (SEARCH=delisted), for a public site leaving search (an indexed demo being taken out, W-2113): crawlers
 // must still reach every page to see its noindex and drop it.
 // - robots.txt exists, names no sitemap, and lets every crawler fetch every URL the live router answers from a built
-//   page (servedUrls: trailing-slash forms included), redirect and error pages too. Crawlers read robots.txt in
-//   different ways, so scripts/lib/robots.mjs passes a URL only when no reading blocks it: a Disallow that matches
+//   page (servedUrls: trailing-slash forms included), each with any query string too, redirect and error pages too.
+//   Crawlers read robots.txt in different ways, so scripts/lib/robots.mjs passes a URL only when no reading blocks
+//   it: a Disallow that matches
 //   must be outranked by an Allow in its own run of rules (at least as long, an Allow winning a tie) in every way
 //   crawlers compare paths. So `Disallow: /` beside `Allow: /` passes, and `Disallow: /*`, or `Disallow: /café` over
 //   a built /café page, fails.
@@ -29,9 +30,10 @@
 // - every page the release publishes (lib/build.mjs isPage: .html or .htm, any case) except redirect and error pages
 //   has a robots or googlebot meta element with noindex in its head, as a browser builds the page (readDelistedPage,
 //   after the WHATWG tokenizer and tree construction rules): not inside an attribute value, a comment, a script, a
-//   <template> (`<template/>` included) or a <noscript>, not a tag cut off by the end of the page, and not after the
-//   head has ended; each page without one is named. A page is a redirect only when its head's first valid meta
-//   refresh navigates at once to another URL (delistedRedirect);
+//   <template> (`<template/>` included) or a <noscript>, not a tag cut off by the end of the page, not after the head
+//   has ended, and not after any <svg> or <math> (one inside a template included); each page without one is named.
+//   A page is a redirect only when its head's first meta refresh a browser acts on navigates at once to another http
+//   or https URL (delistedRedirect: a javascript: refresh is ignored, as browsers ignore it);
 // - the host comes from the site's https origin, which delisted mode requires since there is no sitemap to take it
 //   from: a canonical is optional, and one that is there must be on that host like any other, and absolute links to
 //   that host are checked for trailing slashes. Titles are checked as usual.
@@ -422,13 +424,29 @@ export function parseRefresh(content) {
 }
 
 /**
+ * Whether a browser acts on a parsed refresh at all. HTML's shared declarative refresh steps return without
+ * scheduling anything when the URL fails to parse or its scheme is javascript:, and the next refresh meta is then
+ * still free to schedule one. (A failure doesn't depend on the page's own URL, so any base will do.)
+ * @param {{ delay: number, url: string | null }} refresh
+ */
+export function refreshActedOn(refresh) {
+  if (refresh.url === null) return true
+  try {
+    return new URL(refresh.url, 'https://site.invalid/').protocol !== 'javascript:'
+  } catch {
+    return false
+  }
+}
+
+/**
  * The SEO-relevant parts of one page in delisted mode, read from the elements a browser would really build
  * (htmlTokens). `noindex` and `refresh` come only from meta elements in the page's head: before `</head>`, `<body>`,
  * or the first element or text that ends the head, and never inside a <template> (inert, even written `<template/>`:
- * HTML ignores the slash), a <noscript> or another raw-text element. A meta after `</head>` that a browser would still
+ * HTML ignores the slash), a <noscript> or another raw-text element, and never after an <svg> or <math> start tag (in a
+ * template too: see foreignSeen). A meta after `</head>` that a browser would still
  * move into the head isn't counted (it fails safe). `noindex`: a meta whose name is exactly robots or googlebot
  * (any case, no spaces) and whose content has a `noindex` or `none` token (split on commas and ASCII spaces).
- * `refresh`: the first refresh meta that parses (parseRefresh), or null. The
+ * `refresh`: the first refresh meta a browser acts on (parseRefresh, refreshActedOn), or null. The
  * title is the first <title> outside a template and outside SVG or MathML; canonicals are <link rel=canonical>
  * elements outside a template and foreign content; links are every <a href>, a template's too.
  * @param {string} html
@@ -442,6 +460,10 @@ export function readDelistedPage(html) {
   let inHead = true // "before head" and "in head" alike: a meta there ends up in the head
   let template = 0
   let foreign = 0
+  // Once an <svg> or <math> has opened, in a template or not, no later meta counts. Outside a template it ends the
+  // head anyway; inside one, SVG and MathML change how the rest of the page is tokenized (CDATA sections, HTML
+  // integration points such as <foreignObject>), and the reader doesn't model all of that, so it fails safe.
+  let foreignSeen = false
   for (const t of htmlTokens(html, { foreign: () => foreign > 0 })) {
     if (t.type === 'text') {
       if (inHead && template === 0 && /[^\t\n\f\r ]/.test(t.data)) inHead = false
@@ -463,22 +485,29 @@ export function readDelistedPage(html) {
       }
     }
     if (name === 'a' && a.href !== undefined) links.push(a.href)
+    if (name === 'svg' || name === 'math') {
+      // A template's content is tokenized like any other, so its SVG and MathML are foreign content too.
+      foreignSeen = true
+      if (template === 0 && inHead) inHead = false
+      if (!t.selfClosing) foreign++
+      continue
+    }
     if (name === 'template') {
       template++ // a self-closing slash is ignored: the template stays open until </template>
       continue
     }
     if (template > 0) continue
     if (inHead && !HEAD_ELEMENTS.has(name)) inHead = false
-    if (name === 'svg' || name === 'math') {
-      if (!t.selfClosing) foreign++
-      continue
-    }
     if (name === 'title') titles.push((t.text ?? '').replace(/\s+/g, ' ').trim())
     else if (name === 'link' && (a.rel ?? '').toLowerCase().split(/[\t\n\f\r ]+/).includes('canonical')) canonicals.push(a.href ?? '')
-    else if (name === 'meta' && inHead) {
+    else if (name === 'meta' && inHead && !foreignSeen) {
       if (/^(robots|googlebot)$/i.test(a.name ?? '') && (a.content ?? '').split(/[\t\n\f\r ,]+/).some((x) => /^(noindex|none)$/i.test(x))) noindex = true
-      // The first refresh that parses is the one a browser follows; later ones are ignored.
-      if (!refresh && (a['http-equiv'] ?? '').toLowerCase() === 'refresh' && a.content) refresh = parseRefresh(a.content)
+      // The first refresh a browser acts on is the one it follows; later ones are ignored. One it ignores (content
+      // that doesn't parse, a URL that doesn't, a javascript: URL) doesn't count as first (refreshActedOn).
+      if (!refresh && (a['http-equiv'] ?? '').toLowerCase() === 'refresh' && a.content) {
+        const parsed = parseRefresh(a.content)
+        if (parsed && refreshActedOn(parsed)) refresh = parsed
+      }
     }
   }
   return { title: titles[0] ?? '', canonicals, noindex, refresh: refresh ?? null, links }
@@ -540,8 +569,9 @@ export function servedUrls(file) {
 
 /**
  * Whether a delisted page is a redirect, so needs no noindex: its head's refresh (readDelistedPage) navigates at once
- * (delay 0, the instant redirect search engines treat as one), to a URL that parses, and not back to the page itself
- * (a page that reloads itself is still a page). A delayed refresh shows the page first, so it is a page and needs
+ * (delay 0, the instant redirect search engines treat as one), to an http or https URL that parses (a javascript:,
+ * data: or other URL isn't a redirect a crawler follows), and not back to the page itself (a page that reloads itself
+ * is still a page). A delayed refresh shows the page first, so it is a page and needs
  * its noindex.
  * @param {{ delay: number, url: string | null } | null} refresh
  * @param {string} file @param {Set<string>} files @param {string | null} origin
@@ -555,6 +585,7 @@ export function delistedRedirect(refresh, file, files, origin) {
   } catch {
     return false
   }
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') return false
   return target.origin !== base.origin || fileFor(target.pathname, files) !== file
 }
 
