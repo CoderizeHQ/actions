@@ -49,9 +49,9 @@ required workflow that isn't there blocks every PR it covers.
 
 | Workflow | Called by | Inputs | Caller grants | Trust it relies on |
 | --- | --- | --- | --- | --- |
-| `site-checks.yml` | the `sites` ruleset, every site PR | none (a ruleset workflow takes none) | (sets its own) | Calls `ci-site` and `axe`; skips itself on this repo's own PRs |
+| `site-checks.yml` | the `sites` ruleset, every site PR | none (a ruleset workflow takes none) | (sets its own) | Calls `ci-site` and `axe`; skips itself on this repo's own PRs. Passes the site repo's `SITE_SEARCH` variable (set only by platform's tofu) to `ci-site` as `search` |
 | `platform-checks.yml` | the `platform` ruleset, every platform PR | none | (sets its own) | Calls `ci-tofu` with platform's two read-only secrets, by name |
-| `ci-site.yml` | `site-checks.yml`; platform's `app-checks.yml` per package site | `build-dir` (`dist`), `package` (empty), `indexed` (`true`) | `contents: read`, `actions: read` | Required by the `sites` ruleset ("ci / ci-site"). Lockfile changes without package.json pass only for Renovate's App on `renovate/**` |
+| `ci-site.yml` | `site-checks.yml`; platform's `app-checks.yml` per package site | `build-dir` (`dist`), `package` (empty), `indexed` (`true`), `search` (empty; `delisted` is the SEO check's delisted mode) | `contents: read`, `actions: read` | Required by the `sites` ruleset ("ci / ci-site"). Lockfile changes without package.json pass only for Renovate's App on `renovate/**` |
 | `ci-node.yml` | a Node repo's ci.yml (this repo's own `ci.yml`, by path) | `test-database` (`false`), `go-version-file` (empty) | `contents: read`, `actions: read` | None: no AWS, no secrets. `test-database` uses a CI-only Postgres with no password |
 | `axe.yml` | `site-checks.yml`; platform's `app-checks.yml` per package site | `build-dir` (`dist`), `package` (empty), `min-pages` (1), `pages-per-template` (3; 0 scans every page) | `contents: read`, `actions: read` | Required by the `sites` ruleset ("axe / axe"). No AWS, no secrets. Runs the PR's code |
 | `deploy-preview.yml` | site, push to main; a site's rebuild workflow (Content rebuilds); a site's refresh and release workflows (Data refreshes) | `site`, `build-dir` (`dist`), `package` (empty), `max-delete-share` (`0.25`), `rebuild-commit` (empty; the rebuild and refresh workflows only), `refresh-lockfile-sha256` (empty; a data refresh's store only), `account` (`live`; `government` for a government site) | `contents: read`, `actions: read`, `id-token: write` | `coderizehq-preview-deploy-<site>` trusts only this file at `v1`/`v1.*`, from the site repo's main, and (for a refresh site's release storing its refresh) its version tags; `notify` uses `coderizehq-notify-send` (Notifications) |
@@ -89,14 +89,22 @@ In this order, so nothing from the site runs before the checks on its committed 
 8. `pnpm install --frozen-lockfile`, then Prettier (only with a Prettier config in the repo), ESLint (only with an
    `eslint.config.*`), `pnpm test` (only with a test script) and `pnpm run build`; a missing config or script is
    a notice, not a failure, until the site template (Phase 4) adds them;
-9. `scripts/seoCheck.mjs` on the build: robots.txt present, not blocking every crawler, naming a sitemap in the
-   build; every sitemap URL https on the host robots.txt names, built, indexable and without a trailing slash; one
+9. `scripts/seoCheck.mjs` on the build, in one of three modes. Indexed (the default): robots.txt present, not
+   blocking every crawler, naming a sitemap in the build; every sitemap URL https on the host robots.txt names, built, indexable and without a trailing slash; one
    absolute https canonical per indexable page on that host, no trailing slash, not the home page's elsewhere; a
    non-empty, unique `<title>` per page; no internal link with a trailing slash. With `indexed: false` (noindex
    mode: only platform's `app-checks.yml` passes it, for a site whose record says `"indexed": false`, from the app
    repo's `SITE_PACKAGES` variable, which a PR can't change), robots.txt must instead disallow every crawler from the
    whole site and name no sitemap, the build has no `sitemap*.xml`, and pages need no canonical (one that is there is
-   still checked); titles and links are checked as usual.
+   still checked); titles and links are checked as usual. Delisted mode is for a public site leaving search (an
+   indexed site being taken out): `site-checks.yml` passes `search` from the site repo's `SITE_SEARCH` Actions
+   variable, which only platform's tofu sets and a PR can't change, and the check is delisted only when it is exactly
+   `delisted` (unset or any other value is indexed, with a warning for a value that isn't `delisted`). Then
+   robots.txt must exist, must not disallow / for every crawler (crawlers have to reach each page to see its noindex
+   and drop it) and must name no sitemap; the build has no `sitemap*.xml`; every page except redirect and error pages
+   carries a robots or googlebot noindex, and each page without one is named; a canonical is optional (one that is
+   there is still checked); titles and links are checked as usual. `search: delisted` with `indexed: false` fails:
+   a site is one or the other. axe needs no setting for either: with no sitemap it checks the built pages alone.
 
 ### ci-node
 

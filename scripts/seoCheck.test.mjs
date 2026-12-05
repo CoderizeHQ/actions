@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { checkBuild, parsePage, parseRobots, parseSitemap } from './seoCheck.mjs'
+import { checkBuild, modeFrom, parsePage, parseRobots, parseSitemap } from './seoCheck.mjs'
 
 const page = ({ title = 'Home', canonical = 'https://x.com/', links = [], extra = '' } = {}) =>
   `<!doctype html><html><head><title>${title}</title>${canonical === null ? '' : `<link rel="canonical" href="${canonical}">`}${extra}</head>` +
@@ -129,5 +129,82 @@ test('indexed mode, the default, still fails a robots.txt that shuts every crawl
   const files = { 'index.html': page({ title: 'App', canonical: null }), 'robots.txt': 'User-agent: *\nDisallow: /\n' }
   const r = checkBuild({ files: new Set(Object.keys(files)), read: (f) => files[f] })
   assert.match(r.problems.join('\n'), /disallows \/ for every crawler/)
+  assert.match(r.problems.join('\n'), /names no sitemap/)
+})
+
+// A public site leaving search (SITE_SEARCH=delisted): crawlable, so crawlers see each page's noindex, with no sitemap.
+const noindexMeta = '<meta name="robots" content="noindex, follow">'
+function delistedSite(overrides = {}, opts = {}) {
+  const files = {
+    'index.html': page({ title: 'Home', canonical: null, extra: noindexMeta, links: ['/about', '/about#team'] }),
+    'about/index.html': page({ title: 'About', canonical: 'https://x.com/about', extra: '<meta name="googlebot" content="noindex">' }),
+    'old/index.html': '<meta http-equiv="refresh" content="0; url=/about">',
+    '404.html': page({ title: 'Not found', canonical: null }),
+    'robots.txt': 'User-agent: *\nAllow: /\n',
+    ...overrides,
+  }
+  for (const [k, v] of Object.entries(files)) if (v === undefined) delete files[k]
+  return checkBuild({ files: new Set(Object.keys(files)), read: (f) => files[f] ?? '', mode: 'delisted', ...opts })
+}
+
+test('delisted mode: crawlable robots.txt, no sitemap and every page noindex pass', () => {
+  const r = delistedSite()
+  assert.deepEqual(r.problems, [])
+  assert.equal(r.pages, 3) // the redirect page is skipped; the 404 page needs no noindex
+  assert.equal(r.sitemapUrls, 0)
+  assert.deepEqual(delistedSite({}, { siteUrl: 'https://x.com' }).problems, [])
+  // An empty robots.txt, or one with no rules, blocks nothing.
+  assert.deepEqual(delistedSite({ 'robots.txt': '' }).problems, [])
+})
+
+test('delisted mode: robots.txt blocking every crawler, a Sitemap line, a sitemap file or a missing robots.txt fails', () => {
+  const problems = (o) => delistedSite(o).problems.join('\n')
+  assert.match(problems({ 'robots.txt': 'User-agent: *\nDisallow: /\n' }), /disallows \/ for every crawler, but the site is delisted/)
+  assert.match(problems({ 'robots.txt': 'User-agent: *\nAllow: /\nSitemap: https://x.com/sitemap-index.xml\n' }), /names a sitemap, but the site is delisted/)
+  assert.match(problems({ 'sitemap-index.xml': '<sitemapindex></sitemapindex>' }), /sitemap-index\.xml is in the build, but the site is delisted/)
+  assert.match(problems({ 'blog/sitemap-0.xml': '<urlset></urlset>' }), /blog\/sitemap-0\.xml is in the build/)
+  assert.match(problems({ 'robots.txt': undefined }), /robots\.txt is missing/)
+})
+
+test('delisted mode: each page without noindex is named; redirect and error pages are exempt', () => {
+  const r = delistedSite({
+    'about/index.html': page({ title: 'About', canonical: 'https://x.com/about' }),
+    'contact/index.html': page({ title: 'Contact', canonical: null, extra: '<meta name="robots" content="index, follow">' }),
+    '500.html': page({ title: 'Error', canonical: null }),
+  })
+  assert.deepEqual(r.problems.filter((p) => /is not noindex/.test(p)), [
+    '/about is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page',
+    '/contact is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page',
+  ])
+  assert.equal(r.problems.length, 2)
+})
+
+test('delisted mode still checks titles, any canonical and trailing-slash links', () => {
+  const problems = (o, opts) => delistedSite(o, opts).problems.join('\n')
+  assert.match(problems({ 'about/index.html': page({ title: 'Home', canonical: null, extra: noindexMeta }) }), /share the title "Home"/)
+  assert.match(problems({ 'about/index.html': page({ title: 'About', canonical: '/about', extra: noindexMeta }) }), /not an absolute https URL/)
+  assert.match(problems({ 'about/index.html': page({ title: 'About', canonical: 'https://x.com/about/', extra: noindexMeta }) }), /trailing slash/)
+  assert.match(problems({ 'about/index.html': page({ title: 'About', canonical: 'https://y.com/about', extra: noindexMeta }) }, { siteUrl: 'https://x.com' }), /not on https:\/\/x\.com/)
+  assert.match(problems({ 'index.html': page({ title: 'Home', canonical: null, extra: noindexMeta, links: ['/about/'] }) }), /has a trailing slash/)
+})
+
+test('the mode comes from SEARCH and INDEXED; only an exact "delisted" is delisted', () => {
+  assert.deepEqual(modeFrom({}), { mode: 'indexed' })
+  assert.deepEqual(modeFrom({ INDEXED: 'true', SEARCH: '' }), { mode: 'indexed' })
+  assert.deepEqual(modeFrom({ INDEXED: 'false' }), { mode: 'noindex' })
+  assert.deepEqual(modeFrom({ INDEXED: 'true', SEARCH: 'delisted' }), { mode: 'delisted' })
+  for (const SEARCH of ['Delisted', 'delisted ', 'noindex', 'yes']) {
+    const r = modeFrom({ INDEXED: 'true', SEARCH })
+    assert.equal(r.mode, 'indexed')
+    assert.match(r.note, /not exactly "delisted"/)
+    assert.ok(!r.note.includes(SEARCH)) // the value itself is never echoed into a workflow command
+  }
+  assert.throws(() => modeFrom({ INDEXED: 'false', SEARCH: 'delisted' }), /either delisted or noindex/)
+  assert.throws(() => checkBuild({ files: new Set(), read: () => '', mode: 'hidden' }), /unknown SEO mode/)
+})
+
+test('indexed mode still fails a site built for delisting', () => {
+  const files = { 'index.html': page({ title: 'Home', canonical: null, extra: noindexMeta }), 'robots.txt': 'User-agent: *\nAllow: /\n' }
+  const r = checkBuild({ files: new Set(Object.keys(files)), read: (f) => files[f] })
   assert.match(r.problems.join('\n'), /names no sitemap/)
 })

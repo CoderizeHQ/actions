@@ -8,6 +8,10 @@ name: site-checks
 #
 # A ruleset workflow takes no inputs, so ci-site and axe run with their defaults (the build in dist/, at least one
 # page; axe samples 3 pages of each big family from one template, and fails on any sitemap URL with no built page).
+# The one per-site setting comes from the site repo's SITE_SEARCH Actions variable, which only platform's tofu sets and
+# a PR can't change: ci-site gets it as `search`, and its SEO check runs in delisted mode (a site leaving search:
+# crawlable, every page noindex, no sitemap) only when it is exactly `delisted`. Unset, or any other value, is indexed,
+# so every other site repo is checked as before. axe needs nothing: with no sitemap it checks the built pages alone.
 on:
   pull_request:
 
@@ -20,6 +24,8 @@ jobs:
   ci:
     if: github.repository != 'CoderizeHQ/actions'
     uses: CoderizeHQ/actions/.github/workflows/ci-site.yml@v1
+    with:
+      search: ${{ vars.SITE_SEARCH }}
     permissions:
       contents: read
       actions: read

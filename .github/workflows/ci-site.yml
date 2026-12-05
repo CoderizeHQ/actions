@@ -14,8 +14,13 @@ name: ci-site
 # that package alone (the app's own tests run in ci-node, with their database). For a site whose record says
 # `"indexed": false` (a sign-in app kept out of search on purpose), it also passes `indexed: false`, read from the app
 # repo's SITE_PACKAGES variable, which a PR can't change: the SEO check then wants a robots.txt that shuts every crawler
-# out and no sitemap (scripts/seoCheck.mjs, noindex mode). site-checks.yml passes no inputs, so a site repo is always
-# checked as indexed.
+# out and no sitemap (scripts/seoCheck.mjs, noindex mode).
+#
+# The SEO check has three modes (scripts/seoCheck.mjs): indexed (the default), noindex (`indexed: false` above) and
+# delisted, for a public site leaving search: robots.txt open to crawlers so they see each page's noindex, every page
+# noindex, and no sitemap. site-checks.yml passes `search` from the site repo's SITE_SEARCH Actions variable, which only
+# platform's tofu sets and a PR can't change; the check is delisted only when it is exactly `delisted`. Unset or any
+# other value leaves the mode to `indexed`, so every other site repo is checked as indexed.
 on:
   workflow_call:
     inputs:
@@ -31,6 +36,10 @@ on:
         description: false only for a site whose platform record says "indexed" false (platform's app-checks.yml passes it from SITE_PACKAGES)
         type: boolean
         default: true
+      search:
+        description: The site repo's SITE_SEARCH variable (site-checks.yml passes it); exactly "delisted" runs the SEO check in delisted mode, anything else leaves it to indexed
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -236,4 +245,5 @@ jobs:
         env:
           BUILD_DIR: site/${{ steps.build.outputs.dir }}
           INDEXED: ${{ inputs.indexed }}
+          SEARCH: ${{ inputs.search }}
         run: node actions/scripts/seoCheck.mjs

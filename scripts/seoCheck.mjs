@@ -1,5 +1,6 @@
 // ci-site's post-build SEO check (plan, Phase 3 "Shared workflows", ci-site), on the built files, never the source,
-// so it checks what will be served whatever produced it:
+// so it checks what will be served whatever produced it. It has three modes: indexed (the default), noindex and
+// delisted (both below). Indexed mode:
 // - robots.txt exists, doesn't block every crawler, and names a sitemap that is in the build;
 // - the site's host is the one robots.txt's sitemap is on (a PR can't see the site record: platform is private);
 // - every URL in the sitemap is https on that host, has no trailing slash (the home page stays /), and has a built
@@ -14,7 +15,15 @@
 // search on purpose. robots.txt must disallow every crawler from the whole site and name no sitemap, the build has no
 // sitemap*.xml, and pages need no canonical (one that is there is still checked). Titles and links are checked as
 // usual. Only platform asks for it: its app-checks.yml passes ci-site's `indexed` input from the record, through the
-// app repo's SITE_PACKAGES variable, which a PR can't change. site-checks.yml (the `sites` ruleset) always runs indexed.
+// app repo's SITE_PACKAGES variable, which a PR can't change.
+//
+// Delisted mode (SEARCH=delisted), for a public site leaving search (an indexed demo being taken out, W-2113): crawlers
+// must still reach every page to see its noindex and drop it. robots.txt must exist, must not disallow / for every
+// crawler, and must name no sitemap; the build has no sitemap*.xml; every page except redirect and error pages carries
+// a robots or googlebot noindex (each page without one is named). A canonical is optional (one that is there is still
+// checked); titles and links are checked as usual. site-checks.yml (the `sites` ruleset) asks for it only when the site
+// repo's SITE_SEARCH Actions variable is exactly `delisted`; only platform's tofu sets that variable, and a PR can't
+// change it. Unset, or any other value, means indexed, so every other site repo is checked as indexed.
 
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -25,6 +34,26 @@ import { walkBuild } from './lib/files.mjs'
 import { runIfMain, summary } from './lib/report.mjs'
 
 const ERROR_PAGES = new Set(['/404.html', '/500.html'])
+
+/** The three modes: indexed (the default), noindex (a sign-in app kept out of search), delisted (leaving search). */
+export const MODES = ['indexed', 'noindex', 'delisted']
+
+/**
+ * The mode from the SEO check step's environment: SEARCH=delisted (from SITE_SEARCH) is delisted, INDEXED=false (from
+ * the app's site record) is noindex, anything else indexed. Both at once is a contradiction and throws.
+ * @param {{ INDEXED?: string, SEARCH?: string }} env
+ * @returns {{ mode: string, note?: string }}
+ */
+export function modeFrom({ INDEXED, SEARCH } = {}) {
+  const noindex = INDEXED === 'false'
+  if (SEARCH === 'delisted') {
+    if (noindex) throw new Error('SEARCH is delisted and INDEXED is false: a site is either delisted or noindex, not both')
+    return { mode: 'delisted' }
+  }
+  const mode = noindex ? 'noindex' : 'indexed'
+  // Unset or any other value is indexed (the contract with platform's SITE_SEARCH); say so rather than echo the value.
+  return SEARCH ? { mode, note: `SITE_SEARCH is set but is not exactly "delisted", so the site is checked as ${mode}` } : { mode }
+}
 
 /** The URL path a built HTML file is served at (the same as axe and the live router). */
 export function pagePath(file) {
@@ -133,12 +162,14 @@ function absolute(href) {
 
 /**
  * Every problem in a build.
- * @param {{ files: Set<string>, read: (file: string) => string, siteUrl?: string, indexed?: boolean }} build
- *   indexed: false for a site whose platform record says `"indexed": false` (noindex mode, at the top)
+ * @param {{ files: Set<string>, read: (file: string) => string, siteUrl?: string, indexed?: boolean, mode?: string }} build
+ *   mode: one of MODES (at the top); without it, indexed: false is noindex mode and anything else indexed
  * @returns {{ origin: string | null, pages: number, sitemapUrls: number, problems: string[] }}
  */
-export function checkBuild({ files, read, siteUrl, indexed = true }) {
+export function checkBuild({ files, read, siteUrl, indexed = true, mode = indexed ? 'indexed' : 'noindex' }) {
+  if (!MODES.includes(mode)) throw new Error(`unknown SEO mode ${mode}; one of ${MODES.join(', ')}`)
   const problems = []
+  const why = mode === 'noindex' ? 'the site record says indexed: false (a noindex site has no sitemap)' : 'the site is delisted (SITE_SEARCH is delisted: a delisted site has no sitemap)'
 
   // robots.txt and the site's host.
   let origin = null
@@ -146,15 +177,20 @@ export function checkBuild({ files, read, siteUrl, indexed = true }) {
   if (!files.has('robots.txt')) problems.push('robots.txt is missing')
   else {
     const robots = parseRobots(read('robots.txt'))
-    if (!indexed) {
+    if (mode === 'noindex') {
       // Noindex mode: shut every crawler out (every group, not just *), and no sitemap anywhere.
       for (const p of notClosedToEveryCrawler(read('robots.txt'))) problems.push(`${p}: it must disallow every crawler, since the site record says indexed: false`)
-      if (robots.sitemaps.length) problems.push('robots.txt names a sitemap, but the site record says indexed: false (a noindex site has no sitemap)')
+      if (robots.sitemaps.length) problems.push(`robots.txt names a sitemap, but ${why}`)
+    } else if (mode === 'delisted') {
+      // Delisted mode: the opposite of noindex for robots.txt (crawlers must fetch each page to see its noindex), and
+      // still no sitemap anywhere.
+      if (robots.blocksAll) problems.push('robots.txt disallows / for every crawler, but the site is delisted: crawlers must reach each page to see its noindex and drop it')
+      if (robots.sitemaps.length) problems.push(`robots.txt names a sitemap, but ${why}`)
     } else {
       if (robots.blocksAll) problems.push('robots.txt disallows / for every crawler (a preview robots.txt must not ship)')
       if (!robots.sitemaps.length) problems.push('robots.txt names no sitemap (add `Sitemap: https://<domain>/sitemap.xml`)')
     }
-    for (const s of indexed ? robots.sitemaps : []) {
+    for (const s of mode === 'indexed' ? robots.sitemaps : []) {
       const u = absolute(s)
       if (!u || u.protocol !== 'https:') {
         problems.push(`robots.txt names the sitemap ${s}, which is not an absolute https URL`)
@@ -172,10 +208,8 @@ export function checkBuild({ files, read, siteUrl, indexed = true }) {
     if (origin && want && origin !== want) problems.push(`robots.txt's sitemap is on ${origin}, not the site's ${want}`)
     origin = want ?? origin
   }
-  if (!indexed) {
-    for (const f of [...files].filter((x) => /(^|\/)sitemap[^/]*\.xml$/.test(x)).sort()) {
-      problems.push(`${f} is in the build, but the site record says indexed: false (a noindex site has no sitemap)`)
-    }
+  if (mode !== 'indexed') {
+    for (const f of [...files].filter((x) => /(^|\/)sitemap[^/]*\.xml$/.test(x)).sort()) problems.push(`${f} is in the build, but ${why}`)
   }
 
   // Pages.
@@ -190,7 +224,10 @@ export function checkBuild({ files, read, siteUrl, indexed = true }) {
     else titles.set(page.title, [...(titles.get(page.title) ?? []), p])
 
     if (page.canonicals.length > 1) problems.push(`${p} has ${page.canonicals.length} canonicals; a page has one`)
-    if (indexed && page.canonicals.length === 0 && !page.noindex && !ERROR_PAGES.has(p)) problems.push(`${p} has no canonical`)
+    if (mode === 'delisted' && !page.noindex && !ERROR_PAGES.has(p)) {
+      problems.push(`${p} is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page`)
+    }
+    if (mode === 'indexed' && page.canonicals.length === 0 && !page.noindex && !ERROR_PAGES.has(p)) problems.push(`${p} has no canonical`)
     for (const href of page.canonicals) {
       const u = absolute(href)
       if (!u || u.protocol !== 'https:') problems.push(`${p}: the canonical ${href} is not an absolute https URL`)
@@ -253,11 +290,22 @@ async function main() {
   const list = (await walkBuild(root)).map((f) => f.path)
   const text = new Map()
   for (const f of list.filter((x) => /\.(html|xml|txt)$/.test(x))) text.set(f, await readFile(path.join(root, f), 'utf8'))
-  const indexed = process.env.INDEXED !== 'false'
-  const result = checkBuild({ files: new Set(list), read: (f) => text.get(f) ?? '', siteUrl: process.env.SITE_URL || undefined, indexed })
-  const head = indexed
-    ? `${result.pages} pages and ${result.sitemapUrls} sitemap URLs on ${result.origin ?? 'an unknown host'}`
-    : `${result.pages} pages in noindex mode (the site record says indexed: false) on ${result.origin ?? 'an unknown host'}`
+  let picked
+  try {
+    picked = modeFrom(process.env)
+  } catch (err) {
+    console.log(`::error::${err.message}`)
+    process.exit(1)
+  }
+  const { mode, note } = picked
+  if (note) console.log(`::warning::${note}`)
+  const result = checkBuild({ files: new Set(list), read: (f) => text.get(f) ?? '', siteUrl: process.env.SITE_URL || undefined, mode })
+  const host = result.origin ?? 'an unknown host'
+  const head = {
+    indexed: `${result.pages} pages and ${result.sitemapUrls} sitemap URLs on ${host}`,
+    noindex: `${result.pages} pages in noindex mode (the site record says indexed: false) on ${host}`,
+    delisted: `${result.pages} pages in delisted mode (SITE_SEARCH is delisted: every page noindex, no sitemap) on ${host}`,
+  }[mode]
   if (result.problems.length) {
     for (const p of result.problems.slice(0, 50)) console.log(`::error::${p}`)
     if (result.problems.length > 50) console.log(`::error::and ${result.problems.length - 50} more (see the job summary)`)
