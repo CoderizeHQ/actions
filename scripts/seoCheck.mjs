@@ -19,19 +19,24 @@
 //
 // Delisted mode (SEARCH=delisted), for a public site leaving search (an indexed demo being taken out, W-2113): crawlers
 // must still reach every page to see its noindex and drop it.
-// - robots.txt exists, names no sitemap, and lets every crawler fetch every built page, redirect and error pages
-//   included, under the rules crawlers really follow (scripts/lib/robots.mjs, after Google's robots.txt spec and
-//   RFC 9309): groups as Google forms them, agents by product token, paths compared percent-encoding-normalized, the
-//   longest matching rule winning and an Allow winning a tie, with * and $ patterns. So `Disallow: /` beside
-//   `Allow: /` passes, and `Disallow: /*`, or `Disallow: /café` over a built /café page, fails.
-// - the build has no sitemap*.xml;
-// - every page except redirect and error pages has a robots or googlebot meta element with noindex in its head, as a
-//   browser builds the page (readDelistedPage): not inside an attribute value, a comment, a script, a <template> or a
-//   <noscript>, and not after the head has ended; each page without one is named. Only a meta refresh in the head
-//   makes a page a redirect;
+// - robots.txt exists, names no sitemap, and lets every crawler fetch every URL the live router answers from a built
+//   page (servedUrls: trailing-slash forms included), redirect and error pages too. Crawlers read robots.txt in
+//   different ways, so scripts/lib/robots.mjs passes a URL only when no reading blocks it: a Disallow that matches
+//   must be outranked by an Allow in its own run of rules (at least as long, an Allow winning a tie) in every way
+//   crawlers compare paths. So `Disallow: /` beside `Allow: /` passes, and `Disallow: /*`, or `Disallow: /café` over
+//   a built /café page, fails.
+// - the build has no sitemap*.xml, in any case;
+// - every page the release publishes (lib/build.mjs isPage: .html or .htm, any case) except redirect and error pages
+//   has a robots or googlebot meta element with noindex in its head, as a browser builds the page (readDelistedPage,
+//   after the WHATWG tokenizer and tree construction rules): not inside an attribute value, a comment, a script, a
+//   <template> (`<template/>` included) or a <noscript>, not a tag cut off by the end of the page, and not after the
+//   head has ended; each page without one is named. A page is a redirect only when its head's first valid meta
+//   refresh navigates at once to another URL (delistedRedirect);
 // - the host comes from the site's https origin, which delisted mode requires since there is no sitemap to take it
 //   from: a canonical is optional, and one that is there must be on that host like any other, and absolute links to
 //   that host are checked for trailing slashes. Titles are checked as usual.
+// Where the delisted reader can't be sure (a named character reference it doesn't know, a robots.txt form only some
+// crawlers accept), it fails the page rather than pass it.
 // Delisted mode reads pages with its own reader (readDelistedPage); indexed and noindex modes keep parsePage, so they
 // judge every page exactly as before. site-checks.yml (the `sites` ruleset) asks for delisted mode only when the site
 // repo's SITE_SEARCH Actions variable is exactly `delisted`, and only then passes the repo's SITE_URL variable, which
@@ -41,8 +46,9 @@
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 
-import { blockedPaths, crawlerRobots, notClosedToEveryCrawler } from './lib/robots.mjs'
+import { blockedPaths, crawlPath, delistedRobots, notClosedToEveryCrawler } from './lib/robots.mjs'
 
+import { isPage } from './lib/build.mjs'
 import { walkBuild } from './lib/files.mjs'
 import { runIfMain, summary } from './lib/report.mjs'
 
@@ -142,109 +148,289 @@ export function parsePage(html) {
   return { title: titles[0] ?? '', canonicals, noindex, redirect, links }
 }
 
-// Elements whose content is text, never tags (HTML's raw text and RCDATA elements, plus noscript, which is raw text
-// to a browser running scripts, as Google's renderer does, and plaintext, which runs to the end of the page).
-const RAW_TEXT = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext'])
+// Delisted mode reads pages with its own reader, after the WHATWG HTML parsing rules as far as it needs them: the
+// tokenizer (htmlTokens) and the part of tree construction that decides which elements a page's head really holds
+// (readDelistedPage). Where it can't be sure an element is in the head, it isn't counted, so a page it misreads fails
+// the check rather than passing it.
+
+// Elements whose content the tokenizer reads as text, never tags, in HTML content: RCDATA (title, textarea: character
+// references decoded) and raw text (style, xmp, iframe, noembed, noframes, and noscript, which is raw text to a
+// browser running scripts, as Google's renderer does). script has its own escape states; plaintext runs to the end.
+const RCDATA = new Set(['title', 'textarea'])
+const RAWTEXT = new Set(['style', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript'])
+
+const isSpace = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\f'
+const isAlpha = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+
+// Named character references delisted mode decodes. A browser knows over 2,000; one missing here is left as written,
+// which can only make a value look less like `noindex`, never more, and makes the page fail rather than pass.
+const NAMED = { amp: '&', AMP: '&', lt: '<', LT: '<', gt: '>', GT: '>', quot: '"', QUOT: '"', apos: "'", nbsp: ' ', comma: ',', Tab: '\t', NewLine: '\n', sol: '/', colon: ':', semi: ';', equals: '=', period: '.', num: '#', excl: '!', percnt: '%', lowbar: '_', commat: '@', hyphen: '‐', dash: '‐' }
 
 /**
- * The tokens of an HTML page, in order, the way a browser's tokenizer splits it, as far as delisted mode needs:
- * { type: 'start', name, attrs, selfClosing, text? } (attribute names lower-cased, values decoded, the first of a
- * repeated attribute kept; a raw-text element's content as `text`), { type: 'end', name } and { type: 'text', data }.
- * A quoted attribute value is never markup, so `<div data-x='<meta name="robots" content="noindex">'>` holds no meta
- * element; comments, doctypes and processing instructions are dropped.
- * @param {string} html
+ * Character references decoded as HTML does: numeric ones (`&#110;`, `&#x6E;`, with or without the `;`; 0, a surrogate
+ * or a value past U+10FFFF is U+FFFD) and the named ones above when they end in `;`.
+ * @param {string} value
  */
-export function* htmlTokens(html) {
+export function decodeReferences(value) {
+  return value.replace(/&(?:#([xX][0-9A-Fa-f]+|[0-9]+);?|([A-Za-z][A-Za-z0-9]*);)/g, (m, num, name) => {
+    if (name !== undefined) return Object.hasOwn(NAMED, name) ? NAMED[name] : m
+    const code = /^[xX]/.test(num) ? parseInt(num.slice(1), 16) : parseInt(num, 10)
+    return code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? '�' : String.fromCodePoint(code)
+  })
+}
+
+/** Where a `</name` end tag that closes a raw-text or RCDATA element starts at or after i, or the end of the page. */
+function rawEnd(html, i, name) {
+  const re = new RegExp(`</${name}(?=[\\t\\n\\f />])`, 'ig')
+  re.lastIndex = i
+  const m = re.exec(html)
+  return m ? m.index : html.length
+}
+
+/** Whether `</script` + a space, `/` or `>` starts at i (an end tag that closes the script). */
+const scriptCloses = (html, i) => /^<\/script[\t\n\f />]/i.test(html.slice(i, i + 9))
+
+/**
+ * Where a script element's content ends (the `</script` that closes it), after HTML's script data states: inside
+ * `<!--` a `<script` opens a double-escaped run, where `</script>` doesn't close the element until `</script` ends the
+ * run, and `-->` returns to plain script data.
+ */
+function scriptEnd(html, i) {
   const n = html.length
-  const space = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f'
+  let state = 'data'
+  while (i < n) {
+    const c = html[i]
+    if (state === 'data') {
+      if (c === '<' && scriptCloses(html, i)) return i
+      if (html.startsWith('<!--', i)) {
+        state = 'escapedDashDash'
+        i += 4
+        continue
+      }
+    } else if (state === 'escaped' || state === 'escapedDash' || state === 'escapedDashDash') {
+      if (c === '-') state = state === 'escaped' ? 'escapedDash' : 'escapedDashDash'
+      else if (c === '>' && state === 'escapedDashDash') state = 'data'
+      else if (c === '<') {
+        if (scriptCloses(html, i)) return i
+        const m = /^<([A-Za-z]+)/.exec(html.slice(i, i + 40))
+        state = 'escaped'
+        if (m) {
+          // The letters are consumed either way; a `<script` followed by a space, / or > starts a double-escaped run.
+          const after = html[i + 1 + m[1].length]
+          if (m[1].toLowerCase() === 'script' && (isSpace(after) || after === '/' || after === '>')) state = 'double'
+          i += 1 + m[1].length
+          continue
+        }
+      } else state = 'escaped'
+    } else {
+      // double, doubleDash, doubleDashDash
+      if (c === '-') state = state === 'double' ? 'doubleDash' : 'doubleDashDash'
+      else if (c === '>' && state === 'doubleDashDash') state = 'data'
+      else if (c === '<') {
+        const m = /^<\/([A-Za-z]+)/.exec(html.slice(i, i + 40))
+        state = 'double'
+        if (m) {
+          const after = html[i + 2 + m[1].length]
+          if (m[1].toLowerCase() === 'script' && (isSpace(after) || after === '/' || after === '>')) state = 'escaped'
+          i += 2 + m[1].length
+          continue
+        }
+      } else state = 'double'
+    }
+    i++
+  }
+  return n
+}
+
+/**
+ * The tokens of an HTML page, in order, after the WHATWG tokenizer: { type: 'start', name, attrs, selfClosing, text? }
+ * (names lower-cased; attribute values with character references decoded; the first of a repeated attribute kept; the
+ * content of a raw-text, RCDATA, script or plaintext element as `text`, an RCDATA one decoded), { type: 'end', name }
+ * and { type: 'text', data } (as written). Comments (to `-->` or `--!>`; `<!-->` and `<!--->` are empty), doctypes,
+ * processing instructions and bogus comments are dropped. A tag cut off by the end of the page is dropped too, as a
+ * browser drops it. A quoted attribute value is never markup. `foreign()` says whether the tokenizer is in SVG or
+ * MathML content (the reader knows): there no element's content is raw text, and a CDATA section is text.
+ * @param {string} input
+ * @param {{ foreign?: () => boolean }} [options]
+ */
+export function* htmlTokens(input, { foreign = () => false } = {}) {
+  const html = input.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n') // a decoder drops the BOM; CRs become LFs
+  const n = html.length
   let i = 0
   while (i < n) {
     const lt = html.indexOf('<', i)
     if (lt < 0 || lt > i) yield { type: 'text', data: html.slice(i, lt < 0 ? n : lt) }
     if (lt < 0) return
+    const next = html[lt + 1] ?? ''
     if (html.startsWith('<!--', lt)) {
-      // <!--> and <!---> are empty comments; otherwise a comment runs to -->.
       const empty = /^<!---?>/.exec(html.slice(lt, lt + 6))
-      const end = empty ? lt + empty[0].length - 3 : html.indexOf('-->', lt + 4)
-      i = end < 0 ? n : end + 3
+      if (empty) {
+        i = lt + empty[0].length
+        continue
+      }
+      const ends = [html.indexOf('-->', lt + 4), html.indexOf('--!>', lt + 4)].filter((x) => x >= 0)
+      const at = ends.length ? Math.min(...ends) : -1
+      i = at < 0 ? n : at + (html.startsWith('-->', at) ? 3 : 4)
       continue
     }
-    const next = html[lt + 1] ?? ''
-    if (next === '!' || next === '?' || (next === '/' && !/[A-Za-z]/.test(html[lt + 2] ?? ''))) {
-      // A doctype or a bogus comment (and `</` not followed by a letter): up to the next >.
-      const end = html.indexOf('>', lt + 1)
-      i = end < 0 ? n : end + 1
+    if (next === '!' && html.startsWith('[CDATA[', lt + 2) && foreign()) {
+      const at = html.indexOf(']]>', lt + 9)
+      yield { type: 'text', data: html.slice(lt + 9, at < 0 ? n : at) }
+      i = at < 0 ? n : at + 3
+      continue
+    }
+    if (next === '!' || next === '?' || (next === '/' && !isAlpha(html[lt + 2] ?? '') && html[lt + 2] !== '>')) {
+      // A doctype, a bogus comment, or `</` followed by neither a letter nor >: up to the next >.
+      const at = html.indexOf('>', lt + 1)
+      i = at < 0 ? n : at + 1
+      continue
+    }
+    if (next === '/' && html[lt + 2] === '>') {
+      i = lt + 3 // `</>` is dropped
       continue
     }
     const end = next === '/'
-    if (!end && !/[A-Za-z]/.test(next)) {
+    if (!end && !isAlpha(next)) {
       yield { type: 'text', data: '<' }
       i = lt + 1
       continue
     }
     let j = lt + (end ? 2 : 1)
     const nameStart = j
-    while (j < n && !space(html[j]) && html[j] !== '/' && html[j] !== '>') j++
+    while (j < n && !isSpace(html[j]) && html[j] !== '/' && html[j] !== '>') j++
     const name = html.slice(nameStart, j).toLowerCase()
     const attrs = {}
     let selfClosing = false
-    for (;;) {
-      while (j < n && space(html[j])) j++
-      if (j >= n || html[j] === '>') break
-      if (html[j] === '/') {
+    let closed = false
+    while (j < n) {
+      const c = html[j]
+      if (isSpace(c)) {
         j++
-        selfClosing = html[j] === '>'
+        continue
+      }
+      if (c === '>') {
+        closed = true
+        j++
+        break
+      }
+      if (c === '/') {
+        j++
+        if (html[j] === '>') {
+          selfClosing = true
+          closed = true
+          j++
+          break
+        }
         continue
       }
       const a = j
-      j++ // an attribute name is at least one character, even "=" or a quote
-      while (j < n && !space(html[j]) && html[j] !== '/' && html[j] !== '>' && html[j] !== '=') j++
+      j++ // a name is at least one character, even = or a quote
+      while (j < n && !isSpace(html[j]) && html[j] !== '/' && html[j] !== '>' && html[j] !== '=') j++
       const attr = html.slice(a, j).toLowerCase()
-      while (j < n && space(html[j])) j++
+      while (j < n && isSpace(html[j])) j++
       let value = ''
       if (html[j] === '=') {
         j++
-        while (j < n && space(html[j])) j++
+        while (j < n && isSpace(html[j])) j++
         const q = html[j]
         if (q === '"' || q === "'") {
           const close = html.indexOf(q, j + 1)
-          value = html.slice(j + 1, close < 0 ? n : close)
-          j = close < 0 ? n : close + 1
+          if (close < 0) {
+            j = n
+            break
+          }
+          value = html.slice(j + 1, close)
+          j = close + 1
         } else {
           const v = j
-          while (j < n && !space(html[j]) && html[j] !== '>') j++
+          while (j < n && !isSpace(html[j]) && html[j] !== '>') j++
           value = html.slice(v, j)
         }
       }
-      if (!(attr in attrs)) attrs[attr] = decodeEntities(value)
+      if (!Object.hasOwn(attrs, attr)) attrs[attr] = decodeReferences(value)
     }
-    i = j + 1
+    if (!closed) return // the end of the page inside a tag: the tag is dropped
+    i = j
     if (end) {
       yield { type: 'end', name }
       continue
     }
     const tag = { type: 'start', name, attrs, selfClosing }
-    if (RAW_TEXT.has(name)) {
-      const close = name === 'plaintext' ? null : new RegExp(`</${name}[\\s/>]`, 'i').exec(html.slice(i))
-      const stop = close ? i + close.index : n
-      tag.text = html.slice(i, stop)
-      i = stop
+    if (!foreign()) {
+      let stop = null
+      if (name === 'script') stop = scriptEnd(html, i)
+      else if (name === 'plaintext') stop = n
+      else if (RCDATA.has(name) || RAWTEXT.has(name)) stop = rawEnd(html, i, name)
+      if (stop !== null) {
+        tag.text = RCDATA.has(name) ? decodeReferences(html.slice(i, stop)) : html.slice(i, stop)
+        i = stop
+      }
     }
     yield tag
   }
 }
 
-// What may sit in a page's <head>: any other element, or text that isn't whitespace, ends it (HTML's "in head"
-// insertion mode; Google says it stops reading the head at the first element that doesn't belong there).
+// What a page's head may hold ("in head" insertion mode): any other start tag, `</head>`, `</body>`, `</html>`,
+// `</br>`, or text that isn't whitespace ends it. html and head start tags are ignored there.
 const HEAD_ELEMENTS = new Set(['html', 'head', 'base', 'basefont', 'bgsound', 'link', 'meta', 'title', 'noscript', 'noframes', 'style', 'script', 'template'])
 
+// HTML start tags that break out of SVG or MathML content (tree construction, "in foreign content").
+const BREAKOUT = new Set('b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li listing menu meta nobr ol p pre ruby s small span strong strike sub sup table tt u ul var'.split(' '))
+
+const ASCII_SPACE = /[\t\n\f\r ]/
+
 /**
- * The SEO-relevant parts of one page in delisted mode, read from the elements the page really has (htmlTokens). The
- * robots meta and the meta refresh count only in the page's head, as a browser builds it: before `</head>`, `<body>`
- * or the first element or text that doesn't belong in a head, and not inside a <template> (inert), a <noscript> (text
- * to a browser running scripts) or a raw-text element. The title is the first <title> outside a template and outside
- * SVG or MathML (whose <title> isn't the page's); canonicals are <link rel=canonical> elements outside a template and
- * foreign content; links are every <a href>, a template's too (scripts copy a template into the page).
+ * A meta refresh's content parsed as HTML's shared declarative refresh steps do: { delay, url } (url null when it
+ * reloads the page itself), or null when the content is not a valid refresh (`url=/about` with no delay is not one).
+ * @param {string} content
+ */
+export function parseRefresh(content) {
+  let i = 0
+  const n = content.length
+  const skip = () => {
+    while (i < n && ASCII_SPACE.test(content[i])) i++
+  }
+  skip()
+  const digits = /^[0-9]*/.exec(content.slice(i))[0]
+  if (!digits && content[i] !== '.') return null
+  const delay = digits ? Number(digits) : 0
+  i += digits.length
+  i += /^[0-9.]*/.exec(content.slice(i))[0].length
+  if (i < n) {
+    if (!(content[i] === ';' || content[i] === ',' || ASCII_SPACE.test(content[i]))) return null
+    skip()
+    if (content[i] === ';' || content[i] === ',') i++
+    skip()
+  }
+  if (i >= n) return { delay, url: null }
+  // "skip URL": an optional `url =`, matched letter by letter; a miss jumps to "skip quotes" where it stands.
+  urlPrefix: {
+    for (const letter of 'url') {
+      if ((content[i] ?? '').toLowerCase() !== letter) break urlPrefix
+      i++
+    }
+    skip()
+    if (content[i] !== '=') break urlPrefix
+    i++
+    skip()
+  }
+  let quote = ''
+  if (content[i] === '"' || content[i] === "'") quote = content[i++]
+  let url = content.slice(i)
+  if (quote && url.includes(quote)) url = url.slice(0, url.indexOf(quote))
+  return { delay, url }
+}
+
+/**
+ * The SEO-relevant parts of one page in delisted mode, read from the elements a browser would really build
+ * (htmlTokens). `noindex` and `refresh` come only from meta elements in the page's head: before `</head>`, `<body>`,
+ * or the first element or text that ends the head, and never inside a <template> (inert, even written `<template/>`:
+ * HTML ignores the slash), a <noscript> or another raw-text element. A meta after `</head>` that a browser would still
+ * move into the head isn't counted (it fails safe). `noindex`: a meta whose name is exactly robots or googlebot
+ * (any case, no spaces) and whose content has a `noindex` or `none` token (split on commas and ASCII spaces).
+ * `refresh`: the first refresh meta that parses (parseRefresh), or null. The
+ * title is the first <title> outside a template and outside SVG or MathML; canonicals are <link rel=canonical>
+ * elements outside a template and foreign content; links are every <a href>, a template's too.
  * @param {string} html
  */
 export function readDelistedPage(html) {
@@ -252,25 +438,33 @@ export function readDelistedPage(html) {
   const canonicals = []
   const links = []
   let noindex = false
-  let redirect = false
+  let refresh
   let inHead = true // "before head" and "in head" alike: a meta there ends up in the head
   let template = 0
   let foreign = 0
-  for (const t of htmlTokens(html)) {
+  for (const t of htmlTokens(html, { foreign: () => foreign > 0 })) {
     if (t.type === 'text') {
-      if (inHead && template === 0 && /[^ \t\n\r\f]/.test(t.data)) inHead = false
+      if (inHead && template === 0 && /[^\t\n\f\r ]/.test(t.data)) inHead = false
       continue
     }
     if (t.type === 'end') {
-      if (t.name === 'template' && template > 0) template--
-      else if ((t.name === 'svg' || t.name === 'math') && foreign > 0) foreign--
+      if (foreign > 0 && (t.name === 'svg' || t.name === 'math')) foreign--
+      else if (t.name === 'template' && template > 0 && foreign === 0) template--
       else if (template === 0 && ['head', 'body', 'html', 'br'].includes(t.name)) inHead = false
       continue
     }
     const { name, attrs: a } = t
+    if (foreign > 0) {
+      if (BREAKOUT.has(name) || (name === 'font' && ['color', 'face', 'size'].some((x) => Object.hasOwn(a, x)))) foreign = 0
+      else {
+        if ((name === 'svg' || name === 'math') && !t.selfClosing) foreign++
+        if (name === 'a' && a.href !== undefined) links.push(a.href)
+        continue
+      }
+    }
     if (name === 'a' && a.href !== undefined) links.push(a.href)
     if (name === 'template') {
-      if (!t.selfClosing) template++
+      template++ // a self-closing slash is ignored: the template stays open until </template>
       continue
     }
     if (template > 0) continue
@@ -279,15 +473,15 @@ export function readDelistedPage(html) {
       if (!t.selfClosing) foreign++
       continue
     }
-    if (foreign > 0) continue
-    if (name === 'title') titles.push(decodeEntities(t.text ?? '').replace(/\s+/g, ' ').trim())
-    else if (name === 'link' && (a.rel ?? '').toLowerCase().split(/\s+/).includes('canonical')) canonicals.push(a.href ?? '')
+    if (name === 'title') titles.push((t.text ?? '').replace(/\s+/g, ' ').trim())
+    else if (name === 'link' && (a.rel ?? '').toLowerCase().split(/[\t\n\f\r ]+/).includes('canonical')) canonicals.push(a.href ?? '')
     else if (name === 'meta' && inHead) {
-      if (/^(robots|googlebot)$/i.test((a.name ?? '').trim()) && /(^|[\s,])(noindex|none)($|[\s,])/i.test(a.content ?? '')) noindex = true
-      if ((a['http-equiv'] ?? '').trim().toLowerCase() === 'refresh' && /url\s*=/i.test(a.content ?? '')) redirect = true
+      if (/^(robots|googlebot)$/i.test(a.name ?? '') && (a.content ?? '').split(/[\t\n\f\r ,]+/).some((x) => /^(noindex|none)$/i.test(x))) noindex = true
+      // The first refresh that parses is the one a browser follows; later ones are ignored.
+      if (!refresh && (a['http-equiv'] ?? '').toLowerCase() === 'refresh' && a.content) refresh = parseRefresh(a.content)
     }
   }
-  return { title: titles[0] ?? '', canonicals, noindex, redirect, links }
+  return { title: titles[0] ?? '', canonicals, noindex, refresh: refresh ?? null, links }
 }
 
 /** robots.txt's sitemaps, and whether its `User-agent: *` group disallows everything. */
@@ -334,6 +528,37 @@ function absolute(href) {
 }
 
 /**
+ * The URL paths the live router (platform aws/live/router) answers from a built page: the page's URL (pagePath), the
+ * object's own key (it serves /about/index.html as it is), and each of those with a trailing slash, which the router
+ * 301s to the URL without one, so a crawler must be let in to follow it. `/` has no slash form.
+ * @param {string} file
+ */
+export function servedUrls(file) {
+  const urls = [...new Set([pagePath(file), `/${file}`])]
+  return [...urls, ...urls.filter((u) => u !== '/').map((u) => `${u}/`)]
+}
+
+/**
+ * Whether a delisted page is a redirect, so needs no noindex: its head's refresh (readDelistedPage) navigates at once
+ * (delay 0, the instant redirect search engines treat as one), to a URL that parses, and not back to the page itself
+ * (a page that reloads itself is still a page). A delayed refresh shows the page first, so it is a page and needs
+ * its noindex.
+ * @param {{ delay: number, url: string | null } | null} refresh
+ * @param {string} file @param {Set<string>} files @param {string | null} origin
+ */
+export function delistedRedirect(refresh, file, files, origin) {
+  if (!refresh || refresh.delay !== 0 || refresh.url === null) return false
+  const base = new URL(crawlPath(pagePath(file)), origin ?? 'https://site.invalid')
+  let target
+  try {
+    target = new URL(refresh.url, base)
+  } catch {
+    return false
+  }
+  return target.origin !== base.origin || fileFor(target.pathname, files) !== file
+}
+
+/**
  * Every problem in a build.
  * @param {{ files: Set<string>, read: (file: string) => string, siteUrl?: string, indexed?: boolean, mode?: string }} build
  *   mode: one of MODES (at the top); without it, indexed: false is noindex mode and anything else indexed
@@ -357,7 +582,7 @@ export function checkBuild({ files, read, siteUrl, indexed = true, mode = indexe
     } else if (mode === 'delisted') {
       // Delisted mode: the opposite of noindex for robots.txt (crawlers must fetch each page to see its noindex; the
       // pages are checked below, once they are known), and still no sitemap anywhere, read the way crawlers read it.
-      if (crawlerRobots(read('robots.txt')).sitemaps.length) problems.push(`robots.txt names a sitemap, but ${why}`)
+      if (delistedRobots(read('robots.txt')).sitemaps.length) problems.push(`robots.txt names a sitemap, but ${why}`)
     } else {
       if (robots.blocksAll) problems.push('robots.txt disallows / for every crawler (a preview robots.txt must not ship)')
       if (!robots.sitemaps.length) problems.push('robots.txt names no sitemap (add `Sitemap: https://<domain>/sitemap.xml`)')
@@ -388,23 +613,32 @@ export function checkBuild({ files, read, siteUrl, indexed = true, mode = indexe
     origin = want ?? origin
   }
   if (mode !== 'indexed') {
-    for (const f of [...files].filter((x) => /(^|\/)sitemap[^/]*\.xml$/.test(x)).sort()) problems.push(`${f} is in the build, but ${why}`)
+    // Delisted mode matches any case (Sitemap.XML is served at its own URL all the same); noindex mode as before.
+    const sitemapFile = mode === 'delisted' ? /(^|\/)sitemap[^/]*\.xml$/i : /(^|\/)sitemap[^/]*\.xml$/
+    for (const f of [...files].filter((x) => sitemapFile.test(x)).sort()) problems.push(`${f} is in the build, but ${why}`)
   }
 
   // Pages.
   const pages = new Map()
-  const htmlFiles = [...files].filter((f) => f.endsWith('.html')).sort()
+  // Delisted mode takes every page the release publishes as one (lib/build.mjs isPage: .html or .htm, any case);
+  // indexed and noindex modes keep their .html filter.
+  const htmlFiles = [...files].filter((f) => (mode === 'delisted' ? isPage(f) : f.endsWith('.html'))).sort()
   for (const file of htmlFiles) {
-    const page = mode === 'delisted' ? readDelistedPage(read(file)) : parsePage(read(file))
+    if (mode === 'delisted') {
+      const page = readDelistedPage(read(file))
+      if (!delistedRedirect(page.refresh, file, files, origin)) pages.set(pagePath(file), { file, ...page })
+      continue
+    }
+    const page = parsePage(read(file))
     if (!page.redirect) pages.set(pagePath(file), { file, ...page })
   }
   if (mode === 'delisted' && files.has('robots.txt')) {
-    // Every built page, redirect and error pages included, must be fetchable by every crawler under the rules it
-    // actually follows (scripts/lib/robots.mjs), or the crawler never sees the page's noindex or redirect and the URL
-    // stays in its index.
-    const servedAt = [...new Set(['/', ...htmlFiles.map(pagePath)])]
+    // Every URL the live router answers from a built page, redirect and error pages included (servedUrls), must be
+    // fetchable by every crawler under any reading of robots.txt (scripts/lib/robots.mjs), or a crawler never sees the
+    // page's noindex or redirect and the URL stays in its index.
+    const servedAt = [...new Set(['/', ...htmlFiles.flatMap(servedUrls)])]
     for (const b of blockedPaths(read('robots.txt'), servedAt)) {
-      problems.push(`robots.txt blocks ${b.path} for User-agent: ${b.agent} (${b.rule}), but the site is delisted: crawlers must reach each page to see its noindex and drop it`)
+      problems.push(`robots.txt blocks ${b.path} (line ${b.line}, ${b.rule}, in ${b.reading} reading), but the site is delisted: crawlers must reach each page to see its noindex and drop it`)
     }
   }
   const titles = new Map()
@@ -477,8 +711,6 @@ export function checkBuild({ files, read, siteUrl, indexed = true, mode = indexe
 async function main() {
   const root = path.resolve(process.env.BUILD_DIR ?? 'dist')
   const list = (await walkBuild(root)).map((f) => f.path)
-  const text = new Map()
-  for (const f of list.filter((x) => /\.(html|xml|txt)$/.test(x))) text.set(f, await readFile(path.join(root, f), 'utf8'))
   let picked
   try {
     picked = modeFrom(process.env)
@@ -488,6 +720,10 @@ async function main() {
   }
   const { mode, note } = picked
   if (note) console.log(`::warning::${note}`)
+  // Delisted mode reads every page the release publishes as one (.htm and any case too: isPage); the others as before.
+  const wanted = mode === 'delisted' ? (x) => isPage(x) || /\.(xml|txt)$/i.test(x) : (x) => /\.(html|xml|txt)$/.test(x)
+  const text = new Map()
+  for (const f of list.filter(wanted)) text.set(f, await readFile(path.join(root, f), 'utf8'))
   const result = checkBuild({ files: new Set(list), read: (f) => text.get(f) ?? '', siteUrl: siteUrlFor(mode, process.env), mode })
   const host = result.origin ?? 'an unknown host'
   const head = {

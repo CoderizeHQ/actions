@@ -51,47 +51,35 @@ export function notClosedToEveryCrawler(text) {
   return problems
 }
 
-// Delisted mode (ci-site's SEO check) asks the opposite question: may every crawler fetch every page? That needs
-// robots.txt read the way crawlers really read it, so the rest of this file follows Google's robots.txt
-// specification and its open-source parser (google/robotstxt), RFC 9309 where they agree. robotsGroups above stays
-// as it is for the noindex check.
 
-// Google's parser reads a line's key by prefix, case-insensitively, and accepts these common misspellings.
-const KEYS = [
-  ['user-agent', ['user-agent', 'useragent', 'user agent']],
-  ['allow', ['allow']],
-  ['disallow', ['disallow', 'dissallow', 'dissalow', 'disalow', 'diasllow', 'disallaw']],
-  ['sitemap', ['sitemap', 'site-map']],
-]
+// Delisted mode (ci-site's SEO check) asks the opposite question: may every crawler fetch every page? Crawlers don't
+// agree on how to read robots.txt. Google's parser and RFC 9309 differ on misspelt keys, on percent-encoding and on an
+// Allow of /index.html, and older parsers end a group at a blank line or at any line they don't know. So delisted mode
+// doesn't pick one reading: it passes a URL only when no reading blocks it, and where readings differ it fails. It
+// never needs to form groups or match agents to do that:
+// - A rule run is an unbroken run of `Allow:` and `Disallow:` lines. Any other line ends it: a User-agent, a blank
+//   line, a Crawl-delay, a Sitemap, or an unknown or misspelt key. Comment-only lines don't. Every reading keeps a run
+//   inside one group, so an Allow can only be counted on to open what a Disallow in its own run closes.
+// - A Disallow is any line some crawler reads as one: the key `disallow` exactly, or one of Google's prefixes and
+//   misspellings (`Disallowed:`, `Dissallow:`, `Disallow /x` with no colon). A form only some crawlers accept is a run
+//   of its own, so no Allow opens what it closes. Rules before the first User-agent line count too. An Allow counts
+//   only with the key `allow` exactly and a colon.
+// - A Disallow that matches the URL blocks it unless an Allow in its run also matches and is at least as long (RFC 9309
+//   and Google: the longest rule wins, an allow winning a tie). That must hold in every comparison crawlers make
+//   (READINGS): the rule as written, escaped as Google's matcher escapes it, or normalized as RFC 9309 says, against
+//   the URL path as a browser sends it (upper-case hex), or with lower-case hex for the readings that don't normalize.
+// - Google's extra Allow for /index.html (it also allows the folder, `/dir/`) is never granted, since other crawlers
+//   don't have it.
 
-/** A line's kind: user-agent, allow, disallow, sitemap or unknown. @param {string} key */
-function keyKind(key) {
-  const k = key.toLowerCase()
-  for (const [kind, prefixes] of KEYS) if (prefixes.some((p) => k.startsWith(p))) return kind
-  return 'unknown'
-}
-
-/**
- * One robots.txt line's key and value, or null: a comment runs from # to the end of the line; key and value are split
- * by the first colon or, with no colon, by whitespace when the line is exactly two words (as Google's parser does).
- * @param {string} raw
- */
-function keyValue(raw) {
-  const line = raw.replace(/#.*/, '').trim()
-  const colon = line.indexOf(':')
-  if (colon >= 0) {
-    const key = line.slice(0, colon).trim()
-    return key ? { key, value: line.slice(colon + 1).trim() } : null
-  }
-  const words = line.split(/[ \t]+/)
-  return words.length === 2 ? { key: words[0], value: words[1] } : null
-}
+// Google's parser reads a key by prefix, case-insensitively, and takes these misspellings of disallow.
+const LOOSE_DISALLOW = ['disallow', 'dissallow', 'dissalow', 'disalow', 'diasllow', 'disallaw']
+const SITEMAP_KEYS = ['sitemap', 'site-map']
 
 const UNRESERVED = /^[A-Za-z0-9\-._~]$/
 const HEX = /^[0-9A-Fa-f]{2}$/
 
 /**
- * A URL path or rule path in one canonical form, so the two compare as RFC 9309 says: each non-ASCII character (and
+ * A URL path or rule path in RFC 9309's canonical form, so the two compare as it says: each non-ASCII character (and
  * space or a control character) becomes its UTF-8 bytes percent-encoded, every percent-encoding is upper-case, and a
  * percent-encoded unreserved character (letters, digits, - . _ ~) is decoded. `/café`, `/caf%c3%a9` and `/caf%C3%A9`
  * all become `/caf%C3%A9`; `/%61bout` becomes `/about`. `*` and `$` are left alone (rule patterns).
@@ -114,103 +102,153 @@ export function normalizeRobotsPath(value) {
 }
 
 /**
- * The URL path a crawler requests for a page served at `pagePath` (a file system path like `/café` or `/404.html`):
- * what a browser's URL parser percent-encodes in a path (space, control and non-ASCII characters, `"#%<>?\`{}`) is
- * encoded, then the result is normalized like a rule path.
- * @param {string} pagePath
+ * A rule path the way Google's matcher (google/robotstxt, MaybeEscapePattern) escapes it: each non-ASCII byte is
+ * percent-encoded and an existing percent-encoding is upper-cased, but nothing is ever decoded, so `/%61bout` stays
+ * `/%61bout` and never matches /about.
+ * @param {string} value
  */
-export function crawlPath(pagePath) {
-  const encoded = [...pagePath].map((c) => (/^[\x21-\x7e]$/.test(c) && !'"#%<>?`{}'.includes(c) ? c : encodeURIComponent(c).replace(/[!'()*]/g, (x) => `%${x.charCodeAt(0).toString(16).toUpperCase()}`))).join('')
-  return normalizeRobotsPath(encoded)
+export function googleRulePath(value) {
+  const bytes = Buffer.from(value, 'utf8')
+  let out = ''
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i]
+    const pair = String.fromCharCode(bytes[i + 1] ?? 0, bytes[i + 2] ?? 0)
+    if (b === 0x25 && i + 2 < bytes.length && HEX.test(pair)) {
+      out += `%${pair.toUpperCase()}`
+      i += 2
+    } else if (b >= 0x80) out += `%${b.toString(16).toUpperCase()}`
+    else out += String.fromCharCode(b)
+  }
+  return out
 }
 
 /**
- * robots.txt as crawlers read it: its sitemaps, and its groups, each { agents, rules }. A group is a run of user-agent
- * lines and the rules after it; only an allow or disallow line ends the run, so a Crawl-delay, a Sitemap or an unknown
- * line between two user-agent lines leaves them in one group. Rules before any user-agent line belong to no group. An
- * agent is `*` (every crawler no other group names; Google also reads `* anything` as `*`) or its product token: the
- * leading letters, `_` and `-`, lower-cased, so `Googlebot/2.1` is `googlebot`. Rule paths are normalized
- * (normalizeRobotsPath); an Allow ending in `/index.htm` or `/index.html` also allows its folder (`/dir/$`), as
- * Google does.
- * @param {string} text
- * @returns {{ sitemaps: string[], groups: { agents: string[], rules: { field: string, value: string, raw: string }[] }[] }}
+ * The URL path a crawler requests for a page served at `urlPath` (a file system path like `/café` or `/404.html`), as
+ * a browser's URL parser sends it: space, control and non-ASCII characters and `"#%<>?\`{}` percent-encoded, in
+ * upper-case hex, everything else as it is.
+ * @param {string} urlPath
  */
-export function crawlerRobots(text) {
-  const sitemaps = []
-  const groups = []
-  let group = null
-  for (const raw of text.replace(/^﻿/, '').split(/\r\n|\r|\n/)) {
-    const kv = keyValue(raw)
-    if (!kv) continue
-    const kind = keyKind(kv.key)
-    if (kind === 'sitemap') sitemaps.push(kv.value)
-    else if (kind === 'user-agent') {
-      if (!group || group.rules.length || group.ruled) {
-        group = { agents: [], rules: [], ruled: false }
-        groups.push(group)
-      }
-      const v = kv.value
-      group.agents.push(v.startsWith('*') && (v.length === 1 || /\s/.test(v[1])) ? '*' : (/^[A-Za-z_-]*/.exec(v)[0] || '').toLowerCase())
-    } else if ((kind === 'allow' || kind === 'disallow') && group) {
-      group.ruled = true
-      const value = normalizeRobotsPath(kv.value)
-      group.rules.push({ field: kind, value, raw: `${kind === 'allow' ? 'Allow' : 'Disallow'}: ${kv.value}` })
-      const slash = value.lastIndexOf('/')
-      if (kind === 'allow' && slash >= 0 && value.slice(slash).startsWith('/index.htm')) group.rules.push({ field: 'allow', value: `${value.slice(0, slash + 1)}$`, raw: `Allow: ${kv.value}` })
-    }
-  }
-  return { sitemaps, groups: groups.map(({ agents, rules }) => ({ agents, rules })) }
+export function crawlPath(urlPath) {
+  return [...urlPath]
+    .map((c) => (/^[\x21-\x7e]$/.test(c) && !'"#%<>?`{}'.includes(c) ? c : encodeURIComponent(c).replace(/[!'()*]/g, (x) => `%${x.charCodeAt(0).toString(16).toUpperCase()}`)))
+    .join('')
 }
+
+const lowerHex = (p) => p.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase())
+
+/**
+ * The comparisons crawlers make between a rule path and the URL path they request: [name, rule form, URL form]. A
+ * reading that doesn't normalize also meets the URL with lower-case hex (a link can carry it, and the crawler requests
+ * what it found); RFC 9309 normalizes both sides.
+ */
+export const READINGS = [
+  ['as written', (v) => v, crawlPath],
+  ['as written', (v) => v, (p) => lowerHex(crawlPath(p))],
+  ["Google's", googleRulePath, crawlPath],
+  ["Google's", googleRulePath, (p) => lowerHex(crawlPath(p))],
+  ["RFC 9309's", normalizeRobotsPath, (p) => normalizeRobotsPath(crawlPath(p))],
+]
+
+const compiled = new Map()
 
 /**
  * Whether a robots.txt rule path (`*` matches any run of characters, a final `$` anchors the end) matches a URL path.
- * A rule matches from the start of the path, as RFC 9309 and Google say. Both are expected normalized
- * (normalizeRobotsPath, crawlPath).
+ * A rule matches from the start of the path, as RFC 9309 and Google say. Each rule's pattern is compiled once.
  * @param {string} rule @param {string} urlPath
  */
 export function ruleMatches(rule, urlPath) {
-  const anchored = rule.endsWith('$')
-  const body = anchored ? rule.slice(0, -1) : rule
-  const pattern = body
-    .split('*')
-    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
-    .join('.*')
-  return new RegExp(`^${pattern}${anchored ? '$' : ''}`, 's').test(urlPath)
+  let re = compiled.get(rule)
+  if (!re) {
+    const anchored = rule.endsWith('$')
+    const body = anchored ? rule.slice(0, -1) : rule
+    const pattern = body
+      .split('*')
+      .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
+      .join('.*')
+    re = new RegExp(`^${pattern}${anchored ? '$' : ''}`, 's')
+    compiled.set(rule, re)
+  }
+  return re.test(urlPath)
 }
 
 /**
- * The rule that decides whether a crawler following these rules may fetch a URL path, or null when none matches (the
- * path is allowed). Google's precedence (RFC 9309): the most specific rule, the longest path, wins; between an allow
- * and a disallow of the same length, the allow wins. Empty rules match nothing.
- * @param {{ field: string, value: string }[]} rules @param {string} urlPath
+ * robots.txt read for delisted mode: its sitemaps (any line whose key a crawler reads as Sitemap), and its rule runs
+ * (above), each a list of { field: 'allow' | 'disallow', value, line, raw }. A Disallow only some crawlers read as one
+ * is a run by itself.
+ * @param {string} text
+ * @returns {{ sitemaps: string[], runs: { field: string, value: string, line: number, raw: string }[][] }}
  */
-export function decidingRule(rules, urlPath) {
-  let best = null
-  for (const r of rules) {
-    if (r.value === '' || !ruleMatches(r.value, urlPath)) continue
-    if (!best || r.value.length > best.value.length || (r.value.length === best.value.length && r.field === 'allow')) best = r
+export function delistedRobots(text) {
+  const sitemaps = []
+  const runs = []
+  let run = null
+  const end = () => {
+    run = null
   }
-  return best
+  text
+    .replace(/^﻿/, '')
+    .split(/\r\n|\r|\n/)
+    .forEach((raw, n) => {
+      const line = n + 1
+      const comment = raw.indexOf('#')
+      const content = (comment >= 0 ? raw.slice(0, comment) : raw).trim()
+      if (!content) {
+        if (comment < 0) end() // a blank line ends a run; a comment-only line doesn't
+        return
+      }
+      const colon = content.indexOf(':')
+      let key
+      let value
+      if (colon >= 0) {
+        key = content.slice(0, colon).trim().toLowerCase()
+        value = content.slice(colon + 1).trim()
+      } else {
+        const words = content.split(/[ \t]+/)
+        if (words.length !== 2) return end()
+        key = words[0].toLowerCase()
+        value = words[1]
+      }
+      if (SITEMAP_KEYS.some((k) => key.startsWith(k))) sitemaps.push(value)
+      if (colon >= 0 && (key === 'allow' || key === 'disallow')) {
+        run ??= []
+        if (!run.length) runs.push(run)
+        run.push({ field: key, value, line, raw: `${key === 'allow' ? 'Allow' : 'Disallow'}: ${value}` })
+        return
+      }
+      end()
+      if (LOOSE_DISALLOW.some((k) => key.startsWith(k))) runs.push([{ field: 'disallow', value, line, raw: content }])
+    })
+  return { sitemaps, runs }
 }
 
 /**
- * Every page some crawler may not fetch under this robots.txt. A crawler follows the rules of every group naming its
- * token, merged, and only those; a crawler no group names follows the `*` groups, merged, or fetches everything when
- * there are none. So checking each named token and `*` covers every crawler. An agent token that is empty (a value
- * like `/bot`) names no crawler.
- * @param {string} text @param {string[]} pagePaths the paths pages are served at (pagePath in seoCheck.mjs)
- * @returns {{ agent: string, path: string, rule: string }[]}
+ * The first rule in robots.txt that blocks some crawler from each URL path (none: every crawler may fetch it), read as
+ * above. A Disallow whose value starts with neither `/` nor `*` is also tried with a `/` in front, as a crawler may
+ * read it; an Allow is taken only as written. Empty rules match nothing.
+ * @param {string} text @param {string[]} urlPaths the URL paths to check, unencoded (`/café`)
+ * @returns {{ path: string, line: number, rule: string, reading: string }[]}
  */
-export function blockedPaths(text, pagePaths) {
-  const byAgent = new Map()
-  for (const g of crawlerRobots(text).groups) {
-    for (const a of g.agents) if (a) byAgent.set(a, [...(byAgent.get(a) ?? []), ...g.rules])
-  }
+export function blockedPaths(text, urlPaths) {
+  const { runs } = delistedRobots(text)
   const blocked = []
-  for (const [agent, rules] of byAgent) {
-    for (const p of pagePaths) {
-      const r = decidingRule(rules, crawlPath(p))
-      if (r?.field === 'disallow') blocked.push({ agent, path: p, rule: r.raw ?? `Disallow: ${r.value}` })
+  for (const p of urlPaths) {
+    find: for (const run of runs) {
+      for (const d of run) {
+        if (d.field !== 'disallow' || d.value === '') continue
+        const values = /^[/*]/.test(d.value) ? [d.value] : [d.value, `/${d.value}`]
+        for (const [reading, rule, url] of READINGS) {
+          const u = url(p)
+          for (const v of values) {
+            const dv = rule(v)
+            if (!ruleMatches(dv, u)) continue
+            const opened = run.some((a) => a.field === 'allow' && a.value !== '' && rule(a.value).length >= dv.length && ruleMatches(rule(a.value), u))
+            if (!opened) {
+              blocked.push({ path: p, line: d.line, rule: d.raw, reading })
+              break find
+            }
+          }
+        }
+      }
     }
   }
   return blocked
