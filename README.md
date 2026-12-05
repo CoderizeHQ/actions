@@ -49,9 +49,9 @@ required workflow that isn't there blocks every PR it covers.
 
 | Workflow | Called by | Inputs | Caller grants | Trust it relies on |
 | --- | --- | --- | --- | --- |
-| `site-checks.yml` | the `sites` ruleset, every site PR | none (a ruleset workflow takes none) | (sets its own) | Calls `ci-site` and `axe`; skips itself on this repo's own PRs. Passes the site repo's `SITE_SEARCH` variable (set only by platform's tofu) to `ci-site` as `search` |
+| `site-checks.yml` | the `sites` ruleset, every site PR | none (a ruleset workflow takes none) | (sets its own) | Calls `ci-site` and `axe`; skips itself on this repo's own PRs. Passes the site repo's `SITE_SEARCH` and `SITE_URL` variables (set only by platform's tofu) to `ci-site` as `search` and `site-url` |
 | `platform-checks.yml` | the `platform` ruleset, every platform PR | none | (sets its own) | Calls `ci-tofu` with platform's two read-only secrets, by name |
-| `ci-site.yml` | `site-checks.yml`; platform's `app-checks.yml` per package site | `build-dir` (`dist`), `package` (empty), `indexed` (`true`), `search` (empty; `delisted` is the SEO check's delisted mode) | `contents: read`, `actions: read` | Required by the `sites` ruleset ("ci / ci-site"). Lockfile changes without package.json pass only for Renovate's App on `renovate/**` |
+| `ci-site.yml` | `site-checks.yml`; platform's `app-checks.yml` per package site | `build-dir` (`dist`), `package` (empty), `indexed` (`true`), `search` (empty; `delisted` is the SEO check's delisted mode), `site-url` (empty; the site's https origin, required in delisted mode) | `contents: read`, `actions: read` | Required by the `sites` ruleset ("ci / ci-site"). Lockfile changes without package.json pass only for Renovate's App on `renovate/**` |
 | `ci-node.yml` | a Node repo's ci.yml (this repo's own `ci.yml`, by path) | `test-database` (`false`), `go-version-file` (empty) | `contents: read`, `actions: read` | None: no AWS, no secrets. `test-database` uses a CI-only Postgres with no password |
 | `axe.yml` | `site-checks.yml`; platform's `app-checks.yml` per package site | `build-dir` (`dist`), `package` (empty), `min-pages` (1), `pages-per-template` (3; 0 scans every page) | `contents: read`, `actions: read` | Required by the `sites` ruleset ("axe / axe"). No AWS, no secrets. Runs the PR's code |
 | `deploy-preview.yml` | site, push to main; a site's rebuild workflow (Content rebuilds); a site's refresh and release workflows (Data refreshes) | `site`, `build-dir` (`dist`), `package` (empty), `max-delete-share` (`0.25`), `rebuild-commit` (empty; the rebuild and refresh workflows only), `refresh-lockfile-sha256` (empty; a data refresh's store only), `account` (`live`; `government` for a government site) | `contents: read`, `actions: read`, `id-token: write` | `coderizehq-preview-deploy-<site>` trusts only this file at `v1`/`v1.*`, from the site repo's main, and (for a refresh site's release storing its refresh) its version tags; `notify` uses `coderizehq-notify-send` (Notifications) |
@@ -99,11 +99,117 @@ In this order, so nothing from the site runs before the checks on its committed 
    still checked); titles and links are checked as usual. Delisted mode is for a public site leaving search (an
    indexed site being taken out): `site-checks.yml` passes `search` from the site repo's `SITE_SEARCH` Actions
    variable, which only platform's tofu sets and a PR can't change, and the check is delisted only when it is exactly
-   `delisted` (unset or any other value is indexed, with a warning for a value that isn't `delisted`). Then
-   robots.txt must exist, must not disallow / for every crawler (crawlers have to reach each page to see its noindex
-   and drop it) and must name no sitemap; the build has no `sitemap*.xml`; every page except redirect and error pages
-   carries a robots or googlebot noindex, and each page without one is named; a canonical is optional (one that is
-   there is still checked); titles and links are checked as usual. `search: delisted` with `indexed: false` fails:
+   `delisted` (unset or any other value is indexed, with a warning for a value that isn't `delisted`), with `site-url`
+   from the repo's `SITE_URL` variable (the site's https origin, also set only by platform), which delisted mode
+   requires: with no sitemap, it is the only trusted source of the site's host. Then robots.txt must exist, must name
+   no sitemap, and must let every crawler fetch every built page (except error pages) under the rules it really
+   follows: per group, the longest matching rule wins and an `Allow` wins a tie, with `*` and `# actions
+
+Shared GitHub Actions workflows for CoderizeHQ repos: the checks every repo runs (`ci-site`, `ci-node`, `ci-tofu`,
+`axe`), `deploy-preview` and `release` for sites, and `build-app-image` and `deploy-app` for apps on the app
+server. Repos call them at the moving `v1` tag, which moves only after canary sites
+pass. Plan: https://claude.ai/artifact/6E29RvZEoYpcNBBEDRc4gP (fresh start plan v2.0, Phase 3). Site facts, role names,
+the storage layout and the manifest format come from platform's site contract.
+
+## Why this repo is public
+
+CoderizeHQ repos are private except two: `packages` (public so npm can show provenance) and this one, which stays
+public on purpose (James's call, C1072, 2026-11-16):
+
+- **The workflows need it.** Every shared workflow checks out `CoderizeHQ/actions` partway through a run, with the
+  caller's own `GITHUB_TOKEN`, to load its scripts at the same version as the workflow: axe, ci-node, ci-site,
+  ci-tofu, deploy-preview and release. A caller's token can read a public repo but not another private one. Making
+  this repo private would break every site's CI, deploys and releases, and platform's plans. The fixes are worse:
+  - a read credential for this repo in every caller, which would put an App key within reach of PR code;
+  - or a redesign. A static `uses:` can't pin the scripts to the workflow's own version.
+- **Nothing in it is secret.** It holds workflow code, scripts and gitleaks rules: no keys, no tokens, no client
+  data. Roles and secrets are named, never stored. Each AWS role these workflows use trusts only its own workflow
+  file here at `v1` (`job_workflow_ref`), run from a named CoderizeHQ repo (org and repo ids, on `main`; platform's
+  `aws/trust/`), so a copy of this repo elsewhere gets nothing.
+- **It's kept safe by:**
+  - the `protected` ruleset: changes only by reviewed PR, the review gate, and James's approval;
+  - the `tags` ruleset: only the release App moves `v1`;
+  - gitleaks on every PR;
+  - Renovate's pins: third-party actions by commit SHA.
+- **The public `packages` repo uses the same checks,** which also requires this repo to be readable.
+
+Revisit this only if GitHub lets a private repo's workflows check out another private repo in the same org with the
+caller's token.
+
+## Workflows
+
+Each runs on `vars.RUNNER_LABEL` (the org variable that moves every repo between the runner VM and GitHub-hosted
+runners), falling back to `ubuntu-26.04`. Scripts live in `scripts/` and `release-check/`; a workflow asks GitHub which
+commit of itself the run uses (the run's `referenced_workflows`) and loads its scripts from that same commit, so a site
+pinned to `v1.2.3` runs `v1.2.3`'s scripts. Jobs that do that need `actions: read` from the caller. Jobs run Node 26
+(`runtime: node@26`), the LTS line STANDARDS.md 3 names.
+
+The checks reach PRs through platform's rulesets ("Require workflows to pass"), not through each repo's own workflow
+files, so a PR can't change or skip them: the `sites` ruleset runs `site-checks.yml` and the `platform` ruleset runs
+`platform-checks.yml`, both from this repo at `refs/tags/v1`. GitHub runs them in the PR's repo, with that repo's
+secrets. Each wrapper calls the shared workflows at `@v1` by full name, so job names (`ci / ci-site`, `axe / axe`) and
+OIDC claims (`job_workflow_ref` `…/ci-tofu.yml@refs/tags/v1`) are the same as when a repo calls them itself. Because
+rulesets pin `v1`, **every file a ruleset names must exist on `v1` before the ruleset that names it is applied**: a
+required workflow that isn't there blocks every PR it covers.
+
+| Workflow | Called by | Inputs | Caller grants | Trust it relies on |
+| --- | --- | --- | --- | --- |
+| `site-checks.yml` | the `sites` ruleset, every site PR | none (a ruleset workflow takes none) | (sets its own) | Calls `ci-site` and `axe`; skips itself on this repo's own PRs. Passes the site repo's `SITE_SEARCH` and `SITE_URL` variables (set only by platform's tofu) to `ci-site` as `search` and `site-url` |
+| `platform-checks.yml` | the `platform` ruleset, every platform PR | none | (sets its own) | Calls `ci-tofu` with platform's two read-only secrets, by name |
+| `ci-site.yml` | `site-checks.yml`; platform's `app-checks.yml` per package site | `build-dir` (`dist`), `package` (empty), `indexed` (`true`), `search` (empty; `delisted` is the SEO check's delisted mode), `site-url` (empty; the site's https origin, required in delisted mode) | `contents: read`, `actions: read` | Required by the `sites` ruleset ("ci / ci-site"). Lockfile changes without package.json pass only for Renovate's App on `renovate/**` |
+| `ci-node.yml` | a Node repo's ci.yml (this repo's own `ci.yml`, by path) | `test-database` (`false`), `go-version-file` (empty) | `contents: read`, `actions: read` | None: no AWS, no secrets. `test-database` uses a CI-only Postgres with no password |
+| `axe.yml` | `site-checks.yml`; platform's `app-checks.yml` per package site | `build-dir` (`dist`), `package` (empty), `min-pages` (1), `pages-per-template` (3; 0 scans every page) | `contents: read`, `actions: read` | Required by the `sites` ruleset ("axe / axe"). No AWS, no secrets. Runs the PR's code |
+| `deploy-preview.yml` | site, push to main; a site's rebuild workflow (Content rebuilds); a site's refresh and release workflows (Data refreshes) | `site`, `build-dir` (`dist`), `package` (empty), `max-delete-share` (`0.25`), `rebuild-commit` (empty; the rebuild and refresh workflows only), `refresh-lockfile-sha256` (empty; a data refresh's store only), `account` (`live`; `government` for a government site) | `contents: read`, `actions: read`, `id-token: write` | `coderizehq-preview-deploy-<site>` trusts only this file at `v1`/`v1.*`, from the site repo's main, and (for a refresh site's release storing its refresh) its version tags; `notify` uses `coderizehq-notify-send` (Notifications) |
+| `release.yml` | site, version tag or weekly on main; a site's rebuild and refresh workflows | `site`, `max-delete-share` (`0.25`), `deployment` (`live`), `check-only`, `refresh` (`false`), `refresh-results` (empty), `account` (`live`; `government` for a government site); outputs `publish`, `commit`, `refreshable` | `contents: read`, `pull-requests: read`, `checks: read`, `statuses: read`, `actions: read`, `deployments: write`, `id-token: write` | `coderizehq-live-publish-<site>` trusts only this file at `v1`/`v1.*`, in the `release` environment, from a version tag or main; `notify` uses `coderizehq-notify-send` |
+| `rebuild-target.yml` | a site's rebuild or refresh workflow (Content rebuilds, Data refreshes) | `site`, `deployment` (`live`); output `commit` | `contents: read`, `pull-requests: read`, `checks: read`, `statuses: read`, `actions: read`, `deployments: read` | None: no AWS, no writes. Finds the commit a content rebuild or data refresh builds |
+| `refresh-build.yml` | a site's refresh and release workflows (Data refreshes) | `site`, `package` (empty), `build-dir` (`dist`), `commit`, `environment`, `secret-names`; output `lockfile-sha256`; `secrets: inherit` | `contents: read` | None: no AWS (no `id-token`), stores nothing. The only job a site's feed secrets reach, from its refresh environment, and only its build step |
+| `build-app-image.yml` | an app repo, every PR and push to main | `app`, `package`, `entry` | `contents: read`, `actions: read`, `id-token: write` | Builds the app's linux/arm64 image without Docker (crane on a pinned Node base); on main, `coderizehq-app-build-<app>` pushes it to ECR tagged with the commit. That role trusts only this file at `v1`/`v1.*`, from the app repo's main (platform `docs/apps.md`) |
+| `deploy-app.yml` | an app repo, version tag or main | `app` | `contents: read`, `actions: read`, `id-token: write` | `coderizehq-app-deploy-<app>` trusts only this file at `v1`/`v1.*`, in the `release` environment, from a version tag or main; it may only run the app's own deploy document on the app server, read and tag its own ECR repository, and find the server |
+| `ci-tofu.yml` | `platform-checks.yml` | `roots` (platform's four, `cloudflare/ai` planned offline, `aws/live` planned at `-parallelism=30`); secrets `CLOUDFLARE_READ_TOKEN`, `PLATFORM_READ_APP_KEY` and the caller's variable `PLATFORM_READ_APP_CLIENT_ID` (all optional; `platform-checks.yml` passes only the Cloudflare token, and the `tofu` root is planned with the run's own token) | `contents: read`, `actions: read`, `id-token: write`, `pull-requests: write` | `coderizehq-infra-plan` in each account trusts only this file at `v1`/`v1.*`, from platform's PRs; it reads state and never writes or locks it |
+
+Role ARNs are always derived from `site` (`arn:aws:iam::798070830797:role/coderizehq-preview-deploy-<site>`,
+`arn:aws:iam::243891826043:role/coderizehq-live-publish-<site>`), and for a government site from `account` too
+(`arn:aws:iam::355600359887:role/coderizehq-live-publish-<site>`; Government sites, below); no workflow takes an ARN as
+an input. `site` must be 1 to 38 of `a-z`, `0-9` and `-` (the role names must fit IAM's 64 characters).
+
+### ci-site
+
+In this order, so nothing from the site runs before the checks on its committed files:
+
+1. the PR title is a Conventional Commit (`scripts/prTitle.mjs`; pull requests only);
+2. gitleaks over the full history, with `config/gitleaks.toml` (gitleaks' defaults plus the fleet's extra rules; a
+   repo's `.gitleaksignore` clears false positives);
+3. a lockfile change needs a package.json change, unless it's Renovate's App on a `renovate/**` branch with only
+   Renovate's commits (pull requests only);
+4. `scripts/packageCheck.mjs`: no floating version specifiers (`latest`, `next`, `*`, `x`, an empty string, or a
+   non-registry source; `workspace:`, `catalog:`, `link:`, `file:` are fine) in any package.json, and no
+   package-lock.json, npm-shrinkwrap.json or yarn.lock;
+5. every package.json in sort-package-json's order (`pnpm dlx sort-package-json@4.1.0 --check`);
+6. `scripts/lockfileCheck.mjs`: every pnpm-lock.yaml entry from `registry.npmjs.org` (no tarball, git or folder
+   sources) with a sha512 checksum that matches the one the registry publishes for that version, and no `.npmrc`
+   registry but npm's;
+7. `scripts/auditCheck.mjs`: `pnpm audit` at moderate and above. Ignores go in the repo's `audit-ignore.json`, each
+   `{ "id": "GHSA-…", "reason": "…", "expires": "YYYY-MM-DD" }`; an expired one fails, and pnpm's own `auditConfig`
+   is refused (it takes no reason or date);
+8. `pnpm install --frozen-lockfile`, then Prettier (only with a Prettier config in the repo), ESLint (only with an
+   `eslint.config.*`), `pnpm test` (only with a test script) and `pnpm run build`; a missing config or script is
+   a notice, not a failure, until the site template (Phase 4) adds them;
+9. `scripts/seoCheck.mjs` on the build, in one of three modes. Indexed (the default): robots.txt present, not
+   blocking every crawler, naming a sitemap in the build; every sitemap URL https on the host robots.txt names, built, indexable and without a trailing slash; one
+   absolute https canonical per indexable page on that host, no trailing slash, not the home page's elsewhere; a
+   non-empty, unique `<title>` per page; no internal link with a trailing slash. With `indexed: false` (noindex
+   mode: only platform's `app-checks.yml` passes it, for a site whose record says `"indexed": false`, from the app
+   repo's `SITE_PACKAGES` variable, which a PR can't change), robots.txt must instead disallow every crawler from the
+   whole site and name no sitemap, the build has no `sitemap*.xml`, and pages need no canonical (one that is there is
+   still checked); titles and links are checked as usual. Delisted mode is for a public site leaving search (an
+   indexed site being taken out): `site-checks.yml` passes `search` from the site repo's `SITE_SEARCH` Actions
+   variable, which only platform's tofu sets and a PR can't change, and the check is delisted only when it is exactly
+ patterns, so
+   `Disallow: /` beside `Allow: /` passes and `Disallow: /*` fails (crawlers have to reach each page to see its
+   noindex and drop it); the build has no `sitemap*.xml`; every page except redirect and error pages has a real robots
+   or googlebot `<meta>` element with noindex (markup inside an attribute value, a script or a comment doesn't count),
+   and each page without one is named; a canonical is optional, and one that is there must be on the `site-url` host
+   like any other; titles and links (absolute links to the site's host included) are checked as usual. `search: delisted` with `indexed: false` fails:
    a site is one or the other. axe needs no setting for either: with no sitemap it checks the built pages alone.
 
 ### ci-node

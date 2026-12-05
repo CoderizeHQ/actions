@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { checkBuild, modeFrom, parsePage, parseRobots, parseSitemap } from './seoCheck.mjs'
+import { readFileSync } from 'node:fs'
+
+import { blockedPaths, decidingRule, ruleMatches } from './lib/robots.mjs'
+import { checkBuild, modeFrom, parsePage, parseRobots, parseSitemap, startTags } from './seoCheck.mjs'
 
 const page = ({ title = 'Home', canonical = 'https://x.com/', links = [], extra = '' } = {}) =>
   `<!doctype html><html><head><title>${title}</title>${canonical === null ? '' : `<link rel="canonical" href="${canonical}">`}${extra}</head>` +
@@ -144,7 +147,7 @@ function delistedSite(overrides = {}, opts = {}) {
     ...overrides,
   }
   for (const [k, v] of Object.entries(files)) if (v === undefined) delete files[k]
-  return checkBuild({ files: new Set(Object.keys(files)), read: (f) => files[f] ?? '', mode: 'delisted', ...opts })
+  return checkBuild({ files: new Set(Object.keys(files)), read: (f) => files[f] ?? '', mode: 'delisted', siteUrl: 'https://x.com', ...opts })
 }
 
 test('delisted mode: crawlable robots.txt, no sitemap and every page noindex pass', () => {
@@ -159,7 +162,7 @@ test('delisted mode: crawlable robots.txt, no sitemap and every page noindex pas
 
 test('delisted mode: robots.txt blocking every crawler, a Sitemap line, a sitemap file or a missing robots.txt fails', () => {
   const problems = (o) => delistedSite(o).problems.join('\n')
-  assert.match(problems({ 'robots.txt': 'User-agent: *\nDisallow: /\n' }), /disallows \/ for every crawler, but the site is delisted/)
+  assert.match(problems({ 'robots.txt': 'User-agent: *\nDisallow: /\n' }), /robots\.txt blocks \/ for User-agent: \* \(Disallow: \/\), but the site is delisted/)
   assert.match(problems({ 'robots.txt': 'User-agent: *\nAllow: /\nSitemap: https://x.com/sitemap-index.xml\n' }), /names a sitemap, but the site is delisted/)
   assert.match(problems({ 'sitemap-index.xml': '<sitemapindex></sitemapindex>' }), /sitemap-index\.xml is in the build, but the site is delisted/)
   assert.match(problems({ 'blog/sitemap-0.xml': '<urlset></urlset>' }), /blog\/sitemap-0\.xml is in the build/)
@@ -207,4 +210,101 @@ test('indexed mode still fails a site built for delisting', () => {
   const files = { 'index.html': page({ title: 'Home', canonical: null, extra: noindexMeta }), 'robots.txt': 'User-agent: *\nAllow: /\n' }
   const r = checkBuild({ files: new Set(Object.keys(files)), read: (f) => files[f] })
   assert.match(r.problems.join('\n'), /names no sitemap/)
+})
+
+test('robots.txt rules: * and $ patterns, the longest match wins, an allow wins a tie, empty rules match nothing', () => {
+  assert.ok(ruleMatches('/', '/about'))
+  assert.ok(ruleMatches('/*', '/'))
+  assert.ok(ruleMatches('/*.pdf$', '/files/a.pdf'))
+  assert.ok(!ruleMatches('/*.pdf$', '/files/a.pdf.html'))
+  assert.ok(ruleMatches('/a.b', '/a.b/c') && !ruleMatches('/a.b', '/axb'))
+  const rules = (text) => text.split('\n').map((l) => ({ field: l.split(':')[0].toLowerCase(), value: l.split(':')[1].trim() }))
+  assert.equal(decidingRule(rules('Disallow: /\nAllow: /'), '/about').field, 'allow')
+  assert.equal(decidingRule(rules('Allow: /\nDisallow: /'), '/about').field, 'allow')
+  assert.equal(decidingRule(rules('Allow: /\nDisallow: /*'), '/about').field, 'disallow') // /* is longer than /
+  assert.equal(decidingRule(rules('Disallow: /\nAllow: /about'), '/about').field, 'allow')
+  assert.equal(decidingRule(rules('Disallow: /\nAllow: /about'), '/contact').field, 'disallow')
+  assert.equal(decidingRule(rules('Disallow:'), '/about'), null)
+  // Every group counts, and the groups naming one agent are merged.
+  const text = 'User-agent: *\nAllow: /\n\nUser-agent: Googlebot\nDisallow: /private\n\nUser-agent: googlebot\nDisallow: /team$'
+  assert.deepEqual(blockedPaths(text, ['/', '/private/a', '/team', '/team/a']), [
+    { agent: 'googlebot', path: '/private/a', rule: 'Disallow: /private' },
+    { agent: 'googlebot', path: '/team', rule: 'Disallow: /team$' },
+  ])
+})
+
+test('delisted mode: robots.txt is judged by the rules crawlers follow, not by a Disallow: / line', () => {
+  const problems = (robots) => delistedSite({ 'robots.txt': robots }).problems
+  // Allow: / outranks Disallow: / (same length, the allow wins), so every page is crawlable.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow: /\n'), [])
+  // Disallow: /* blocks every page, though it isn't the literal Disallow: /.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /*\n'), [
+    'robots.txt blocks / for User-agent: * (Disallow: /*), but the site is delisted: crawlers must reach each page to see its noindex and drop it',
+    'robots.txt blocks /about for User-agent: * (Disallow: /*), but the site is delisted: crawlers must reach each page to see its noindex and drop it',
+  ])
+  // One page closed to one crawler is enough to fail, and the page is named.
+  assert.deepEqual(problems('User-agent: *\nAllow: /\n\nUser-agent: Bingbot\nDisallow: /about\n'), [
+    'robots.txt blocks /about for User-agent: bingbot (Disallow: /about), but the site is delisted: crawlers must reach each page to see its noindex and drop it',
+  ])
+  // An error page may be closed; a crawler never needs it.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /404.html\n'), [])
+})
+
+test('delisted mode needs the site origin from SITE_URL, and checks canonicals and absolute links against it', () => {
+  const problems = (o, opts) => delistedSite(o, opts).problems.join('\n')
+  assert.match(problems({}, { siteUrl: undefined }), /SITE_URL is not set, but a delisted site's checks need the site's URL/)
+  assert.match(problems({}, { siteUrl: '' }), /SITE_URL is not set/)
+  for (const siteUrl of ['http://x.com', 'https://x.com/about', 'x.com', 'https://x.com/?a=1']) {
+    assert.match(problems({}, { siteUrl }), /SITE_URL is not the site's https origin/, siteUrl)
+  }
+  assert.deepEqual(delistedSite({}, { siteUrl: 'https://x.com/' }).problems, [])
+  // A canonical on another host fails, though there is no sitemap to take the host from.
+  assert.match(problems({ 'about/index.html': page({ title: 'About', canonical: 'https://www.x.com/about', extra: noindexMeta }) }), /\/about: the canonical https:\/\/www\.x\.com\/about is not on https:\/\/x\.com/)
+  // An absolute link to the site with a trailing slash fails; one to another site doesn't.
+  const links = (l) => problems({ 'index.html': page({ title: 'Home', canonical: null, extra: noindexMeta, links: l }) })
+  assert.match(links(['https://x.com/about/']), /\/: the link https:\/\/x\.com\/about\/ has a trailing slash/)
+  assert.doesNotMatch(links(['https://other.com/about/']), /trailing slash/)
+})
+
+test('a noindex directive counts only from a real robots or googlebot meta element', () => {
+  const fake = '<meta name="robots" content="noindex">'
+  const r = delistedSite({
+    'about/index.html': page({ title: 'About', canonical: null, extra: `<div data-example='${fake}'></div>` }),
+    'contact/index.html': page({ title: 'Contact', canonical: null, extra: `<div title="&lt;x&gt;" data-a="${fake.replaceAll('"', "'")}"></div>` }),
+    'team/index.html': page({ title: 'Team', canonical: null, extra: `<textarea>${fake}</textarea><script>let m = '${fake}'</script><!-- ${fake} -->` }),
+  })
+  assert.deepEqual(r.problems, [
+    '/about is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page',
+    '/contact is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page',
+    '/team is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page',
+  ])
+  // Real elements still count, however they are written.
+  for (const tag of ["<META NAME=robots CONTENT='noindex'>", '<meta content="nofollow, noindex" name="googlebot" />', '<meta\nname="robots"\ncontent="none">']) {
+    assert.equal(parsePage(`<head>${tag}</head>`).noindex, true, tag)
+  }
+  // A canonical or a link inside an attribute value isn't one either.
+  const p = parsePage(`<div data-x='<link rel="canonical" href="https://y.com/"><a href="/b/">'><a href="/a">a</a></div>`)
+  assert.deepEqual(p.canonicals, [])
+  assert.deepEqual(p.links, ['/a'])
+})
+
+test('startTags reads attributes the way a browser does', () => {
+  const tags = [...startTags('<!doctype html><a href=/x/ title="a > b" data-q=\'"\' HREF="/dup">t</a><br/><img src="i.png"/><title>A <b> &amp; B</title><p>')]
+  assert.deepEqual(tags.map((t) => t.name), ['a', 'br', 'img', 'title', 'p'])
+  assert.deepEqual(tags[0].attrs, { href: '/x/', title: 'a > b', 'data-q': '"' }) // the first href wins
+  assert.equal(tags[2].attrs.src, 'i.png')
+  assert.equal(tags[3].text, 'A <b> &amp; B')
+  assert.equal(parsePage('<title>A <b> &amp; B</title>').title, 'A <b> & B')
+})
+
+test('site-checks passes SITE_URL through ci-site to the SEO check, beside SITE_SEARCH', () => {
+  const workflow = (name) => readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), 'utf8')
+  const siteChecks = workflow('site-checks.yml')
+  const ciJob = siteChecks.slice(siteChecks.indexOf('\n  ci:\n'), siteChecks.indexOf('\n  axe:\n'))
+  assert.match(ciJob, /\n {4}with:\n {6}search: \$\{\{ vars\.SITE_SEARCH \}\}\n {6}site-url: \$\{\{ vars\.SITE_URL \}\}\n/)
+  const ciSite = workflow('ci-site.yml')
+  assert.match(ciSite, /\n {6}site-url:\n {8}description: [^\n]+\n {8}type: string\n {8}default: ''\n/)
+  const seoStep = ciSite.slice(ciSite.indexOf('- name: SEO check'))
+  assert.match(seoStep, /\n {10}SEARCH: \$\{\{ inputs\.search \}\}\n {10}SITE_URL: \$\{\{ inputs\.site-url \}\}\n/)
+  assert.match(seoStep, /run: node actions\/scripts\/seoCheck\.mjs\n/)
 })

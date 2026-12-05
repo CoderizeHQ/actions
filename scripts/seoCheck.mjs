@@ -18,17 +18,22 @@
 // app repo's SITE_PACKAGES variable, which a PR can't change.
 //
 // Delisted mode (SEARCH=delisted), for a public site leaving search (an indexed demo being taken out, W-2113): crawlers
-// must still reach every page to see its noindex and drop it. robots.txt must exist, must not disallow / for every
-// crawler, and must name no sitemap; the build has no sitemap*.xml; every page except redirect and error pages carries
-// a robots or googlebot noindex (each page without one is named). A canonical is optional (one that is there is still
-// checked); titles and links are checked as usual. site-checks.yml (the `sites` ruleset) asks for it only when the site
-// repo's SITE_SEARCH Actions variable is exactly `delisted`; only platform's tofu sets that variable, and a PR can't
-// change it. Unset, or any other value, means indexed, so every other site repo is checked as indexed.
+// must still reach every page to see its noindex and drop it. robots.txt must exist, must name no sitemap, and must let
+// every crawler fetch every built page under the rules it really follows (each group's longest matching rule wins, an
+// Allow winning a tie, with * and $ patterns; scripts/lib/robots.mjs), so `Disallow: /` beside `Allow: /` passes and
+// `Disallow: /*` fails; the build has no sitemap*.xml; every page except redirect and error pages has a real robots or
+// googlebot meta element with noindex (each page without one is named; markup inside an attribute value doesn't
+// count). The host comes from SITE_URL (the site's https origin), which delisted mode requires, since there is no
+// sitemap to take it from: a canonical is optional, and one that is there must be on that host like any other, and
+// absolute links to that host are checked for trailing slashes. Titles are checked as usual. site-checks.yml (the
+// `sites` ruleset) asks for it only when the site repo's SITE_SEARCH Actions variable is exactly `delisted`, and passes
+// the repo's SITE_URL variable with it; only platform's tofu sets either, and a PR can't change them. SITE_SEARCH
+// unset, or any other value, means indexed, so every other site repo is checked as indexed.
 
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 
-import { notClosedToEveryCrawler } from './lib/robots.mjs'
+import { blockedPaths, notClosedToEveryCrawler } from './lib/robots.mjs'
 
 import { walkBuild } from './lib/files.mjs'
 import { runIfMain, summary } from './lib/report.mjs'
@@ -84,36 +89,102 @@ export function decodeEntities(value) {
     .replace(/&amp;/g, '&')
 }
 
-function attributes(tag) {
-  const attrs = {}
-  for (const m of tag.matchAll(/([^\s=/<>"']+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/g)) {
-    attrs[m[1].toLowerCase()] = decodeEntities(m[2] ?? m[3] ?? m[4])
+// Elements whose content is text, never tags: a tag-like string in a script, a style or a textarea is not markup.
+const RAW_TEXT = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes'])
+
+/**
+ * The start tags of an HTML page, in order, each { name, attrs } (attribute names lowercased, values decoded, the first
+ * of a repeated attribute kept, as browsers do), and the text of each raw-text element as `text`. It reads the markup
+ * the way a browser tokenizes it, as far as these checks need: a quoted attribute value is never markup, so
+ * `<div data-x='<meta name="robots" content="noindex">'>` holds no meta element, and comments, end tags, doctypes and
+ * the content of scripts, styles and other raw-text elements are skipped.
+ * @param {string} html
+ * @returns {Generator<{ name: string, attrs: Record<string, string>, text?: string }>}
+ */
+export function* startTags(html) {
+  const n = html.length
+  const space = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f'
+  let i = 0
+  while (i < n) {
+    const lt = html.indexOf('<', i)
+    if (lt < 0) return
+    if (html.startsWith('<!--', lt)) {
+      const end = html.indexOf('-->', lt + 4)
+      i = end < 0 ? n : end + 3
+      continue
+    }
+    const next = html[lt + 1] ?? ''
+    if (next === '!' || next === '?' || (next === '/' && /[A-Za-z]/.test(html[lt + 2] ?? ''))) {
+      // A doctype, a bogus comment or an end tag: nothing these checks read, up to the next >.
+      const end = html.indexOf('>', lt + 1)
+      i = end < 0 ? n : end + 1
+      continue
+    }
+    if (!/[A-Za-z]/.test(next)) {
+      i = lt + 1
+      continue
+    }
+    let j = lt + 1
+    while (j < n && !space(html[j]) && html[j] !== '/' && html[j] !== '>') j++
+    const name = html.slice(lt + 1, j).toLowerCase()
+    const attrs = {}
+    for (;;) {
+      while (j < n && (space(html[j]) || html[j] === '/')) j++
+      if (j >= n || html[j] === '>') break
+      const a = j
+      j++ // an attribute name is at least one character, even "=" or a quote
+      while (j < n && !space(html[j]) && html[j] !== '/' && html[j] !== '>' && html[j] !== '=') j++
+      const attr = html.slice(a, j).toLowerCase()
+      while (j < n && space(html[j])) j++
+      let value = ''
+      if (html[j] === '=') {
+        j++
+        while (j < n && space(html[j])) j++
+        const q = html[j]
+        if (q === '"' || q === "'") {
+          const end = html.indexOf(q, j + 1)
+          value = html.slice(j + 1, end < 0 ? n : end)
+          j = end < 0 ? n : end + 1
+        } else {
+          const v = j
+          while (j < n && !space(html[j]) && html[j] !== '>') j++
+          value = html.slice(v, j)
+        }
+      }
+      if (!(attr in attrs)) attrs[attr] = decodeEntities(value)
+    }
+    i = j + 1
+    const tag = { name, attrs }
+    if (RAW_TEXT.has(name)) {
+      const close = new RegExp(`</${name}[\\s/>]`, 'i').exec(html.slice(i))
+      const end = close ? i + close.index : n
+      tag.text = html.slice(i, end)
+      i = end
+    }
+    yield tag
   }
-  return attrs
 }
 
 /**
- * The SEO-relevant parts of one page. Scripts, styles and comments go first, so a tag inside them isn't read.
+ * The SEO-relevant parts of one page, read from its real elements only (startTags): a tag inside a script, a style,
+ * a comment or a quoted attribute value isn't read.
  * @param {string} html
  */
 export function parsePage(html) {
-  const markup = html
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-  const titles = [...markup.matchAll(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/gi)].map((m) => decodeEntities(m[1]).replace(/\s+/g, ' ').trim())
+  const titles = []
   const canonicals = []
-  for (const [tag] of markup.matchAll(/<link\b[^>]*>/gi)) {
-    const a = attributes(tag)
-    if ((a.rel ?? '').toLowerCase().split(/\s+/).includes('canonical')) canonicals.push(a.href ?? '')
-  }
+  const links = []
   let noindex = false
   let redirect = false
-  for (const [tag] of markup.matchAll(/<meta\b[^>]*>/gi)) {
-    const a = attributes(tag)
-    if (/^(robots|googlebot)$/i.test(a.name ?? '') && /(^|[\s,])(noindex|none)($|[\s,])/i.test(a.content ?? '')) noindex = true
-    if ((a['http-equiv'] ?? '').toLowerCase() === 'refresh' && /url\s*=/i.test(a.content ?? '')) redirect = true
+  for (const { name, attrs: a, text } of startTags(html)) {
+    if (name === 'title') titles.push(decodeEntities(text ?? '').replace(/\s+/g, ' ').trim())
+    else if (name === 'link' && (a.rel ?? '').toLowerCase().split(/\s+/).includes('canonical')) canonicals.push(a.href ?? '')
+    else if (name === 'a' && a.href !== undefined) links.push(a.href)
+    else if (name === 'meta') {
+      if (/^(robots|googlebot)$/i.test(a.name ?? '') && /(^|[\s,])(noindex|none)($|[\s,])/i.test(a.content ?? '')) noindex = true
+      if ((a['http-equiv'] ?? '').toLowerCase() === 'refresh' && /url\s*=/i.test(a.content ?? '')) redirect = true
+    }
   }
-  const links = [...markup.matchAll(/<a\b[^>]*>/gi)].map(([tag]) => attributes(tag).href).filter((h) => h !== undefined)
   return { title: titles[0] ?? '', canonicals, noindex, redirect, links }
 }
 
@@ -182,9 +253,8 @@ export function checkBuild({ files, read, siteUrl, indexed = true, mode = indexe
       for (const p of notClosedToEveryCrawler(read('robots.txt'))) problems.push(`${p}: it must disallow every crawler, since the site record says indexed: false`)
       if (robots.sitemaps.length) problems.push(`robots.txt names a sitemap, but ${why}`)
     } else if (mode === 'delisted') {
-      // Delisted mode: the opposite of noindex for robots.txt (crawlers must fetch each page to see its noindex), and
-      // still no sitemap anywhere.
-      if (robots.blocksAll) problems.push('robots.txt disallows / for every crawler, but the site is delisted: crawlers must reach each page to see its noindex and drop it')
+      // Delisted mode: the opposite of noindex for robots.txt (crawlers must fetch each page to see its noindex; the
+      // pages are checked below, once they are known), and still no sitemap anywhere.
       if (robots.sitemaps.length) problems.push(`robots.txt names a sitemap, but ${why}`)
     } else {
       if (robots.blocksAll) problems.push('robots.txt disallows / for every crawler (a preview robots.txt must not ship)')
@@ -203,6 +273,13 @@ export function checkBuild({ files, read, siteUrl, indexed = true, mode = indexe
       else sitemapFiles.push(file)
     }
   }
+  if (mode === 'delisted') {
+    // No sitemap to take the host from, so it must come from platform (the site repo's SITE_URL variable): without it
+    // a canonical on another host, or an absolute same-site link with a trailing slash, would pass unseen.
+    const u = siteUrl ? absolute(siteUrl) : null
+    if (!siteUrl) problems.push("SITE_URL is not set, but a delisted site's checks need the site's URL to check canonicals and links against (platform sets the site repo's SITE_URL variable with SITE_SEARCH)")
+    else if (!u || u.protocol !== 'https:' || u.href !== `${u.origin}/`) problems.push(`SITE_URL is not the site's https origin (https://<domain>, no path)`)
+  }
   if (siteUrl) {
     const want = absolute(siteUrl)?.origin
     if (origin && want && origin !== want) problems.push(`robots.txt's sitemap is on ${origin}, not the site's ${want}`)
@@ -217,6 +294,15 @@ export function checkBuild({ files, read, siteUrl, indexed = true, mode = indexe
   for (const file of [...files].filter((f) => f.endsWith('.html')).sort()) {
     const page = parsePage(read(file))
     if (!page.redirect) pages.set(pagePath(file), { file, ...page })
+  }
+  if (mode === 'delisted' && files.has('robots.txt')) {
+    // Every page must be fetchable by every crawler, under the rules it actually follows (the longest matching rule,
+    // an allow winning a tie), or the crawler never sees that page's noindex and the page stays in its index.
+    const urlPaths = new Map([['/', '/'], ...[...pages.keys()].filter((p) => !ERROR_PAGES.has(p)).map((p) => [new URL(p, 'https://site.invalid').pathname, p])])
+    const blocked = blockedPaths(read('robots.txt'), [...urlPaths.keys()])
+    for (const b of blocked) {
+      problems.push(`robots.txt blocks ${urlPaths.get(b.path)} for User-agent: ${b.agent} (${b.rule}), but the site is delisted: crawlers must reach each page to see its noindex and drop it`)
+    }
   }
   const titles = new Map()
   for (const [p, page] of pages) {

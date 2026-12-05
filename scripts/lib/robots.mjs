@@ -50,3 +50,53 @@ export function notClosedToEveryCrawler(text) {
   }
   return problems
 }
+
+/**
+ * Whether a robots.txt rule path (`*` matches any run of characters, a final `$` anchors the end) matches a URL path.
+ * A rule matches from the start of the path, as RFC 9309 and Google say.
+ * @param {string} rule @param {string} urlPath
+ */
+export function ruleMatches(rule, urlPath) {
+  const anchored = rule.endsWith('$')
+  const body = anchored ? rule.slice(0, -1) : rule
+  const pattern = body
+    .split('*')
+    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
+    .join('.*')
+  return new RegExp(`^${pattern}${anchored ? '$' : ''}`).test(urlPath)
+}
+
+/**
+ * The rule that decides whether a crawler following these rules may fetch a URL path, or null when none matches (the
+ * path is allowed). Google's precedence (RFC 9309): the most specific rule, the longest path, wins; between an allow
+ * and a disallow of the same length, the allow wins. Empty rules match nothing.
+ * @param {{ field: string, value: string }[]} rules @param {string} urlPath
+ */
+export function decidingRule(rules, urlPath) {
+  let best = null
+  for (const r of rules) {
+    if (r.value === '' || !ruleMatches(r.value, urlPath)) continue
+    if (!best || r.value.length > best.value.length || (r.value.length === best.value.length && r.field === 'allow')) best = r
+  }
+  return best
+}
+
+/**
+ * Every URL path some crawler may not fetch under this robots.txt: for each group (the rules of every group naming the
+ * same agent are one set, as crawlers merge them), each path its deciding rule disallows. A crawler no group names
+ * follows `User-agent: *`, or may fetch everything when there is none, so checking every group covers every crawler.
+ * @param {string} text @param {string[]} urlPaths
+ * @returns {{ agent: string, path: string, rule: string }[]}
+ */
+export function blockedPaths(text, urlPaths) {
+  const byAgent = new Map()
+  for (const g of robotsGroups(text)) for (const a of g.agents) byAgent.set(a, [...(byAgent.get(a) ?? []), ...g.rules])
+  const blocked = []
+  for (const [agent, rules] of byAgent) {
+    for (const p of urlPaths) {
+      const r = decidingRule(rules, p)
+      if (r?.field === 'disallow') blocked.push({ agent, path: p, rule: `Disallow: ${r.value}` })
+    }
+  }
+  return blocked
+}
