@@ -22,8 +22,9 @@ name: ci-site
 # platform's tofu sets and a PR can't change; the check is delisted only when it is exactly `delisted`. Unset or any
 # other value leaves the mode to `indexed`, so every other site repo is checked as indexed. A delisted site has no
 # sitemap to take its host from, so site-checks.yml also passes `site-url` from the repo's SITE_URL variable (the
-# site's https origin, set by platform beside SITE_SEARCH): delisted mode fails without it, and checks canonicals and
-# absolute links against it. In indexed mode a site-url, when set, must match the host robots.txt's sitemap is on.
+# site's https origin, set by platform beside SITE_SEARCH), and only for a delisted site: delisted mode fails without
+# it, and checks canonicals and absolute links against it. It reaches the SEO check as DELISTED_SITE_URL, which only
+# delisted mode reads, so indexed and noindex checks are the same whatever `site-url` holds.
 on:
   workflow_call:
     inputs:
@@ -44,7 +45,7 @@ on:
         type: string
         default: ''
       site-url:
-        description: The site's https origin from the site repo's SITE_URL variable (site-checks.yml passes it); required in delisted mode, which has no sitemap to take the host from
+        description: The site's https origin from the site repo's SITE_URL variable (site-checks.yml passes it); required in delisted mode, which has no sitemap to take the host from, and ignored in the other modes
         type: string
         default: ''
 
@@ -253,5 +254,5 @@ jobs:
           BUILD_DIR: site/${{ steps.build.outputs.dir }}
           INDEXED: ${{ inputs.indexed }}
           SEARCH: ${{ inputs.search }}
-          SITE_URL: ${{ inputs.site-url }}
+          DELISTED_SITE_URL: ${{ inputs.site-url }}
         run: node actions/scripts/seoCheck.mjs
