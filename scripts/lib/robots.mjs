@@ -74,6 +74,10 @@ export function notClosedToEveryCrawler(text) {
 //   of an Allow stays in it (and the Allow then opens nothing). A Disallow is also tried with Unicode spaces trimmed.
 // - Each page is checked bare and with a query string (`/about?ref=directory`, the same page): `Disallow: /about?`
 //   blocks it unless an Allow at least as long opens every query.
+// - Each page is checked in each form a link can carry (requestForms): as a browser sends it (`/a+b`) and with every
+//   segment percent-encoded (`/a%2Bb`), which the live router serves from the same object. A Disallow holding a
+//   percent-encoding is also read decoded against the page's path (`Disallow: /a%2Bb` closes /a+b in some form), and
+//   no Allow is counted on to reopen that.
 
 // Google's parser reads a key by prefix, case-insensitively, and takes these misspellings of disallow.
 const LOOSE_DISALLOW = ['disallow', 'dissallow', 'dissalow', 'disalow', 'diasllow', 'disallaw']
@@ -145,19 +149,56 @@ export function crawlPath(urlPath) {
     .join('')
 }
 
+/**
+ * The same page's URL path with every segment through encodeURIComponent (`/a+b` is `/a%2Bb`): the other form a link
+ * can carry, which the live router serves from the same object (lib/build.mjs redirectKeys counts it too).
+ * @param {string} urlPath
+ */
+export const componentPath = (urlPath) => urlPath.split('/').map((s) => encodeURIComponent(s)).join('/')
+
+/**
+ * The URL paths a crawler may request for a page served at `urlPath`, each { shown, url } (url as sent): the browser's
+ * form (crawlPath) and the encoded-segment form (componentPath) when it differs. `shown` names it in a problem.
+ * @param {string} urlPath
+ */
+export function requestForms(urlPath) {
+  const forms = [{ shown: urlPath, url: crawlPath(urlPath) }]
+  const encoded = componentPath(urlPath)
+  if (encoded !== forms[0].url) forms.push({ shown: encoded, url: encoded })
+  return forms
+}
+
+/**
+ * A rule path with every percent-encoding decoded (as UTF-8; a byte that isn't valid UTF-8 becomes U+FFFD), `*` and `$`
+ * left alone: what the rule closes on the live router, which decodes the URL path before it looks the object up.
+ * @param {string} value
+ */
+export function decodedRulePath(value) {
+  const bytes = []
+  const raw = Buffer.from(value, 'utf8')
+  for (let i = 0; i < raw.length; i++) {
+    const pair = String.fromCharCode(raw[i + 1] ?? 0, raw[i + 2] ?? 0)
+    if (raw[i] === 0x25 && i + 2 < raw.length && HEX.test(pair)) {
+      bytes.push(parseInt(pair, 16))
+      i += 2
+    } else bytes.push(raw[i])
+  }
+  return Buffer.from(bytes).toString('utf8')
+}
+
 const lowerHex = (p) => p.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase())
 
 /**
- * The comparisons crawlers make between a rule path and the URL path they request: [name, rule form, URL form]. A
- * reading that doesn't normalize also meets the URL with lower-case hex (a link can carry it, and the crawler requests
- * what it found); RFC 9309 normalizes both sides.
+ * The comparisons crawlers make between a rule path and the URL path they request (as sent: requestForms): [name, rule
+ * form, URL form]. A reading that doesn't normalize also meets the URL with lower-case hex (a link can carry it, and
+ * the crawler requests what it found); RFC 9309 normalizes both sides.
  */
 export const READINGS = [
-  ['as written', (v) => v, crawlPath],
-  ['as written', (v) => v, (p) => lowerHex(crawlPath(p))],
-  ["Google's", googleRulePath, crawlPath],
-  ["Google's", googleRulePath, (p) => lowerHex(crawlPath(p))],
-  ["RFC 9309's", normalizeRobotsPath, (p) => normalizeRobotsPath(crawlPath(p))],
+  ['as written', (v) => v, (u) => u],
+  ['as written', (v) => v, lowerHex],
+  ["Google's", googleRulePath, (u) => u],
+  ["Google's", googleRulePath, lowerHex],
+  ["RFC 9309's", normalizeRobotsPath, normalizeRobotsPath],
 ]
 
 /**
@@ -262,7 +303,7 @@ export function delistedRobots(text) {
  * the path unless an Allow at least as long opens every query (ruleMatchesSomeQuery, ruleMatchesEveryQuery). A
  * Disallow whose value starts with neither `/` nor `*` is also tried with a `/` in front, as a crawler may read it,
  * and one with Unicode spaces at an end is also tried without them; an Allow is taken only as written. Empty rules
- * match nothing.
+ * match nothing. Each path is checked in every request form (requestForms), and a block names the form it hit.
  * @param {string} text @param {string[]} urlPaths the URL paths to check, unencoded (`/café`)
  * @returns {{ path: string, line: number, rule: string, reading: string }[]}
  */
@@ -270,27 +311,40 @@ export function blockedPaths(text, urlPaths) {
   const { runs } = delistedRobots(text)
   const blocked = []
   for (const p of urlPaths) {
-    find: for (const run of runs) {
-      for (const d of run) {
-        if (d.field !== 'disallow' || d.value === '') continue
-        const values = [...new Set([d.value, d.value.trim()])].filter((v) => v !== '').flatMap((v) => (/^[/*]/.test(v) ? [v] : [v, `/${v}`]))
-        for (const [reading, rule, url] of READINGS) {
-          const u = url(p)
-          const allows = run.filter((a) => a.field === 'allow' && a.value !== '').map((a) => rule(a.value))
-          for (const v of values) {
-            const dv = rule(v)
-            if (ruleMatches(dv, u) && !allows.some((a) => a.length >= dv.length && ruleMatches(a, u))) {
-              blocked.push({ path: p, line: d.line, rule: d.raw, reading })
-              break find
-            }
-            if (ruleMatchesSomeQuery(dv, u) && !allows.some((a) => a.length >= dv.length && ruleMatchesEveryQuery(a, u))) {
-              blocked.push({ path: `${p}?…`, line: d.line, rule: d.raw, reading })
-              break find
-            }
-          }
-        }
-      }
+    for (const { shown, url: sent } of requestForms(p)) {
+      const hit = firstBlock(runs, p, sent)
+      if (hit) blocked.push({ path: hit.query ? `${shown}?…` : shown, line: hit.line, rule: hit.rule, reading: hit.reading })
     }
   }
   return blocked
+}
+
+/**
+ * The first Disallow that blocks the URL `sent` (one request form of the page served at `urlPath`), bare or with a
+ * query, in any reading; or null. A Disallow holding a percent-encoding is also read decoded (decodedRulePath) against
+ * the page's own path: it closes some encoded form of the page on the live router, and no Allow is counted on to
+ * reopen every such form.
+ */
+function firstBlock(runs, urlPath, sent) {
+  for (const run of runs) {
+    for (const d of run) {
+      if (d.field !== 'disallow' || d.value === '') continue
+      const values = [...new Set([d.value, d.value.trim()])].filter((v) => v !== '').flatMap((v) => (/^[/*]/.test(v) ? [v] : [v, `/${v}`]))
+      for (const [reading, rule, url] of READINGS) {
+        const u = url(sent)
+        const allows = run.filter((a) => a.field === 'allow' && a.value !== '').map((a) => rule(a.value))
+        for (const v of values) {
+          const dv = rule(v)
+          if (ruleMatches(dv, u) && !allows.some((a) => a.length >= dv.length && ruleMatches(a, u))) return { line: d.line, rule: d.raw, reading, query: false }
+          if (ruleMatchesSomeQuery(dv, u) && !allows.some((a) => a.length >= dv.length && ruleMatchesEveryQuery(a, u))) return { line: d.line, rule: d.raw, reading, query: true }
+        }
+      }
+      for (const v of values.filter((x) => /%[0-9A-Fa-f]{2}/.test(x))) {
+        const dv = decodedRulePath(v)
+        if (ruleMatches(dv, urlPath)) return { line: d.line, rule: d.raw, reading: 'decoded', query: false }
+        if (ruleMatchesSomeQuery(dv, urlPath)) return { line: d.line, rule: d.raw, reading: 'decoded', query: true }
+      }
+    }
+  }
+  return null
 }

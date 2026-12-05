@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-import { asciiTrim, crawlPath, googleRulePath, normalizeRobotsPath, robotsGroups, ruleMatches, ruleMatchesEveryQuery, ruleMatchesSomeQuery } from './lib/robots.mjs'
+import { asciiTrim, componentPath, crawlPath, decodedRulePath, googleRulePath, normalizeRobotsPath, requestForms, robotsGroups, ruleMatches, ruleMatchesEveryQuery, ruleMatchesSomeQuery } from './lib/robots.mjs'
 import { checkBuild, decodeReferences, delistedRedirect, htmlTokens, modeFrom, parsePage, parseRefresh, parseRobots, parseSitemap, readDelistedPage, refreshActedOn, servedUrls, siteUrlFor } from './seoCheck.mjs'
 
 const page = ({ title = 'Home', canonical = 'https://x.com/', links = [], extra = '' } = {}) =>
@@ -649,4 +649,75 @@ test('delisted mode: a javascript: refresh is ignored, as browsers ignore it, so
   // A page whose only refresh is javascript: is a page, and is named without its noindex.
   const r = delistedSite({ 'old/index.html': head(meta('0; url=javascript:location=%22/about%22')) })
   assert.deepEqual(r.problems, ['/old is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page'])
+})
+
+test('delisted mode: every built file is a page of its own, even when two share a URL path', () => {
+  const notNoindex = (p) => `${p} is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page`
+  // guide.html and guide.html/index.html are both /guide.html to pagePath, but each is served at a URL of its own.
+  const r = delistedSite({
+    'guide.html': page({ title: 'Guide', canonical: null }),
+    'guide.html/index.html': page({ title: 'Guide index', canonical: null, extra: noindexMeta }),
+  })
+  assert.deepEqual(r.problems, [notNoindex('/guide.html')])
+  assert.equal(r.pages, 5)
+  // Only the second marked noindex: the first is still named, by its own URL.
+  const r2 = delistedSite({
+    'guide.html': page({ title: 'Guide', canonical: null, extra: noindexMeta }),
+    'guide.html/index.html': page({ title: 'Guide index', canonical: null }),
+  })
+  assert.deepEqual(r2.problems, [notNoindex('/guide.html/index.html')])
+  // Only 404.html itself is the error page: a 404.html/index.html is a page and needs its noindex.
+  assert.deepEqual(delistedSite({ '404.html/index.html': page({ title: 'Not a 404', canonical: null }) }).problems, [notNoindex('/404.html/index.html')])
+})
+
+test('delisted mode: a refresh that reloads the page from any URL it is served at, or through a <base>, is no redirect', () => {
+  const files = new Set(['index.html', 'old/index.html', 'about/index.html', 'pages/old.html'])
+  // From /old, `index.html` is /index.html; from /old/index.html (also served) it is the page itself.
+  assert.equal(delistedRedirect({ delay: 0, url: 'index.html' }, 'old/index.html', files, 'https://x.com'), false)
+  assert.equal(delistedRedirect({ delay: 0, url: './' }, 'old/index.html', files, 'https://x.com'), false)
+  // A relative refresh that leaves the page from every served URL is still a redirect.
+  assert.equal(delistedRedirect({ delay: 0, url: '/about' }, 'old/index.html', files, 'https://x.com', ['/']), true)
+  assert.equal(delistedRedirect({ delay: 0, url: '../about' }, 'old/index.html', files, 'https://x.com'), true)
+  // A <base href> that points the refresh back at the page: from /pages/old.html, pages/old.html is
+  // /pages/pages/old.html, but against <base href="/"> it is the page itself.
+  assert.equal(delistedRedirect({ delay: 0, url: 'pages/old.html' }, 'pages/old.html', files, 'https://x.com'), true)
+  assert.equal(delistedRedirect({ delay: 0, url: 'pages/old.html' }, 'pages/old.html', files, 'https://x.com', ['/']), false)
+  assert.equal(delistedRedirect({ delay: 0, url: 'old.html' }, 'pages/old.html', files, 'https://x.com', ['/elsewhere/', '/pages/']), false)
+  assert.equal(delistedRedirect({ delay: 0, url: 'pages/old.html' }, 'pages/old.html', files, 'https://x.com', ['https://y.com/']), true) // another host
+  // http on the site's own host is the same site.
+  assert.equal(delistedRedirect({ delay: 0, url: 'http://x.com/old' }, 'old/index.html', files, 'https://x.com'), false)
+  // A base the browser can't parse falls back to the page's URL, which is tried anyway.
+  assert.equal(delistedRedirect({ delay: 0, url: '/about' }, 'old/index.html', files, 'https://x.com', ['https://[']), true)
+  // The reader records every <base href>, wherever it is.
+  assert.deepEqual(readDelistedPage('<head><base href="/x/"><template><base href="/y/"></template></head><body><svg><base href="/z/"></svg>').bases, ['/x/', '/y/', '/z/'])
+  // End to end: both pages are named without their noindex.
+  const notNoindex = (p) => `${p} is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page`
+  const r = delistedSite({
+    'old/index.html': '<head><title>Old</title><meta http-equiv="refresh" content="0; url=index.html"></head>',
+    'pages/moved.html': '<head><title>Moved</title><base href="/"><meta http-equiv="refresh" content="0; url=pages/moved.html"></head>',
+  })
+  assert.deepEqual(r.problems, ['/old', '/pages/moved.html'].map(notNoindex))
+})
+
+test('delisted mode: a page is crawlable in its percent-encoded form too', () => {
+  assert.equal(componentPath('/a+b/index.html'), '/a%2Bb/index.html')
+  assert.deepEqual(requestForms('/a+b'), [{ shown: '/a+b', url: '/a+b' }, { shown: '/a%2Bb', url: '/a%2Bb' }])
+  assert.deepEqual(requestForms('/about'), [{ shown: '/about', url: '/about' }])
+  assert.equal(decodedRulePath('/a%2Bb*$'), '/a+b*$')
+  assert.equal(decodedRulePath('/caf%C3%A9'), '/café')
+  const plus = { 'a+b/index.html': page({ title: 'A plus B', canonical: null, extra: noindexMeta }) }
+  const problems = (robots) => delistedSite({ 'robots.txt': robots, ...plus }).problems
+  const urls = ['/a+b', '/a+b/index.html', '/a+b/', '/a+b/index.html/']
+  const encoded = (p) => p.replace('+', '%2B')
+  // `Disallow: /a%2Bb` blocks the encoded URL a crawler may revisit, bare and with a query.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /a%2Bb\n'), urls.flatMap((p) => [blocks(p, 2, 'Disallow: /a%2Bb', 'decoded'), blocks(encoded(p), 2, 'Disallow: /a%2Bb')]))
+  assert.deepEqual(problems('User-agent: *\nDisallow: /a%2Bb?\n'), [blocks('/a+b?…', 2, 'Disallow: /a%2Bb?', 'decoded'), blocks('/a%2Bb?…', 2, 'Disallow: /a%2Bb?')])
+  // An Allow of the plain form doesn't reopen the encoded one.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /a%2Bb\nAllow: /a+b\n').length, urls.length * 2)
+  // A wildcard aimed at the escape: of the bare URLs, only the encoded forms match it (any query can, too).
+  assert.deepEqual(problems('User-agent: *\nDisallow: /*2B\n').filter((p) => !p.includes('?…')), urls.map((p) => blocks(encoded(p), 2, 'Disallow: /*2B')))
+  // The plain rule blocks both forms; an open robots.txt passes.
+  assert.equal(problems('User-agent: *\nDisallow: /a+b\n').length, urls.length)
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow: /\n'), [])
+  assert.deepEqual(problems('User-agent: *\nAllow: /\n'), [])
 })

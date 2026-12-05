@@ -109,8 +109,8 @@ In this order, so nothing from the site runs before the checks on its committed 
    other. In delisted mode:
    - robots.txt must exist, name no sitemap, and let every crawler fetch every URL the live router answers from a
      built page: the page's URL, the object's own key (`/about/index.html`), and each with a trailing slash, which the
-     router 301s (`/about/`), and each of those with a query string (`/about?ref=directory` serves the same page).
-     Redirect and error pages count too. Crawlers don't agree on how to read robots.txt, so
+     router 301s (`/about/`), and each of those with a query string (`/about?ref=directory` serves the same page)
+     and with its segments percent-encoded (`/a%2Bb` serves `a+b/index.html`). Redirect and error pages count too. Crawlers don't agree on how to read robots.txt, so
      `scripts/lib/robots.mjs` passes a URL only when no reading blocks it, and fails where readings differ. A rule run
      is an unbroken run of `Allow`/`Disallow` lines; any other line ends it (a `User-agent`, a blank line, a
      `Crawl-delay`, an unknown or misspelt key), a comment-only line doesn't. A `Disallow` that matches a URL blocks
@@ -120,7 +120,9 @@ In this order, so nothing from the site runs before the checks on its committed 
      as a browser sends it. In a rule, `*` matches any run of characters and a final `$` anchors the end of the path.
      A `Disallow` that matches some query (`Disallow: /about?`, `Disallow: /*?`) blocks the page unless an `Allow` at
      least as long opens every query. Keys and values are trimmed of ASCII whitespace only, as Google's parser does,
-     so a non-breaking space at the end of an `Allow` stays in it and the `Allow` opens nothing.
+     so a non-breaking space at the end of an `Allow` stays in it and the `Allow` opens nothing. A `Disallow`
+     holding a percent-encoding is also read decoded against the page's path (`Disallow: /a%2Bb` closes `/a+b` in
+     some form), and no `Allow` reopens that.
      A `Disallow` only some crawlers read as one (Google's misspellings, a missing colon) stands alone, so no `Allow`
      opens it; rules before the first `User-agent` count; Google's extra `Allow` for `/index.html` is not granted. So
      `Disallow: /` beside `Allow: /` passes and `Disallow: /*` fails: crawlers have to reach each page to see its
@@ -133,9 +135,13 @@ In this order, so nothing from the site runs before the checks on its committed 
      doesn't count, and neither does one after the head has ended (`</head>`, `<body>`, or the first element or text
      that doesn't belong in a head) or after any `<svg>` or `<math>`, one inside a template included (foreign content
      tokenizes differently: a CDATA section there is text). The name must be exactly `robots` or `googlebot` (any case), and the content
-     holds `noindex` or `none` once character references are decoded. Each page without one is named. A page is a
+     holds `noindex` or `none` once character references are decoded. Each page without one is named. Every built
+     file is checked on its own, even when two share a URL path (`guide.html` and `guide.html/index.html`, each then
+     named by its own key), and only `404.html` and `500.html` themselves are error pages. A page is a
      redirect only when the first meta refresh in its head that a browser acts on (HTML's refresh rules: one whose URL
-     doesn't parse or is `javascript:` is ignored) has delay 0 and an http or https URL that isn't the page itself;
+     doesn't parse or is `javascript:` is ignored) has delay 0 and an http or https URL that isn't the page itself,
+     resolved from every URL the page is served at and against every `<base href>` in it (`url=index.html` on
+     `old/index.html` reloads the page from `/old/index.html`, so it is a page);
      `url=/about` with no delay is no refresh at all, and a delayed refresh shows the page, so both need noindex;
    - a canonical is optional, and one that is there must be on the `site-url` host like any other; titles and links
      (absolute links to the site's host included) are checked as usual.

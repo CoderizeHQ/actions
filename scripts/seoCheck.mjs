@@ -20,7 +20,8 @@
 // Delisted mode (SEARCH=delisted), for a public site leaving search (an indexed demo being taken out, W-2113): crawlers
 // must still reach every page to see its noindex and drop it.
 // - robots.txt exists, names no sitemap, and lets every crawler fetch every URL the live router answers from a built
-//   page (servedUrls: trailing-slash forms included), each with any query string too, redirect and error pages too.
+//   page (servedUrls: trailing-slash forms included), each with any query string too and with its segments
+//   percent-encoded too (`/a%2Bb` for /a+b), redirect and error pages too.
 //   Crawlers read robots.txt in different ways, so scripts/lib/robots.mjs passes a URL only when no reading blocks
 //   it: a Disallow that matches
 //   must be outranked by an Allow in its own run of rules (at least as long, an Allow winning a tie) in every way
@@ -32,8 +33,11 @@
 //   after the WHATWG tokenizer and tree construction rules): not inside an attribute value, a comment, a script, a
 //   <template> (`<template/>` included) or a <noscript>, not a tag cut off by the end of the page, not after the head
 //   has ended, and not after any <svg> or <math> (one inside a template included); each page without one is named.
+//   Every built file is checked on its own, even when two share a URL path (guide.html, guide.html/index.html), and
+//   only 404.html and 500.html themselves are error pages.
 //   A page is a redirect only when its head's first meta refresh a browser acts on navigates at once to another http
-//   or https URL (delistedRedirect: a javascript: refresh is ignored, as browsers ignore it);
+//   or https URL from every URL the page is served at and against any <base href> it has (delistedRedirect: a
+//   javascript: refresh is ignored, as browsers ignore it);
 // - the host comes from the site's https origin, which delisted mode requires since there is no sitemap to take it
 //   from: a canonical is optional, and one that is there must be on that host like any other, and absolute links to
 //   that host are checked for trailing slashes. Titles are checked as usual.
@@ -55,6 +59,9 @@ import { walkBuild } from './lib/files.mjs'
 import { runIfMain, summary } from './lib/report.mjs'
 
 const ERROR_PAGES = new Set(['/404.html', '/500.html'])
+// The objects the live router answers errors with. Delisted mode exempts these files, not whatever else is served at
+// their paths (a 404.html/index.html is a page).
+const ERROR_FILES = new Set(['404.html', '500.html'])
 
 /** The three modes: indexed (the default), noindex (a sign-in app kept out of search), delisted (leaving search). */
 export const MODES = ['indexed', 'noindex', 'delisted']
@@ -448,13 +455,15 @@ export function refreshActedOn(refresh) {
  * (any case, no spaces) and whose content has a `noindex` or `none` token (split on commas and ASCII spaces).
  * `refresh`: the first refresh meta a browser acts on (parseRefresh, refreshActedOn), or null. The
  * title is the first <title> outside a template and outside SVG or MathML; canonicals are <link rel=canonical>
- * elements outside a template and foreign content; links are every <a href>, a template's too.
+ * elements outside a template and foreign content; links are every <a href>, a template's too; bases are every
+ * <base href> in the page, wherever it is.
  * @param {string} html
  */
 export function readDelistedPage(html) {
   const titles = []
   const canonicals = []
   const links = []
+  const bases = []
   let noindex = false
   let refresh
   let inHead = true // "before head" and "in head" alike: a meta there ends up in the head
@@ -476,6 +485,9 @@ export function readDelistedPage(html) {
       continue
     }
     const { name, attrs: a } = t
+    // Every <base href>, wherever it is (a template's or SVG's too): delistedRedirect resolves the refresh against each
+    // of them as well as the page's own URL, so a base the reader misplaces can only make a page fail.
+    if (name === 'base' && a.href !== undefined) bases.push(a.href)
     if (foreign > 0) {
       if (BREAKOUT.has(name) || (name === 'font' && ['color', 'face', 'size'].some((x) => Object.hasOwn(a, x)))) foreign = 0
       else {
@@ -510,7 +522,7 @@ export function readDelistedPage(html) {
       }
     }
   }
-  return { title: titles[0] ?? '', canonicals, noindex, refresh: refresh ?? null, links }
+  return { title: titles[0] ?? '', canonicals, noindex, refresh: refresh ?? null, links, bases }
 }
 
 /** robots.txt's sitemaps, and whether its `User-agent: *` group disallows everything. */
@@ -571,22 +583,34 @@ export function servedUrls(file) {
  * Whether a delisted page is a redirect, so needs no noindex: its head's refresh (readDelistedPage) navigates at once
  * (delay 0, the instant redirect search engines treat as one), to an http or https URL that parses (a javascript:,
  * data: or other URL isn't a redirect a crawler follows), and not back to the page itself (a page that reloads itself
- * is still a page). A delayed refresh shows the page first, so it is a page and needs
- * its noindex.
+ * is still a page). A delayed refresh shows the page first, so it is a page and needs its noindex.
+ * A relative refresh URL resolves differently at each URL the page is served at (`url=index.html` from /old is
+ * /index.html, but from /old/index.html it is the page itself), and a <base href> changes it again. So the refresh is
+ * resolved against every served URL (servedUrls), and against each of the page's base URLs (`bases`, every <base href>
+ * in it) resolved there; it is a redirect only if every one of those leaves the page. Same host on http counts as
+ * the same site.
  * @param {{ delay: number, url: string | null } | null} refresh
- * @param {string} file @param {Set<string>} files @param {string | null} origin
+ * @param {string} file @param {Set<string>} files @param {string | null} origin @param {string[]} [bases]
  */
-export function delistedRedirect(refresh, file, files, origin) {
+export function delistedRedirect(refresh, file, files, origin, bases = []) {
   if (!refresh || refresh.delay !== 0 || refresh.url === null) return false
-  const base = new URL(crawlPath(pagePath(file)), origin ?? 'https://site.invalid')
-  let target
-  try {
-    target = new URL(refresh.url, base)
-  } catch {
-    return false
+  const site = new URL(origin ?? 'https://site.invalid')
+  for (const served of servedUrls(file)) {
+    const doc = new URL(crawlPath(served), site)
+    // A base that doesn't parse falls back to the page's own URL, which is tried anyway.
+    const docBases = [doc, ...bases.flatMap((b) => (URL.canParse(b, doc) ? [new URL(b, doc)] : []))]
+    for (const base of docBases) {
+      let target
+      try {
+        target = new URL(refresh.url, base)
+      } catch {
+        return false
+      }
+      if (target.protocol !== 'https:' && target.protocol !== 'http:') return false
+      if (target.hostname === site.hostname && fileFor(target.pathname, files) === file) return false
+    }
   }
-  if (target.protocol !== 'https:' && target.protocol !== 'http:') return false
-  return target.origin !== base.origin || fileFor(target.pathname, files) !== file
+  return true
 }
 
 /**
@@ -654,14 +678,20 @@ export function checkBuild({ files, read, siteUrl, indexed = true, mode = indexe
   // Delisted mode takes every page the release publishes as one (lib/build.mjs isPage: .html or .htm, any case);
   // indexed and noindex modes keep their .html filter.
   const htmlFiles = [...files].filter((f) => (mode === 'delisted' ? isPage(f) : f.endsWith('.html'))).sort()
+  // Delisted mode checks every built file as a page of its own, keyed by file: two files can share a pagePath
+  // (guide.html and guide.html/index.html are both /guide.html) yet each is served at a URL of its own, so neither may
+  // hide the other. Such files are named by their own URL (`/${file}`) instead.
+  const sharedPath = new Map()
+  for (const file of htmlFiles) sharedPath.set(pagePath(file), (sharedPath.get(pagePath(file)) ?? 0) + 1)
   for (const file of htmlFiles) {
     if (mode === 'delisted') {
       const page = readDelistedPage(read(file))
-      if (!delistedRedirect(page.refresh, file, files, origin)) pages.set(pagePath(file), { file, ...page })
+      const shown = sharedPath.get(pagePath(file)) > 1 ? `/${file}` : pagePath(file)
+      if (!delistedRedirect(page.refresh, file, files, origin, page.bases)) pages.set(file, { file, path: shown, ...page })
       continue
     }
     const page = parsePage(read(file))
-    if (!page.redirect) pages.set(pagePath(file), { file, ...page })
+    if (!page.redirect) pages.set(pagePath(file), { file, path: pagePath(file), ...page })
   }
   if (mode === 'delisted' && files.has('robots.txt')) {
     // Every URL the live router answers from a built page, redirect and error pages included (servedUrls), must be
@@ -673,12 +703,13 @@ export function checkBuild({ files, read, siteUrl, indexed = true, mode = indexe
     }
   }
   const titles = new Map()
-  for (const [p, page] of pages) {
+  for (const page of pages.values()) {
+    const p = page.path
     if (!page.title) problems.push(`${p} has no <title>`)
     else titles.set(page.title, [...(titles.get(page.title) ?? []), p])
 
     if (page.canonicals.length > 1) problems.push(`${p} has ${page.canonicals.length} canonicals; a page has one`)
-    if (mode === 'delisted' && !page.noindex && !ERROR_PAGES.has(p)) {
+    if (mode === 'delisted' && !page.noindex && !ERROR_FILES.has(page.file)) {
       problems.push(`${p} is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page`)
     }
     if (mode === 'indexed' && page.canonicals.length === 0 && !page.noindex && !ERROR_PAGES.has(p)) problems.push(`${p} has no canonical`)
