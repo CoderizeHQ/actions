@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { checkBuild, parsePage, parseRobots, parseSitemap } from './seoCheck.mjs'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+
+import { asciiTrim, componentPath, crawlPath, decodedRulePath, googleRulePath, normalizeRobotsPath, requestForms, robotsGroups, ruleMatches, ruleMatchesEveryQuery, ruleMatchesSomeQuery } from './lib/robots.mjs'
+import { checkBuild, decodeReferences, delistedRedirect, htmlTokens, modeFrom, parsePage, parseRefresh, parseRobots, parseSitemap, readDelistedPage, refreshActedOn, servedUrls, siteUrlFor } from './seoCheck.mjs'
 
 const page = ({ title = 'Home', canonical = 'https://x.com/', links = [], extra = '' } = {}) =>
   `<!doctype html><html><head><title>${title}</title>${canonical === null ? '' : `<link rel="canonical" href="${canonical}">`}${extra}</head>` +
@@ -130,4 +136,588 @@ test('indexed mode, the default, still fails a robots.txt that shuts every crawl
   const r = checkBuild({ files: new Set(Object.keys(files)), read: (f) => files[f] })
   assert.match(r.problems.join('\n'), /disallows \/ for every crawler/)
   assert.match(r.problems.join('\n'), /names no sitemap/)
+})
+
+// A public site leaving search (SITE_SEARCH=delisted): crawlable, so crawlers see each page's noindex, with no sitemap.
+const noindexMeta = '<meta name="robots" content="noindex, follow">'
+function delistedSite(overrides = {}, opts = {}) {
+  const files = {
+    'index.html': page({ title: 'Home', canonical: null, extra: noindexMeta, links: ['/about', '/about#team'] }),
+    'about/index.html': page({ title: 'About', canonical: 'https://x.com/about', extra: '<meta name="googlebot" content="noindex">' }),
+    'old/index.html': '<meta http-equiv="refresh" content="0; url=/about">',
+    '404.html': page({ title: 'Not found', canonical: null }),
+    'robots.txt': 'User-agent: *\nAllow: /\n',
+    ...overrides,
+  }
+  for (const [k, v] of Object.entries(files)) if (v === undefined) delete files[k]
+  return checkBuild({ files: new Set(Object.keys(files)), read: (f) => files[f] ?? '', mode: 'delisted', siteUrl: 'https://x.com', ...opts })
+}
+
+test('delisted mode: crawlable robots.txt, no sitemap and every page noindex pass', () => {
+  const r = delistedSite()
+  assert.deepEqual(r.problems, [])
+  assert.equal(r.pages, 3) // the redirect page is skipped; the 404 page needs no noindex
+  assert.equal(r.sitemapUrls, 0)
+  assert.deepEqual(delistedSite({}, { siteUrl: 'https://x.com' }).problems, [])
+  // An empty robots.txt, or one with no rules, blocks nothing.
+  assert.deepEqual(delistedSite({ 'robots.txt': '' }).problems, [])
+})
+
+test('delisted mode: robots.txt blocking every crawler, a Sitemap line, a sitemap file or a missing robots.txt fails', () => {
+  const problems = (o) => delistedSite(o).problems.join('\n')
+  assert.match(problems({ 'robots.txt': 'User-agent: *\nDisallow: /\n' }), /robots\.txt blocks \/ \(line 2, Disallow: \/, in as written reading\), but the site is delisted/)
+  assert.match(problems({ 'robots.txt': 'User-agent: *\nAllow: /\nSitemap: https://x.com/sitemap-index.xml\n' }), /names a sitemap, but the site is delisted/)
+  assert.match(problems({ 'sitemap-index.xml': '<sitemapindex></sitemapindex>' }), /sitemap-index\.xml is in the build, but the site is delisted/)
+  assert.match(problems({ 'blog/sitemap-0.xml': '<urlset></urlset>' }), /blog\/sitemap-0\.xml is in the build/)
+  assert.match(problems({ 'robots.txt': undefined }), /robots\.txt is missing/)
+})
+
+test('delisted mode: each page without noindex is named; redirect and error pages are exempt', () => {
+  const r = delistedSite({
+    'about/index.html': page({ title: 'About', canonical: 'https://x.com/about' }),
+    'contact/index.html': page({ title: 'Contact', canonical: null, extra: '<meta name="robots" content="index, follow">' }),
+    '500.html': page({ title: 'Error', canonical: null }),
+  })
+  assert.deepEqual(r.problems.filter((p) => /is not noindex/.test(p)), [
+    '/about is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page',
+    '/contact is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page',
+  ])
+  assert.equal(r.problems.length, 2)
+})
+
+test('delisted mode still checks titles, any canonical and trailing-slash links', () => {
+  const problems = (o, opts) => delistedSite(o, opts).problems.join('\n')
+  assert.match(problems({ 'about/index.html': page({ title: 'Home', canonical: null, extra: noindexMeta }) }), /share the title "Home"/)
+  assert.match(problems({ 'about/index.html': page({ title: 'About', canonical: '/about', extra: noindexMeta }) }), /not an absolute https URL/)
+  assert.match(problems({ 'about/index.html': page({ title: 'About', canonical: 'https://x.com/about/', extra: noindexMeta }) }), /trailing slash/)
+  assert.match(problems({ 'about/index.html': page({ title: 'About', canonical: 'https://y.com/about', extra: noindexMeta }) }, { siteUrl: 'https://x.com' }), /not on https:\/\/x\.com/)
+  assert.match(problems({ 'index.html': page({ title: 'Home', canonical: null, extra: noindexMeta, links: ['/about/'] }) }), /has a trailing slash/)
+})
+
+test('the mode comes from SEARCH and INDEXED; only an exact "delisted" is delisted', () => {
+  assert.deepEqual(modeFrom({}), { mode: 'indexed' })
+  assert.deepEqual(modeFrom({ INDEXED: 'true', SEARCH: '' }), { mode: 'indexed' })
+  assert.deepEqual(modeFrom({ INDEXED: 'false' }), { mode: 'noindex' })
+  assert.deepEqual(modeFrom({ INDEXED: 'true', SEARCH: 'delisted' }), { mode: 'delisted' })
+  for (const SEARCH of ['Delisted', 'delisted ', 'noindex', 'yes']) {
+    const r = modeFrom({ INDEXED: 'true', SEARCH })
+    assert.equal(r.mode, 'indexed')
+    assert.match(r.note, /not exactly "delisted"/)
+    assert.ok(!r.note.includes(SEARCH)) // the value itself is never echoed into a workflow command
+  }
+  assert.throws(() => modeFrom({ INDEXED: 'false', SEARCH: 'delisted' }), /either delisted or noindex/)
+  assert.throws(() => checkBuild({ files: new Set(), read: () => '', mode: 'hidden' }), /unknown SEO mode/)
+})
+
+test('indexed mode still fails a site built for delisting', () => {
+  const files = { 'index.html': page({ title: 'Home', canonical: null, extra: noindexMeta }), 'robots.txt': 'User-agent: *\nAllow: /\n' }
+  const r = checkBuild({ files: new Set(Object.keys(files)), read: (f) => files[f] })
+  assert.match(r.problems.join('\n'), /names no sitemap/)
+})
+
+test('robots.txt rules: * and $ patterns match from the start of the path', () => {
+  assert.ok(ruleMatches('/', '/about'))
+  assert.ok(ruleMatches('/*', '/'))
+  assert.ok(ruleMatches('/*.pdf$', '/files/a.pdf'))
+  assert.ok(!ruleMatches('/*.pdf$', '/files/a.pdf.html'))
+  assert.ok(ruleMatches('/a.b', '/a.b/c') && !ruleMatches('/a.b', '/axb'))
+  assert.ok(!ruleMatches('about', '/about'))
+  // The noindex mode's reading (robotsGroups) is unchanged: there a Crawl-delay still ends a run of User-agent lines.
+  assert.deepEqual(robotsGroups('User-agent: a\nCrawl-delay: 5\nUser-agent: b\nDisallow: /').map((g) => g.agents), [['a'], ['b']])
+})
+
+const blocks = (page, line, rule, reading = 'as written') => `robots.txt blocks ${page} (line ${line}, ${rule}, in ${reading} reading), but the site is delisted: crawlers must reach each page to see its noindex and drop it`
+// Every URL the router answers from the default delisted build's pages (servedUrls).
+const URLS = { '/': ['/', '/index.html', '/index.html/'], about: ['/about', '/about/index.html', '/about/', '/about/index.html/'], old: ['/old', '/old/index.html', '/old/', '/old/index.html/'], 404: ['/404.html', '/404.html/'] }
+
+test('delisted mode: an Allow opens what a Disallow closes only if it is in the same run and at least as long', () => {
+  const problems = (robots, o = {}) => delistedSite({ 'robots.txt': robots, ...o }).problems
+  // Allow: / outranks Disallow: / (same length, the allow wins), whichever comes first, so every page is crawlable.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow: /\n'), [])
+  assert.deepEqual(problems('User-agent: *\nAllow: /\nDisallow: /\n'), [])
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about\nAllow: /about\n'), [])
+  // Disallow: /* is longer than Allow: /, and blocks every URL, redirect and error pages included.
+  const all = ['/', ...URLS[404], ...URLS.about, '/index.html', '/index.html/', ...URLS.old] // in the order pages sort
+  assert.deepEqual(problems('User-agent: *\nAllow: /\nDisallow: /*\n'), all.map((p) => blocks(p, 3, 'Disallow: /*')))
+  // One page closed to one crawler is enough to fail; its group doesn't matter.
+  assert.deepEqual(problems('User-agent: *\nAllow: /\n\nUser-agent: Bingbot\nDisallow: /about\n'), URLS.about.map((p) => blocks(p, 5, 'Disallow: /about')))
+  // A redirect page and an error page count too.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /old\n'), URLS.old.map((p) => blocks(p, 2, 'Disallow: /old')))
+  assert.deepEqual(problems('User-agent: *\nDisallow: /404.html\n'), URLS[404].map((p) => blocks(p, 2, 'Disallow: /404.html')))
+  // An Allow in another run doesn't count: a blank line, a Crawl-delay, a Sitemap-like or an unknown line, or a
+  // User-agent line between them ends the run, since some crawlers end the group there.
+  for (const gap of ['\n', 'Crawl-delay: 5\n', 'Host: x.com\n', 'User-agent: *\n', 'Allowed: /\n', 'Allow /\n']) {
+    assert.deepEqual(problems(`User-agent: *\nDisallow: /about\n${gap}Allow: /\n`), URLS.about.map((p) => blocks(p, 2, 'Disallow: /about')), JSON.stringify(gap))
+  }
+  // A comment-only line doesn't end a run.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about\n# open it again\nAllow: /about\n'), [])
+  // Google's /index.html fallback is never granted: Allow: /index.html doesn't open /.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow: /index.html\n').filter((p) => p.includes('blocks / (')), [blocks('/', 2, 'Disallow: /')])
+  // Rules before any User-agent line still count (a crawler may apply them).
+  assert.deepEqual(problems('Disallow: /about\nUser-agent: *\nAllow: /\n'), URLS.about.map((p) => blocks(p, 1, 'Disallow: /about')))
+  // Empty rules match nothing.
+  assert.deepEqual(problems('User-agent: *\nDisallow:\n'), [])
+})
+
+test('delisted mode: a Disallow some crawler reads as one counts, and nothing opens it', () => {
+  const problems = (robots) => delistedSite({ 'robots.txt': robots }).problems
+  // Google's misspellings, prefixes and a missing colon: read as Disallow, each in a run of its own.
+  for (const line of ['Dissallow: /about', 'disallowed: /about', 'Disallow /about']) {
+    assert.deepEqual(problems(`User-agent: *\n${line}\nAllow: /about\n`), URLS.about.map((p) => blocks(p, 2, line)), line)
+  }
+  // A value without a leading slash is also read with one.
+  assert.deepEqual(problems('User-agent: *\nDisallow: about\n'), URLS.about.map((p) => blocks(p, 2, 'Disallow: about')))
+  // Any sitemap key a crawler reads is still caught.
+  assert.match(problems('User-agent: *\nAllow: /\nSite-map: https://x.com/sitemap.xml\n').join('\n'), /names a sitemap, but the site is delisted/)
+})
+
+test('delisted mode: a URL passes only if every reading of the rule path lets it through', () => {
+  assert.equal(normalizeRobotsPath('/café'), '/caf%C3%A9')
+  assert.equal(normalizeRobotsPath('/caf%c3%a9'), '/caf%C3%A9')
+  assert.equal(normalizeRobotsPath('/%61bout/%2f*$'), '/about/%2F*$') // RFC 9309 decodes an unreserved character only
+  assert.equal(googleRulePath('/café/%61bout/%2f'), '/caf%C3%A9/%61bout/%2F') // Google escapes, never decodes
+  assert.equal(crawlPath('/café'), '/caf%C3%A9')
+  assert.equal(crawlPath('/a b/100%'), '/a%20b/100%25')
+  const problems = (robots, o = {}) => delistedSite({ 'robots.txt': robots, ...o }).problems
+  // An Allow written encoded opens /about for RFC 9309, which decodes it, but not for Google, which doesn't.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about\nAllow: /%61bout\n'), URLS.about.map((p) => blocks(p, 2, 'Disallow: /about')))
+  // An encoded Disallow closes /about for RFC 9309 alone, and that is enough.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /%61bout\n'), URLS.about.map((p) => blocks(p, 2, 'Disallow: /%61bout', "RFC 9309's")))
+  // A non-ASCII path: blocked however the rule is written.
+  const cafe = { 'café/index.html': page({ title: 'Café', canonical: null, extra: noindexMeta }) }
+  const cafeUrls = ['/café', '/café/index.html', '/café/', '/café/index.html/']
+  for (const [rule, reading] of [['/café', "Google's"], ['/caf%C3%A9', 'as written'], ['/caf%c3%a9', 'as written'], ['/caf*', 'as written']]) {
+    assert.deepEqual(problems(`User-agent: *\nDisallow: ${rule}\n`, cafe), cafeUrls.map((p) => blocks(p, 2, `Disallow: ${rule}`, reading)), rule)
+  }
+  // An Allow that opens it in some readings only: written unencoded, a reader comparing as written never matches it.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow: /café\n', cafe).filter((p) => p.includes('/café')).length, cafeUrls.length)
+  assert.deepEqual(problems('User-agent: *\nDisallow: /cafe\n', cafe), [])
+})
+
+test('delisted mode: every URL the router answers from a page must be crawlable, trailing-slash forms included', () => {
+  assert.deepEqual(servedUrls('index.html'), ['/', '/index.html', '/index.html/'])
+  assert.deepEqual(servedUrls('about/index.html'), ['/about', '/about/index.html', '/about/', '/about/index.html/'])
+  assert.deepEqual(servedUrls('legacy.htm'), ['/legacy.htm', '/legacy.htm/'])
+  const problems = (robots) => delistedSite({ 'robots.txt': robots }).problems
+  // /about/ 301s to /about: a crawler shut out of /about/ never learns that, and the URL stays indexed.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about/\n'), ['/about/index.html', '/about/', '/about/index.html/'].map((p) => blocks(p, 2, 'Disallow: /about/')))
+  // Every trailing-slash form but /, and every page with a query ending in a slash (/about?x/).
+  assert.deepEqual(problems('User-agent: *\nDisallow: /*/$\n').length, 13)
+  assert.deepEqual(problems('User-agent: *\nDisallow: /index.html\n'), ['/index.html', '/index.html/'].map((p) => blocks(p, 2, 'Disallow: /index.html')))
+})
+
+test('delisted mode needs the site origin from SITE_URL, and checks canonicals and absolute links against it', () => {
+  const problems = (o, opts) => delistedSite(o, opts).problems.join('\n')
+  assert.match(problems({}, { siteUrl: undefined }), /SITE_URL is not set, but a delisted site's checks need the site's URL/)
+  assert.match(problems({}, { siteUrl: '' }), /SITE_URL is not set/)
+  for (const siteUrl of ['http://x.com', 'https://x.com/about', 'x.com', 'https://x.com/?a=1']) {
+    assert.match(problems({}, { siteUrl }), /SITE_URL is not the site's https origin/, siteUrl)
+  }
+  assert.deepEqual(delistedSite({}, { siteUrl: 'https://x.com/' }).problems, [])
+  // A canonical on another host fails, though there is no sitemap to take the host from.
+  assert.match(problems({ 'about/index.html': page({ title: 'About', canonical: 'https://www.x.com/about', extra: noindexMeta }) }), /\/about: the canonical https:\/\/www\.x\.com\/about is not on https:\/\/x\.com/)
+  // An absolute link to the site with a trailing slash fails; one to another site doesn't.
+  const links = (l) => problems({ 'index.html': page({ title: 'Home', canonical: null, extra: noindexMeta, links: l }) })
+  assert.match(links(['https://x.com/about/']), /\/: the link https:\/\/x\.com\/about\/ has a trailing slash/)
+  assert.doesNotMatch(links(['https://other.com/about/']), /trailing slash/)
+})
+
+test('only delisted mode sees the delisted site URL; indexed and noindex read SITE_URL as before', () => {
+  assert.equal(siteUrlFor('delisted', { DELISTED_SITE_URL: 'https://x.com', SITE_URL: 'https://y.com' }), 'https://x.com')
+  assert.equal(siteUrlFor('delisted', { SITE_URL: 'https://y.com' }), undefined)
+  assert.equal(siteUrlFor('indexed', { DELISTED_SITE_URL: 'https://x.com' }), undefined)
+  assert.equal(siteUrlFor('noindex', { DELISTED_SITE_URL: 'https://x.com' }), undefined)
+  assert.equal(siteUrlFor('indexed', { SITE_URL: 'https://y.com', DELISTED_SITE_URL: 'https://x.com' }), 'https://y.com')
+  assert.equal(siteUrlFor('indexed', { SITE_URL: '' }), undefined)
+
+  // End to end: an indexed site whose sitemap is on x.com passes whatever site-url ci-site was handed, a case variant
+  // of SITE_SEARCH included (it is indexed, with a warning); the same site-url makes a delisted build check against it.
+  const dir = mkdtempSync(path.join(tmpdir(), 'seo-'))
+  try {
+    const build = (files) => {
+      rmSync(path.join(dir, 'dist'), { recursive: true, force: true })
+      for (const [f, body] of Object.entries(files)) {
+        mkdirSync(path.dirname(path.join(dir, 'dist', f)), { recursive: true })
+        writeFileSync(path.join(dir, 'dist', f), body)
+      }
+    }
+    const run = (env) => spawnSync(process.execPath, [new URL('./seoCheck.mjs', import.meta.url).pathname], { cwd: dir, env: { PATH: process.env.PATH, ...env }, encoding: 'utf8' })
+    build({
+      'index.html': page({ links: ['/about'] }),
+      'about/index.html': page({ title: 'About', canonical: 'https://x.com/about' }),
+      'robots.txt': 'User-agent: *\nAllow: /\nSitemap: https://x.com/sitemap.xml\n',
+      'sitemap.xml': '<urlset><url><loc>https://x.com/</loc></url><url><loc>https://x.com/about</loc></url></urlset>',
+    })
+    for (const env of [{ DELISTED_SITE_URL: 'https://y.com' }, { SEARCH: '', DELISTED_SITE_URL: 'https://y.com' }, { SEARCH: 'Delisted', DELISTED_SITE_URL: 'https://y.com' }]) {
+      const r = run(env)
+      assert.equal(r.status, 0, `${JSON.stringify(env)}\n${r.stdout}${r.stderr}`)
+      assert.match(r.stdout, /2 pages and 2 sitemap URLs on https:\/\/x\.com: no problems/)
+    }
+    assert.match(run({ SEARCH: 'Delisted' }).stdout, /::warning::SITE_SEARCH is set but is not exactly "delisted"/)
+    build({
+      'index.html': page({ title: 'Home', canonical: 'https://x.com/', extra: noindexMeta }),
+      'robots.txt': 'User-agent: *\nAllow: /\n',
+    })
+    const delisted = run({ SEARCH: 'delisted', DELISTED_SITE_URL: 'https://y.com', SITE_URL: 'https://x.com' })
+    assert.equal(delisted.status, 1)
+    assert.match(delisted.stdout, /::error::\/: the canonical https:\/\/x\.com\/ is not on https:\/\/y\.com/)
+    const ok = run({ SEARCH: 'delisted', DELISTED_SITE_URL: 'https://x.com' })
+    assert.equal(ok.status, 0, ok.stdout)
+    assert.match(ok.stdout, /1 pages in delisted mode .* on https:\/\/x\.com: no problems/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a noindex directive counts only from a real robots or googlebot meta element', () => {
+  const fake = '<meta name="robots" content="noindex">'
+  const r = delistedSite({
+    'about/index.html': page({ title: 'About', canonical: null, extra: `<div data-example='${fake}'></div>` }),
+    'contact/index.html': page({ title: 'Contact', canonical: null, extra: `<style>x{}</style><script>let m = '${fake}'</script><!-- ${fake} -->` }),
+    'team/index.html': page({ title: 'Team', canonical: null }).replace('</body>', `<textarea>${fake}</textarea></body>`),
+  })
+  assert.deepEqual(r.problems, ['/about', '/contact', '/team'].map((p) => `${p} is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page`))
+  // Real elements still count, however they are written, with or without <html> and <head> tags.
+  for (const tag of ["<META NAME=robots CONTENT='noindex'>", '<meta content="nofollow, noindex" name="googlebot" />', '<meta\nname="robots"\ncontent="none">']) {
+    assert.equal(readDelistedPage(`<head>${tag}</head>`).noindex, true, tag)
+    assert.equal(readDelistedPage(`<!doctype html><title>T</title>${tag}<p>body`).noindex, true, tag)
+  }
+  // A canonical or a link inside an attribute value isn't one either.
+  const p = readDelistedPage(`<body><div data-x='<link rel="canonical" href="https://y.com/"><a href="/b/">'><a href="/a">a</a></div>`)
+  assert.deepEqual(p.canonicals, [])
+  assert.deepEqual(p.links, ['/a'])
+})
+
+test('delisted mode: inert markup and a meta outside the head are not the page\'s', () => {
+  const meta = '<meta name="robots" content="noindex">'
+  const refresh = '<meta http-equiv="refresh" content="0; url=/about">'
+  const head = (inner, body = '') => `<!doctype html><html><head><title>T</title>${inner}</head><body>${body}</body></html>`
+  for (const [why, html] of [
+    ['inside a template', head(`<template>${meta}</template>`)],
+    ['inside a nested template', head(`<template><template></template>${meta}</template>`)],
+    ['inside noscript', head(`<noscript>${meta}</noscript>`)],
+    ['in the body', head('', meta)],
+    ['after </head>', head('').replace('<body>', `${meta}<body>`)],
+    ['after an element that ends the head', head(`<div></div>${meta}`)],
+    ['after text that ends the head', head(`hello ${meta}`)],
+    ['inside an svg', head('', `<svg>${meta}</svg>`)],
+  ]) {
+    assert.equal(readDelistedPage(html).noindex, false, why)
+  }
+  // A template's meta refresh doesn't make the page a redirect, so the page is checked, and named without its noindex.
+  assert.equal(readDelistedPage(head(`<template>${refresh}</template>`)).refresh, null)
+  assert.deepEqual(readDelistedPage(head(refresh)).refresh, { delay: 0, url: '/about' })
+  const r = delistedSite({
+    'team/index.html': head(`<template>${meta}</template>`),
+    'old/index.html': head(`<template>${refresh}</template>`).replace('<title>T</title>', '<title>Old</title>'),
+  })
+  assert.deepEqual(r.problems, ['/old', '/team'].map((p) => `${p} is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page`))
+  // Whitespace, comments and the head's own elements keep the head open; a real meta after them counts.
+  assert.equal(readDelistedPage(head(`\n  <!-- x --><link rel="icon" href="/i.png"><script>let a = '<div>'</script><style>p{}</style><template><div></div></template>${meta}`)).noindex, true)
+  // An SVG <title> isn't the page's title.
+  assert.equal(readDelistedPage(`<body><svg><title>Icon</title></svg></body>`).title, '')
+})
+
+test('indexed and noindex modes read pages exactly as before; only delisted mode uses the new reader', () => {
+  // The old reader stops a tag at its first >, so it never sees this href; delisted mode's reader does.
+  const tricky = '<a title="a > b" href="/about/">x</a>'
+  assert.deepEqual(parsePage(tricky).links, [])
+  assert.deepEqual(readDelistedPage(tricky).links, ['/about/'])
+  const indexed = site({ 'about/index.html': page({ title: 'About', canonical: 'https://x.com/about' }).replace('</body>', `${tricky}</body>`) })
+  assert.deepEqual(indexed.problems, [])
+  const delisted = delistedSite({ 'about/index.html': page({ title: 'About', canonical: null, extra: noindexMeta }).replace('</body>', `${tricky}</body>`) })
+  assert.deepEqual(delisted.problems, ['/about: the link /about/ has a trailing slash'])
+})
+
+test('htmlTokens reads tags and attributes the way a browser does', () => {
+  const tokens = [...htmlTokens('<!doctype html><a href=/x/ title="a > b" data-q=\'"\' HREF="/dup">t</a><br/><img src="i.png"/><title>A <b> &amp; B</title><p>')]
+  const starts = tokens.filter((t) => t.type === 'start')
+  assert.deepEqual(starts.map((t) => t.name), ['a', 'br', 'img', 'title', 'p'])
+  assert.deepEqual(starts[0].attrs, { href: '/x/', title: 'a > b', 'data-q': '"' }) // the first href wins
+  assert.equal(starts[1].selfClosing, true)
+  assert.equal(starts[2].attrs.src, 'i.png')
+  assert.equal(starts[3].text, 'A <b> & B') // title is RCDATA: tags are text, references decoded
+  assert.deepEqual(tokens.filter((t) => t.type === 'end').map((t) => t.name), ['a', 'title'])
+  assert.deepEqual(tokens.filter((t) => t.type === 'text').map((t) => t.data), ['t'])
+  assert.equal(readDelistedPage('<title>A <b> &amp; B</title>').title, 'A <b> & B')
+  // Empty comments end where browsers end them.
+  assert.deepEqual([...htmlTokens('<!--><p><!---><i>')].map((t) => t.name), ['p', 'i'])
+})
+
+test('site-checks passes SITE_URL through ci-site to the SEO check only for a delisted site', () => {
+  const workflow = (name) => readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), 'utf8')
+  const siteChecks = workflow('site-checks.yml')
+  const ciJob = siteChecks.slice(siteChecks.indexOf('\n  ci:\n'), siteChecks.indexOf('\n  axe:\n'))
+  assert.match(ciJob, /\n {4}with:\n {6}search: \$\{\{ vars\.SITE_SEARCH \}\}\n {6}site-url: \$\{\{ vars\.SITE_SEARCH == 'delisted' && vars\.SITE_URL \|\| '' \}\}\n/)
+  // The job names and if: guards the ruleset requires by name are unchanged.
+  assert.match(siteChecks, /\n {2}ci:\n {4}if: github\.repository != 'CoderizeHQ\/actions'\n {4}uses: CoderizeHQ\/actions\/\.github\/workflows\/ci-site\.yml@v1\n/)
+  assert.match(siteChecks, /\n {2}axe:\n {4}if: github\.repository != 'CoderizeHQ\/actions'\n/)
+  const ciSite = workflow('ci-site.yml')
+  assert.match(ciSite, /\n {6}site-url:\n {8}description: [^\n]+\n {8}type: string\n {8}default: ''\n/)
+  const seoStep = ciSite.slice(ciSite.indexOf('- name: SEO check'))
+  assert.match(seoStep, /\n {10}SEARCH: \$\{\{ inputs\.search \}\}\n {10}DELISTED_SITE_URL: \$\{\{ inputs\.site-url \}\}\n/)
+  assert.doesNotMatch(seoStep.slice(0, seoStep.indexOf('run:')), /\n {10}SITE_URL:/)
+  assert.match(seoStep, /run: node actions\/scripts\/seoCheck\.mjs\n/)
+})
+
+test('delisted mode reads a page with HTML parsing rules: a template slash, a tag cut off at the end, character references', () => {
+  const meta = '<meta name="robots" content="noindex">'
+  const head = (inner) => `<!doctype html><html><head><title>T</title>${inner}</head><body></body></html>`
+  // HTML ignores the slash on <template/>: the template is open until </template>, so its meta is inert.
+  assert.equal(readDelistedPage(head(`<template/>${meta}</template>`)).noindex, false)
+  assert.equal(readDelistedPage(head(`<template/>x</template>${meta}`)).noindex, true)
+  // A tag the page ends inside is dropped, as a browser drops it.
+  assert.equal(readDelistedPage('<head><title>T</title><meta name="robots" content="noindex"').noindex, false)
+  assert.equal(readDelistedPage('<head><title>T</title><meta name="robots" content="noindex').noindex, false)
+  assert.deepEqual([...htmlTokens('<p>a<meta name=robots')].map((t) => t.type), ['start', 'text'])
+  // Character references are decoded in attribute values: numeric with or without ;, and named ones a browser knows.
+  for (const content of ['&#110;oindex', '&#x6E;oindex', '&#x6e;oindex', '&#110oindex', 'nofollow&comma;noindex', 'nofollow&NewLine;noindex']) {
+    assert.equal(readDelistedPage(head(`<meta name="robots" content="${content}">`)).noindex, true, content)
+  }
+  assert.equal(decodeReferences('&#0;&#xD800;&#x110000;&unknown;&amp;'), '���&unknown;&')
+  // A reference it doesn't know is left as written, so the page fails rather than passes.
+  assert.equal(readDelistedPage(head('<meta name="robots" content="nofollow&bogus;noindex">')).noindex, false)
+  // The robots name must be exact (any case): a padded one may not be read as robots, so it doesn't count.
+  assert.equal(readDelistedPage(head('<meta name=" robots" content="noindex">')).noindex, false)
+  // Only ASCII spaces and commas split the content: a no-break space doesn't.
+  assert.equal(readDelistedPage(head('<meta name="robots" content="noindex ">')).noindex, false)
+  // A comment ends at --!> too, so what follows it is real.
+  assert.equal(readDelistedPage(head(`<!-- x --!>${meta}`)).noindex, true)
+  assert.equal(readDelistedPage(head(`<!-- x --!${meta} -->`)).noindex, false)
+  // In a script, </script> inside an escaped <!--<script> run doesn't end the script, so the meta after it is script text.
+  assert.equal(readDelistedPage(head(`<script><!--<script></script>${meta}--></script>`)).noindex, false)
+  assert.equal(readDelistedPage(head(`<script><!-- x --></script>${meta}`)).noindex, true)
+  assert.equal(readDelistedPage(head(`<script>a<b</script>${meta}`)).noindex, true)
+  // Text that is a character reference ends the head even if it decodes to a space (fail safe).
+  assert.equal(readDelistedPage(head(`&#32;${meta}`)).noindex, false)
+})
+
+test('delisted mode: only a refresh that navigates at once to another page makes a redirect', () => {
+  assert.equal(parseRefresh('url=/about'), null) // no delay: not a refresh at all
+  assert.equal(parseRefresh('x; url=/about'), null)
+  assert.equal(parseRefresh('0x; url=/about'), null)
+  assert.deepEqual(parseRefresh('0; url=/about'), { delay: 0, url: '/about' })
+  assert.deepEqual(parseRefresh(' 0 , URL = "/about" '), { delay: 0, url: '/about' })
+  assert.deepEqual(parseRefresh("0;url='/a'b"), { delay: 0, url: '/a' })
+  assert.deepEqual(parseRefresh('0.5;/about'), { delay: 0, url: '/about' }) // the fraction is read and dropped
+  assert.deepEqual(parseRefresh('0'), { delay: 0, url: null })
+  assert.deepEqual(parseRefresh('5; url=/about'), { delay: 5, url: '/about' })
+  const files = new Set(['old/index.html', 'about/index.html'])
+  assert.equal(delistedRedirect({ delay: 0, url: '/about' }, 'old/index.html', files, 'https://x.com'), true)
+  assert.equal(delistedRedirect({ delay: 0, url: 'https://y.com/' }, 'old/index.html', files, 'https://x.com'), true)
+  assert.equal(delistedRedirect({ delay: 5, url: '/about' }, 'old/index.html', files, 'https://x.com'), false) // shows the page first
+  assert.equal(delistedRedirect({ delay: 0, url: null }, 'old/index.html', files, 'https://x.com'), false) // reloads itself
+  assert.equal(delistedRedirect({ delay: 0, url: '/old/' }, 'old/index.html', files, 'https://x.com'), false) // itself again
+  assert.equal(delistedRedirect({ delay: 0, url: 'https://x.com/old' }, 'old/index.html', files, 'https://x.com'), false)
+  assert.equal(delistedRedirect({ delay: 0, url: 'https://[' }, 'old/index.html', files, 'https://x.com'), false)
+  assert.equal(delistedRedirect(null, 'old/index.html', files, 'https://x.com'), false)
+  const notNoindex = (p) => `${p} is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page`
+  const pageWith = (title, content) => `<head><title>${title}</title><meta http-equiv="refresh" content="${content}"></head>`
+  const r = delistedSite({
+    'old/index.html': pageWith('Old', 'url=/about'),
+    'later/index.html': pageWith('Later', '30; url=/about'),
+    'self/index.html': pageWith('Self', '0'),
+    'gone/index.html': pageWith('Gone', '0; url=/about'),
+    // The first refresh that parses is the one a browser follows.
+    'twice/index.html': '<head><title>Twice</title><meta http-equiv="refresh" content="bad"><meta http-equiv="refresh" content="0; url=/about"></head>',
+  })
+  assert.deepEqual(r.problems, ['/later', '/old', '/self'].map(notNoindex))
+})
+
+test('delisted mode checks every page the release publishes: .htm and upper-case extensions too', () => {
+  const r = delistedSite({ 'legacy.htm': '<title>Legacy</title><p>old', 'Docs/Guide.HTML': '<title>Guide</title><p>x', 'notes.html.txt': 'not a page' })
+  assert.deepEqual(r.problems, ['/Docs/Guide.HTML', '/legacy.htm'].map((p) => `${p} is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page`))
+  assert.deepEqual(delistedSite({ 'legacy.htm': '<title>Legacy</title>', 'robots.txt': 'User-agent: *\nDisallow: /legacy\n' }).problems.filter((p) => p.includes('blocks')), ['/legacy.htm', '/legacy.htm/'].map((p) => blocks(p, 2, 'Disallow: /legacy')))
+  assert.match(delistedSite({ 'Sitemap.XML': '<urlset></urlset>' }).problems.join('\n'), /Sitemap\.XML is in the build, but the site is delisted/)
+  // Indexed mode keeps its .html filter: a .htm page is not one of its pages.
+  assert.equal(site({ 'legacy.htm': '<title>Legacy</title>' }).pages, site().pages)
+
+  // End to end: the CLI reads .htm and upper-case pages in delisted mode.
+  const dir = mkdtempSync(path.join(tmpdir(), 'seo-'))
+  try {
+    for (const [f, body] of Object.entries({ 'index.html': page({ title: 'Home', canonical: null, extra: noindexMeta }), 'legacy.htm': '<title>Legacy</title>', 'A/INDEX.HTM': '<title>A</title>', 'robots.txt': 'User-agent: *\nAllow: /\n' })) {
+      mkdirSync(path.dirname(path.join(dir, 'dist', f)), { recursive: true })
+      writeFileSync(path.join(dir, 'dist', f), body)
+    }
+    const r2 = spawnSync(process.execPath, [new URL('./seoCheck.mjs', import.meta.url).pathname], { cwd: dir, env: { PATH: process.env.PATH, SEARCH: 'delisted', DELISTED_SITE_URL: 'https://x.com' }, encoding: 'utf8' })
+    assert.equal(r2.status, 1)
+    assert.match(r2.stdout, /::error::\/A\/INDEX\.HTM is not noindex/)
+    assert.match(r2.stdout, /::error::\/legacy\.htm is not noindex/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('delisted mode: a byte order mark is not text, and a page named with # or ? still resolves its refresh', () => {
+  assert.equal(readDelistedPage('﻿<!doctype html><head><title>T</title><meta name="robots" content="noindex"></head>').noindex, true)
+  const files = new Set(['a#b/index.html', 'about/index.html'])
+  assert.equal(delistedRedirect({ delay: 0, url: '/a%23b' }, 'a#b/index.html', files, 'https://x.com'), false) // itself
+  assert.equal(delistedRedirect({ delay: 0, url: '/about' }, 'a#b/index.html', files, 'https://x.com'), true)
+})
+
+test('delisted mode: a page requested with a query string must be crawlable too', () => {
+  const problems = (robots) => delistedSite({ 'robots.txt': robots }).problems
+  const queried = (p, line, rule) => blocks(`${p}?…`, line, rule)
+  // `Disallow: /about?` blocks /about?ref=directory, which serves the same page.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?\n'), [queried('/about', 2, 'Disallow: /about?')])
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?$\n'), [queried('/about', 2, 'Disallow: /about?$')])
+  // `Disallow: /*?` blocks a query on every URL a page is served at; `Allow: /` is shorter, so it doesn't open them.
+  const all = ['/', ...URLS[404], ...URLS.about, '/index.html', '/index.html/', ...URLS.old]
+  assert.deepEqual(problems('User-agent: *\nDisallow: /*?\nAllow: /\n'), all.map((p) => queried(p, 2, 'Disallow: /*?')))
+  // An Allow at least as long that matches every query opens them; one anchored with $ opens only the empty query.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?\nAllow: /about?\n'), [])
+  assert.deepEqual(problems('User-agent: *\nDisallow: /*?\nAllow: /\nAllow: /*?\n'), [])
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?\nAllow: /about?$\n'), [queried('/about', 2, 'Disallow: /about?')])
+  // An Allow that matches only some queries doesn't open them all.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?\nAllow: /about?ref*\n'), [queried('/about', 2, 'Disallow: /about?')])
+  // Disallow: / beside Allow: / still passes, queries included.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow: /\n'), [])
+  assert.equal(ruleMatchesSomeQuery('/about?', '/about'), true)
+  assert.equal(ruleMatchesSomeQuery('/about?ref=directory', '/about'), true)
+  assert.equal(ruleMatchesSomeQuery('/*.pdf$', '/about'), true) // /about?x.pdf
+  assert.equal(ruleMatchesSomeQuery('/team?', '/about'), false)
+  assert.equal(ruleMatchesSomeQuery('/about$', '/about'), false)
+  assert.equal(ruleMatchesSomeQuery('/a*', '/about'), true)
+  assert.equal(ruleMatchesSomeQuery('/b*', '/about'), false)
+  assert.equal(ruleMatchesEveryQuery('/about', '/about'), true)
+  assert.equal(ruleMatchesEveryQuery('/about?', '/about'), true)
+  assert.equal(ruleMatchesEveryQuery('/about?$', '/about'), false)
+  assert.equal(ruleMatchesEveryQuery('/about?r', '/about'), false)
+})
+
+test('delisted mode: robots.txt is trimmed of ASCII whitespace only, so a non-breaking space stays in a rule', () => {
+  const problems = (robots) => delistedSite({ 'robots.txt': robots }).problems
+  assert.equal(asciiTrim(' \t/a  \r'), '/a ')
+  // Google keeps the trailing U+00A0 (and percent-encodes it), so this Allow opens nothing: every URL is blocked.
+  const all = ['/', ...URLS[404], ...URLS.about, '/index.html', '/index.html/', ...URLS.old]
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow: / \n'), all.map((p) => blocks(p, 2, 'Disallow: /')))
+  // A crawler that trims every space reads `Disallow: /about ` as `Disallow: /about`, and a key with a leading
+  // U+00A0 as Disallow.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about \n'), URLS.about.map((p) => blocks(p, 2, 'Disallow: /about ')))
+  assert.deepEqual(problems('User-agent: *\nAllow: /\n Disallow: /about\n'), URLS.about.map((p) => blocks(p, 3, ' Disallow: /about')))
+})
+
+test('delisted mode: SVG and MathML inside a template are foreign content, and no meta after them counts', () => {
+  const head = (inner) => `<!doctype html><html><head><title>T</title>${inner}</head><body><p>x</p></body></html>`
+  const meta = '<meta name="robots" content="noindex">'
+  const refresh = '<meta http-equiv="refresh" content="0; url=/about">'
+  // In SVG a CDATA section is text, so `</template>` and the meta inside it stay text inside the template.
+  for (const [what, tag] of [['noindex', meta], ['refresh', refresh]]) {
+    const page = readDelistedPage(head(`<template><svg><![CDATA[></template>${tag}]]></svg></template>`))
+    assert.equal(page.noindex, false, what)
+    assert.equal(page.refresh, null, what)
+    const math = readDelistedPage(head(`<template><math><![CDATA[></template>${tag}]]></math></template>`))
+    assert.equal(math.noindex, false, what)
+    assert.equal(math.refresh, null, what)
+    // HTML integration points (<foreignObject>) aren't modelled, so anything after a template's SVG fails safe.
+    const fo = readDelistedPage(head(`<template><svg><foreignObject><div></div><![CDATA[></template>${tag}]]></foreignObject></svg></template>`))
+    assert.equal(fo.noindex, false, what)
+    assert.equal(fo.refresh, null, what)
+    const after = readDelistedPage(head(`<template><svg></svg></template>${tag}`))
+    assert.equal(after.noindex, false, what)
+    assert.equal(after.refresh, null, what)
+  }
+  // A meta before the template's SVG still counts.
+  assert.equal(readDelistedPage(head(`${meta}<template><svg></svg></template>`)).noindex, true)
+  assert.deepEqual(readDelistedPage(head(`${refresh}<template><svg></svg></template>`)).refresh, { delay: 0, url: '/about' })
+  // So a page whose noindex or refresh sits after a template's SVG is checked and named.
+  const r = delistedSite({
+    'team/index.html': head(`<template><svg><![CDATA[></template>${meta}]]></svg></template>`).replace('<title>T</title>', '<title>Team</title>'),
+    'old/index.html': head(`<template><svg><![CDATA[></template>${refresh}]]></svg></template>`).replace('<title>T</title>', '<title>Old</title>'),
+  })
+  assert.deepEqual(r.problems, ['/old', '/team'].map((p) => `${p} is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page`))
+})
+
+test('delisted mode: a javascript: refresh is ignored, as browsers ignore it, so it makes no redirect', () => {
+  const head = (inner) => `<head><title>Old</title>${inner}</head>`
+  const meta = (content) => `<meta http-equiv="refresh" content="${content}">`
+  assert.equal(refreshActedOn({ delay: 0, url: 'javascript:location="/about"' }), false)
+  assert.equal(refreshActedOn({ delay: 0, url: ' JavaScript:void(0)' }), false)
+  assert.equal(refreshActedOn({ delay: 0, url: 'https://[' }), false)
+  assert.equal(refreshActedOn({ delay: 0, url: '/about' }), true)
+  assert.equal(refreshActedOn({ delay: 0, url: null }), true)
+  assert.equal(readDelistedPage(head(meta('0; url=javascript:location=%22/about%22'))).refresh, null)
+  // The refresh after an ignored one is the one a browser follows.
+  assert.deepEqual(readDelistedPage(head(meta('0; url=javascript:void(0)') + meta('0; url=/about'))).refresh, { delay: 0, url: '/about' })
+  assert.deepEqual(readDelistedPage(head(meta('0; url=https://[') + meta('0; url=/about'))).refresh, { delay: 0, url: '/about' })
+  // Only an http or https destination is a redirect.
+  const files = new Set(['old/index.html', 'about/index.html'])
+  for (const url of ['javascript:void(0)', 'data:text/html,hi', 'mailto:a@x.com', 'ftp://x.com/about']) {
+    assert.equal(delistedRedirect({ delay: 0, url }, 'old/index.html', files, 'https://x.com'), false, url)
+  }
+  assert.equal(delistedRedirect({ delay: 0, url: 'http://y.com/' }, 'old/index.html', files, 'https://x.com'), true)
+  // A page whose only refresh is javascript: is a page, and is named without its noindex.
+  const r = delistedSite({ 'old/index.html': head(meta('0; url=javascript:location=%22/about%22')) })
+  assert.deepEqual(r.problems, ['/old is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page'])
+})
+
+test('delisted mode: every built file is a page of its own, even when two share a URL path', () => {
+  const notNoindex = (p) => `${p} is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page`
+  // guide.html and guide.html/index.html are both /guide.html to pagePath, but each is served at a URL of its own.
+  const r = delistedSite({
+    'guide.html': page({ title: 'Guide', canonical: null }),
+    'guide.html/index.html': page({ title: 'Guide index', canonical: null, extra: noindexMeta }),
+  })
+  assert.deepEqual(r.problems, [notNoindex('/guide.html')])
+  assert.equal(r.pages, 5)
+  // Only the second marked noindex: the first is still named, by its own URL.
+  const r2 = delistedSite({
+    'guide.html': page({ title: 'Guide', canonical: null, extra: noindexMeta }),
+    'guide.html/index.html': page({ title: 'Guide index', canonical: null }),
+  })
+  assert.deepEqual(r2.problems, [notNoindex('/guide.html/index.html')])
+  // Only 404.html itself is the error page: a 404.html/index.html is a page and needs its noindex.
+  assert.deepEqual(delistedSite({ '404.html/index.html': page({ title: 'Not a 404', canonical: null }) }).problems, [notNoindex('/404.html/index.html')])
+})
+
+test('delisted mode: a refresh that reloads the page from any URL it is served at, or through a <base>, is no redirect', () => {
+  const files = new Set(['index.html', 'old/index.html', 'about/index.html', 'pages/old.html'])
+  // From /old, `index.html` is /index.html; from /old/index.html (also served) it is the page itself.
+  assert.equal(delistedRedirect({ delay: 0, url: 'index.html' }, 'old/index.html', files, 'https://x.com'), false)
+  assert.equal(delistedRedirect({ delay: 0, url: './' }, 'old/index.html', files, 'https://x.com'), false)
+  // A relative refresh that leaves the page from every served URL is still a redirect.
+  assert.equal(delistedRedirect({ delay: 0, url: '/about' }, 'old/index.html', files, 'https://x.com', ['/']), true)
+  assert.equal(delistedRedirect({ delay: 0, url: '../about' }, 'old/index.html', files, 'https://x.com'), true)
+  // A <base href> that points the refresh back at the page: from /pages/old.html, pages/old.html is
+  // /pages/pages/old.html, but against <base href="/"> it is the page itself.
+  assert.equal(delistedRedirect({ delay: 0, url: 'pages/old.html' }, 'pages/old.html', files, 'https://x.com'), true)
+  assert.equal(delistedRedirect({ delay: 0, url: 'pages/old.html' }, 'pages/old.html', files, 'https://x.com', ['/']), false)
+  assert.equal(delistedRedirect({ delay: 0, url: 'old.html' }, 'pages/old.html', files, 'https://x.com', ['/elsewhere/', '/pages/']), false)
+  assert.equal(delistedRedirect({ delay: 0, url: 'pages/old.html' }, 'pages/old.html', files, 'https://x.com', ['https://y.com/']), true) // another host
+  // http on the site's own host is the same site.
+  assert.equal(delistedRedirect({ delay: 0, url: 'http://x.com/old' }, 'old/index.html', files, 'https://x.com'), false)
+  // A base the browser can't parse falls back to the page's URL, which is tried anyway.
+  assert.equal(delistedRedirect({ delay: 0, url: '/about' }, 'old/index.html', files, 'https://x.com', ['https://[']), true)
+  // The reader records every <base href>, wherever it is.
+  assert.deepEqual(readDelistedPage('<head><base href="/x/"><template><base href="/y/"></template></head><body><svg><base href="/z/"></svg>').bases, ['/x/', '/y/', '/z/'])
+  // End to end: both pages are named without their noindex.
+  const notNoindex = (p) => `${p} is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page`
+  const r = delistedSite({
+    'old/index.html': '<head><title>Old</title><meta http-equiv="refresh" content="0; url=index.html"></head>',
+    'pages/moved.html': '<head><title>Moved</title><base href="/"><meta http-equiv="refresh" content="0; url=pages/moved.html"></head>',
+  })
+  assert.deepEqual(r.problems, ['/old', '/pages/moved.html'].map(notNoindex))
+})
+
+test('delisted mode: a page is crawlable in its percent-encoded form too', () => {
+  assert.equal(componentPath('/a+b/index.html'), '/a%2Bb/index.html')
+  assert.deepEqual(requestForms('/a+b'), [{ shown: '/a+b', url: '/a+b' }, { shown: '/a%2Bb', url: '/a%2Bb' }])
+  assert.deepEqual(requestForms('/about'), [{ shown: '/about', url: '/about' }])
+  assert.equal(decodedRulePath('/a%2Bb*$'), '/a+b*$')
+  assert.equal(decodedRulePath('/caf%C3%A9'), '/café')
+  const plus = { 'a+b/index.html': page({ title: 'A plus B', canonical: null, extra: noindexMeta }) }
+  const problems = (robots) => delistedSite({ 'robots.txt': robots, ...plus }).problems
+  const urls = ['/a+b', '/a+b/index.html', '/a+b/', '/a+b/index.html/']
+  const encoded = (p) => p.replace('+', '%2B')
+  // `Disallow: /a%2Bb` blocks the encoded URL a crawler may revisit, bare and with a query.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /a%2Bb\n'), urls.flatMap((p) => [blocks(p, 2, 'Disallow: /a%2Bb', 'decoded'), blocks(encoded(p), 2, 'Disallow: /a%2Bb')]))
+  assert.deepEqual(problems('User-agent: *\nDisallow: /a%2Bb?\n'), [blocks('/a+b?…', 2, 'Disallow: /a%2Bb?', 'decoded'), blocks('/a%2Bb?…', 2, 'Disallow: /a%2Bb?')])
+  // An Allow of the plain form doesn't reopen the encoded one.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /a%2Bb\nAllow: /a+b\n').length, urls.length * 2)
+  // A wildcard aimed at the escape: of the bare URLs, only the encoded forms match it (any query can, too).
+  assert.deepEqual(problems('User-agent: *\nDisallow: /*2B\n').filter((p) => !p.includes('?…')), urls.map((p) => blocks(encoded(p), 2, 'Disallow: /*2B')))
+  // The plain rule blocks both forms; an open robots.txt passes.
+  assert.equal(problems('User-agent: *\nDisallow: /a+b\n').length, urls.length)
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow: /\n'), [])
+  assert.deepEqual(problems('User-agent: *\nAllow: /\n'), [])
 })

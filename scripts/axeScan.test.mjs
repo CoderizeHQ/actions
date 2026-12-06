@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 
-import { judge, pagePaths, resolve, samplePages, scanLine, serve, sitemapPaths, SLUG_VALUES, templateKeys } from './axeScan.mjs'
+import { judge, pagePaths, resolve, samplePages, scanLine, serve, sitemapExpected, sitemapPaths, SLUG_VALUES, templateKeys } from './axeScan.mjs'
 
 const files = new Set(['index.html', 'about/index.html', '404.html', 'robots.txt', '_astro/a.DQ3k2zL8.css'])
 
@@ -113,6 +113,19 @@ test('min-pages and the sitemap check count every built page, not only the sampl
   const results = samplePages(site, 3).scan.map((page) => ({ page, scheme: 'light', status: 200, violations: [] }))
   assert.deepEqual(judge({ pages: site, results, expected: ['/events/e042', '/chapters/c003/events/c003-x002'], minPages: site.length }), [])
   assert.match(judge({ pages: site, results, expected: ['/events/e300'], minPages: 1 })[0], /lists \/events\/e300, but no page was built/)
+})
+
+test('a build with no sitemap (noindex or delisted) passes on its built pages; min-pages still counts them', async () => {
+  const built = ['index.html', 'about/index.html', '404.html', 'robots.txt']
+  const read = async (f) => (f === 'sitemap-0.xml' ? '<urlset><url><loc>https://x.com/gone</loc></url></urlset>' : '')
+  const expected = await sitemapExpected(built, read)
+  assert.deepEqual(expected, [])
+  const pages = pagePaths(built)
+  const results = pages.map((page) => ({ page, scheme: 'light', status: 200, violations: [] }))
+  assert.deepEqual(judge({ pages, results, expected, minPages: 1 }), [])
+  assert.match(judge({ pages, results, expected, minPages: 5 })[0], /found 3 pages; expected at least 5/)
+  // With a sitemap in the build, its URLs are still expected.
+  assert.deepEqual(await sitemapExpected([...built, 'sitemap-0.xml'], read), ['/gone'])
 })
 
 test('the local server answers like live, with the 404 page on a 404', async () => {

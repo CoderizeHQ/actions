@@ -133,6 +133,17 @@ export function sitemapPaths(xml) {
     })
 }
 
+/**
+ * Every page path the build's sitemaps list, which must all have a built page. A build with no sitemap*.xml (a noindex
+ * or delisted site, scripts/seoCheck.mjs) expects none, so only min-pages counts its pages.
+ * @param {string[]} files @param {(file: string) => Promise<string>} read
+ */
+export async function sitemapExpected(files, read) {
+  const expected = new Set()
+  for (const f of files.filter((x) => /(^|\/)sitemap[^/]*\.xml$/.test(x))) for (const p of sitemapPaths(await read(f))) expected.add(p)
+  return [...expected]
+}
+
 /** The problems that fail the job, from the scan's results. */
 export function judge({ pages, results, expected, minPages }) {
   const problems = []
@@ -168,10 +179,7 @@ async function main() {
   const perTemplate = Number(process.env.PAGES_PER_TEMPLATE || DEFAULT_PAGES_PER_TEMPLATE)
   const files = (await walkBuild(root)).map((f) => f.path)
   const pages = pagePaths(files)
-  const expected = new Set()
-  for (const f of files.filter((x) => /(^|\/)sitemap[^/]*\.xml$/.test(x))) {
-    for (const p of sitemapPaths(await readFile(path.join(root, f), 'utf8'))) expected.add(p)
-  }
+  const expected = await sitemapExpected(files, (f) => readFile(path.join(root, f), 'utf8'))
   const { scan, families } = samplePages(pages, perTemplate)
   const line = scanLine({ built: pages.length, scanned: scan.length, perTemplate })
   console.log(line)
@@ -202,7 +210,7 @@ async function main() {
     server.close()
   }
 
-  const problems = judge({ pages, results, expected: [...expected], minPages })
+  const problems = judge({ pages, results, expected, minPages })
   const verdict = problems.length ? `${problems.length} problems` : 'no violations'
   summary(`### axe\n\n${line}; ${SCHEMES.length} color schemes, WCAG 2.2 AA with target size: ${verdict}.`)
   if (families.length) {

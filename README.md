@@ -49,9 +49,9 @@ required workflow that isn't there blocks every PR it covers.
 
 | Workflow | Called by | Inputs | Caller grants | Trust it relies on |
 | --- | --- | --- | --- | --- |
-| `site-checks.yml` | the `sites` ruleset, every site PR | none (a ruleset workflow takes none) | (sets its own) | Calls `ci-site` and `axe`; skips itself on this repo's own PRs |
+| `site-checks.yml` | the `sites` ruleset, every site PR | none (a ruleset workflow takes none) | (sets its own) | Calls `ci-site` and `axe`; skips itself on this repo's own PRs. Passes the site repo's `SITE_SEARCH` variable (set only by platform's tofu) to `ci-site` as `search`, and its `SITE_URL` variable as `site-url` only when `SITE_SEARCH` is `delisted` |
 | `platform-checks.yml` | the `platform` ruleset, every platform PR | none | (sets its own) | Calls `ci-tofu` with platform's two read-only secrets, by name |
-| `ci-site.yml` | `site-checks.yml`; platform's `app-checks.yml` per package site | `build-dir` (`dist`), `package` (empty), `indexed` (`true`) | `contents: read`, `actions: read` | Required by the `sites` ruleset ("ci / ci-site"). Lockfile changes without package.json pass only for Renovate's App on `renovate/**` |
+| `ci-site.yml` | `site-checks.yml`; platform's `app-checks.yml` per package site | `build-dir` (`dist`), `package` (empty), `indexed` (`true`), `search` (empty; `delisted` is the SEO check's delisted mode), `site-url` (empty; the site's https origin, required in delisted mode and ignored in the others) | `contents: read`, `actions: read` | Required by the `sites` ruleset ("ci / ci-site"). Lockfile changes without package.json pass only for Renovate's App on `renovate/**` |
 | `ci-node.yml` | a Node repo's ci.yml (this repo's own `ci.yml`, by path) | `test-database` (`false`), `go-version-file` (empty) | `contents: read`, `actions: read` | None: no AWS, no secrets. `test-database` uses a CI-only Postgres with no password |
 | `axe.yml` | `site-checks.yml`; platform's `app-checks.yml` per package site | `build-dir` (`dist`), `package` (empty), `min-pages` (1), `pages-per-template` (3; 0 scans every page) | `contents: read`, `actions: read` | Required by the `sites` ruleset ("axe / axe"). No AWS, no secrets. Runs the PR's code |
 | `deploy-preview.yml` | site, push to main; a site's rebuild workflow (Content rebuilds); a site's refresh and release workflows (Data refreshes) | `site`, `build-dir` (`dist`), `package` (empty), `max-delete-share` (`0.25`), `rebuild-commit` (empty; the rebuild and refresh workflows only), `refresh-lockfile-sha256` (empty; a data refresh's store only), `account` (`live`; `government` for a government site) | `contents: read`, `actions: read`, `id-token: write` | `coderizehq-preview-deploy-<site>` trusts only this file at `v1`/`v1.*`, from the site repo's main, and (for a refresh site's release storing its refresh) its version tags; `notify` uses `coderizehq-notify-send` (Notifications) |
@@ -89,14 +89,68 @@ In this order, so nothing from the site runs before the checks on its committed 
 8. `pnpm install --frozen-lockfile`, then Prettier (only with a Prettier config in the repo), ESLint (only with an
    `eslint.config.*`), `pnpm test` (only with a test script) and `pnpm run build`; a missing config or script is
    a notice, not a failure, until the site template (Phase 4) adds them;
-9. `scripts/seoCheck.mjs` on the build: robots.txt present, not blocking every crawler, naming a sitemap in the
-   build; every sitemap URL https on the host robots.txt names, built, indexable and without a trailing slash; one
-   absolute https canonical per indexable page on that host, no trailing slash, not the home page's elsewhere; a
-   non-empty, unique `<title>` per page; no internal link with a trailing slash. With `indexed: false` (noindex
-   mode: only platform's `app-checks.yml` passes it, for a site whose record says `"indexed": false`, from the app
-   repo's `SITE_PACKAGES` variable, which a PR can't change), robots.txt must instead disallow every crawler from the
-   whole site and name no sitemap, the build has no `sitemap*.xml`, and pages need no canonical (one that is there is
-   still checked); titles and links are checked as usual.
+9. `scripts/seoCheck.mjs` on the build, in one of three modes. Indexed (the default): robots.txt present, not
+   blocking every crawler, naming a sitemap in the build; every sitemap URL https on the host robots.txt names,
+   built, indexable and without a trailing slash; one absolute https canonical per indexable page on that host, no
+   trailing slash, not the home page's elsewhere; a non-empty, unique `<title>` per page; no internal link with a
+   trailing slash. With `indexed: false` (noindex mode: only platform's `app-checks.yml` passes it, for a site whose
+   record says `"indexed": false`, from the app repo's `SITE_PACKAGES` variable, which a PR can't change),
+   robots.txt must instead disallow every crawler from the whole site and name no sitemap, the build has no
+   `sitemap*.xml`, and pages need no canonical (one that is there is still checked); titles and links are checked as
+   usual.
+
+   Delisted mode is for a public site leaving search (an indexed site being taken out). `site-checks.yml` passes
+   `search` from the site repo's `SITE_SEARCH` Actions variable, which only platform's tofu sets and a PR can't
+   change, and the check is delisted only when it is exactly `delisted` (unset or any other value is indexed, with a
+   warning for a value that isn't `delisted`). Only then does it also pass `site-url`, from the repo's `SITE_URL`
+   variable (the site's https origin, also set only by platform); the SEO check reads it as `DELISTED_SITE_URL` in
+   delisted mode alone, so indexed and noindex checks never see it. Delisted mode requires it: with no sitemap, it is
+   the only trusted source of the site's host. `search: delisted` with `indexed: false` fails: a site is one or the
+   other. In delisted mode:
+   - robots.txt must exist, name no sitemap, and let every crawler fetch every URL the live router answers from a
+     built page: the page's URL, the object's own key (`/about/index.html`), and each with a trailing slash, which the
+     router 301s (`/about/`), and each of those with a query string (`/about?ref=directory` serves the same page)
+     and with its segments percent-encoded (`/a%2Bb` serves `a+b/index.html`). Redirect and error pages count too. Crawlers don't agree on how to read robots.txt, so
+     `scripts/lib/robots.mjs` passes a URL only when no reading blocks it, and fails where readings differ. A rule run
+     is an unbroken run of `Allow`/`Disallow` lines; any other line ends it (a `User-agent`, a blank line, a
+     `Crawl-delay`, an unknown or misspelt key), a comment-only line doesn't. A `Disallow` that matches a URL blocks
+     it unless an `Allow` in the same run matches it too and is at least as long (the longest rule wins, an `Allow`
+     winning a tie), in every comparison crawlers make: the rule as written, as Google's matcher escapes it (never
+     decoding: `Allow: /%61bout` doesn't open `/about` for Google), or normalized as RFC 9309 says, against the path
+     as a browser sends it. In a rule, `*` matches any run of characters and a final `$` anchors the end of the path.
+     A `Disallow` that matches some query (`Disallow: /about?`, `Disallow: /*?`) blocks the page unless an `Allow` at
+     least as long opens every query. Keys and values are trimmed of ASCII whitespace only, as Google's parser does,
+     so a non-breaking space at the end of an `Allow` stays in it and the `Allow` opens nothing. A `Disallow`
+     holding a percent-encoding is also read decoded against the page's path (`Disallow: /a%2Bb` closes `/a+b` in
+     some form), and no `Allow` reopens that.
+     A `Disallow` only some crawlers read as one (Google's misspellings, a missing colon) stands alone, so no `Allow`
+     opens it; rules before the first `User-agent` count; Google's extra `Allow` for `/index.html` is not granted. So
+     `Disallow: /` beside `Allow: /` passes and `Disallow: /*` fails: crawlers have to reach each page to see its
+     noindex and drop it;
+   - the build has no `sitemap*.xml` (in any case);
+   - every page the release publishes (`.html` or `.htm`, in any case) except redirect and error pages has a robots
+     or googlebot `<meta>` element with noindex in its head, as a browser builds the page (the WHATWG tokenizer and
+     tree construction rules as far as the head goes): markup inside an attribute value, a comment, a script, a
+     `<template>` (`<template/>` too: HTML ignores the slash), a `<noscript>` or a tag cut off by the end of the page
+     doesn't count, and neither does one after the head has ended (`</head>`, `<body>`, or the first element or text
+     that doesn't belong in a head) or after any `<svg>` or `<math>`, one inside a template included (foreign content
+     tokenizes differently: a CDATA section there is text). The name must be exactly `robots` or `googlebot` (any case), and the content
+     holds `noindex` or `none` once character references are decoded. Each page without one is named. Every built
+     file is checked on its own, even when two share a URL path (`guide.html` and `guide.html/index.html`, each then
+     named by its own key), and only `404.html` and `500.html` themselves are error pages. A page is a
+     redirect only when the first meta refresh in its head that a browser acts on (HTML's refresh rules: one whose URL
+     doesn't parse or is `javascript:` is ignored) has delay 0 and an http or https URL that isn't the page itself,
+     resolved from every URL the page is served at and against every `<base href>` in it (`url=index.html` on
+     `old/index.html` reloads the page from `/old/index.html`, so it is a page);
+     `url=/about` with no delay is no refresh at all, and a delayed refresh shows the page, so both need noindex;
+   - a canonical is optional, and one that is there must be on the `site-url` host like any other; titles and links
+     (absolute links to the site's host included) are checked as usual.
+
+   Wherever the delisted reader can't be sure (an HTML named reference it doesn't know, a robots.txt form only some
+   crawlers accept), it fails the page rather than pass it.
+
+   Delisted mode reads pages with its own reader; indexed and noindex modes read them exactly as before. axe needs no
+   setting for any mode: with no sitemap it checks the built pages alone.
 
 ### ci-node
 
