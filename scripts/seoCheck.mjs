@@ -61,7 +61,7 @@ import { runIfMain, summary } from './lib/report.mjs'
 const ERROR_PAGES = new Set(['/404.html', '/500.html'])
 // The objects the live router answers errors with. Delisted mode exempts these files, not whatever else is served at
 // their paths (a 404.html/index.html is a page).
-const ERROR_FILES = new Set(['404.html', '500.html'])
+export const ERROR_FILES = new Set(['404.html', '500.html'])
 
 /** The three modes: indexed (the default), noindex (a sign-in app kept out of search), delisted (leaving search). */
 export const MODES = ['indexed', 'noindex', 'delisted']

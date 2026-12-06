@@ -320,7 +320,15 @@ still names the run's own commit, which the deploy role trusts as before.
      doesn't block every crawler and names a sitemap on the site's own host, and the sitemap answers. A site whose
      home page comes back with `X-Robots-Tag: noindex` is noindex on purpose (that header comes only from platform's
      `coderizehq-live-noindex` headers policy, which only a record with `"indexed": false` gets; a build can't set
-     it): its robots.txt must instead disallow every crawler and name no sitemap, and no sitemap is fetched;
+     it): its robots.txt must instead disallow every crawler and name no sitemap, and no sitemap is fetched. A
+     delisted site (platform's `delisted` exception; the site repo's `SITE_SEARCH` variable, which only platform's tofu
+     sets, is exactly `delisted`) gets the same header but must stay crawlable: robots.txt may block no URL a built
+     page is served at (read as ci-site's delisted mode reads it) and names no sitemap, every page the release
+     publishes is fetched from live (at its own object key, the home page at `/`, never following an HTTP redirect,
+     the first reads of `/` and robots.txt included: a page that answers a 3xx fails) and must answer 200 noindex (its
+     own `X-Robots-Tag`, for every crawler or for Googlebot, so `otherbot: noindex` doesn't count, or robots meta),
+     except redirect (meta refresh) and error pages as ci-site's delisted mode excepts them, and no sitemap is
+     fetched;
    - marks the deployment successful, or failed with the reason.
 3. `notify`: emails ops@coderize.dev when `publish` succeeded, or when `verify` or `publish` failed (a refusal
    included, with its reasons). Nothing is sent when there was nothing to publish, for a run on a ref release can

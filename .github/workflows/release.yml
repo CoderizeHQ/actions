@@ -260,6 +260,13 @@ jobs:
           DEPENDENCY_PRS: ${{ needs.verify.outputs.dependency-prs }}
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # The site repo's SITE_SEARCH variable (a called workflow reads its caller's variables), which only
+          # platform's tofu sets, as site-checks.yml reads it: exactly `delisted` (a site leaving search) makes the live
+          # checks want robots.txt open to every crawler and no sitemap, and read every published page from live at its
+          # own key (never following an HTTP redirect, the first reads of / and robots.txt included: a 3xx fails), each
+          # needing a 200 that is noindex by its own X-Robots-Tag (for every crawler or Googlebot) or robots meta,
+          # except meta-refresh redirect pages and the 404/500 error pages, as ci-site's delisted mode excepts them. Anything else, unset included, checks the site as before.
+          SITE_SEARCH: ${{ vars.SITE_SEARCH }}
         run: node actions/scripts/release.mjs publish
 
   # Emails ops@coderize.dev when a release publishes, and when it fails or is refused (email only, C955 a). Nothing is
