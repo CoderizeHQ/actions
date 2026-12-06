@@ -65,7 +65,11 @@ export function notClosedToEveryCrawler(text) {
 //   of its own, so no Allow opens what it closes. Rules before the first User-agent line count too. An Allow counts
 //   only with the key `allow` exactly and a colon.
 // - A Disallow that matches the URL blocks it unless an Allow in its run also matches and is at least as long (RFC 9309
-//   and Google: the longest rule wins, an allow winning a tie). That must hold in every comparison crawlers make
+//   and Google: the longest rule wins, an allow winning a tie). Only an Allow every crawler reads counts (overrides):
+//   its value must be a valid RFC 9309 path-pattern (section 2.2: a `/` and then no space or control character), so
+//   `Allow: *` opens nothing (and ends its run, as a line a parser can't read), and its line must end within the first
+//   500 KiB, the most of the file Google parses. A Disallow past that point still counts, since other crawlers read on.
+//   That must hold in every comparison crawlers make
 //   (READINGS): the rule as written, escaped as Google's matcher escapes it, or normalized as RFC 9309 says, against
 //   the URL path as a browser sends it (upper-case hex), or with lower-case hex for the readings that don't normalize.
 // - Google's extra Allow for /index.html (it also allows the folder, `/dir/`) is never granted, since other crawlers
@@ -73,7 +77,8 @@ export function notClosedToEveryCrawler(text) {
 // - Keys and values are trimmed of ASCII whitespace only, as Google's parser does, so a non-breaking space at the end
 //   of an Allow stays in it (and the Allow then opens nothing). A Disallow is also tried with Unicode spaces trimmed.
 // - Each page is checked bare and with a query string (`/about?ref=directory`, the same page): `Disallow: /about?`
-//   blocks it unless an Allow at least as long opens every query.
+//   blocks it unless an Allow at least as long opens every query the Disallow closes (allowCoversQueries), so an
+//   identical `Disallow:` and `Allow: /about?ref=directory$` pass.
 // - Each page is checked in each form a link can carry (requestForms): as a browser sends it (`/a+b`) and with every
 //   segment percent-encoded (`/a%2Bb`), which the live router serves from the same object. A Disallow holding a
 //   percent-encoding is also read decoded against the page's path (`Disallow: /a%2Bb` closes /a+b in some form), and
@@ -224,6 +229,40 @@ export function ruleMatchesSomeQuery(rule, urlPath) {
  */
 export const ruleMatchesEveryQuery = (rule, urlPath) => !rule.endsWith('$') && ruleMatches(rule, `${urlPath}?`)
 
+/**
+ * Whether an Allow (a crawler's form of it) matches every URL made of `urlPath` and a query that a Disallow (in the
+ * same form) matches, so it reopens all the queries that Disallow closes, and maybe more. Every URL the Disallow matches
+ * starts with its literal part (up to its first `*`) and with `urlPath?`, so with the longer of the two: an Allow with
+ * no `$` that matches that witness matches all of them. A Disallow with no `*` and a `$` matches one URL only, so the
+ * Allow need only match that one. An identical Allow matches the same URLs. Anything else (an Allow covering the
+ * Disallow's queries only together with another Allow) isn't counted, so the page fails rather than passes.
+ * @param {string} allow @param {string} disallow @param {string} urlPath
+ */
+export function allowCoversQueries(allow, disallow, urlPath) {
+  if (allow === disallow) return true
+  const url = `${urlPath}?`
+  const anchored = disallow.endsWith('$')
+  const body = anchored ? disallow.slice(0, -1) : disallow
+  const star = body.indexOf('*')
+  if (star < 0 && anchored) return ruleMatches(allow, body)
+  const literal = star < 0 ? body : body.slice(0, star)
+  return !allow.endsWith('$') && ruleMatches(allow, literal.length > url.length ? literal : url)
+}
+
+// Google parses only the first 500 KiB of a robots.txt and ignores the rest.
+export const GOOGLE_ROBOTS_LIMIT = 500 * 1024
+
+/**
+ * Whether a rule from delistedRobots is an Allow every crawler reads, so it may reopen what a Disallow in its run
+ * closes: a valid RFC 9309 path-pattern (a `/`, then no space, control character or DEL) on a line that ends within
+ * Google's 500 KiB. `Allow: *` and `Allow: about` are no path-pattern, and a strict parser drops them.
+ * @param {{ field: string, value: string, end: number }} rule
+ */
+export const overrides = (rule) => rule.field === 'allow' && PATH_PATTERN.test(rule.value) && rule.end <= GOOGLE_ROBOTS_LIMIT
+
+// RFC 9309's path-pattern: a `/`, then anything but a space, a control character or DEL (`#` starts a comment).
+const PATH_PATTERN = /^\/[^\x00-\x20\x7f]*$/
+
 const compiled = new Map()
 
 /**
@@ -248,10 +287,11 @@ export function ruleMatches(rule, urlPath) {
 
 /**
  * robots.txt read for delisted mode: its sitemaps (any line whose key a crawler reads as Sitemap), and its rule runs
- * (above), each a list of { field: 'allow' | 'disallow', value, line, raw }. A Disallow only some crawlers read as one
- * is a run by itself.
+ * (above), each a list of { field: 'allow' | 'disallow', value, line, raw, end }. `end` is the UTF-8 byte offset in the
+ * file where the rule's line ends (byte order mark included), for Google's 500 KiB limit. A Disallow only some crawlers
+ * read as one is a run by itself.
  * @param {string} text
- * @returns {{ sitemaps: string[], runs: { field: string, value: string, line: number, raw: string }[][] }}
+ * @returns {{ sitemaps: string[], runs: { field: string, value: string, line: number, raw: string, end: number }[][] }}
  */
 export function delistedRobots(text) {
   const sitemaps = []
@@ -260,11 +300,16 @@ export function delistedRobots(text) {
   const end = () => {
     run = null
   }
-  text
-    .replace(/^﻿/, '')
-    .split(/\r\n|\r|\n/)
+  const bom = text.startsWith('\uFEFF')
+  // The line breaks are kept (odd indices) so each line's byte offset can be counted.
+  const parts = (bom ? text.slice(1) : text).split(/(\r\n|\r|\n)/)
+  let offset = bom ? 3 : 0
+  parts
+    .filter((_, k) => k % 2 === 0)
     .forEach((raw, n) => {
       const line = n + 1
+      const lineEnd = offset + Buffer.byteLength(raw, 'utf8')
+      offset = lineEnd + (parts[2 * n + 1]?.length ?? 0)
       const comment = raw.indexOf('#')
       const content = asciiTrim(comment >= 0 ? raw.slice(0, comment) : raw)
       if (!content) {
@@ -284,15 +329,18 @@ export function delistedRobots(text) {
         value = words[1]
       }
       if (SITEMAP_KEYS.some((k) => key.startsWith(k))) sitemaps.push(value)
+      // An Allow with a value that is no path-pattern (`Allow: *`) is a line a strict parser can't read, and an older
+      // one ends its group there, so it ends the run: no Allow after it reopens what a Disallow before it closed.
+      if (colon >= 0 && key === 'allow' && value !== '' && !PATH_PATTERN.test(value)) return end()
       if (colon >= 0 && (key === 'allow' || key === 'disallow')) {
         run ??= []
         if (!run.length) runs.push(run)
-        run.push({ field: key, value, line, raw: `${key === 'allow' ? 'Allow' : 'Disallow'}: ${value}` })
+        run.push({ field: key, value, line, raw: `${key === 'allow' ? 'Allow' : 'Disallow'}: ${value}`, end: lineEnd })
         return
       }
       end()
       // A key with Unicode spaces around it (`\u00a0Disallow`) is a Disallow to a parser that trims them all.
-      if (LOOSE_DISALLOW.some((k) => key.trim().startsWith(k))) runs.push([{ field: 'disallow', value, line, raw: content }])
+      if (LOOSE_DISALLOW.some((k) => key.trim().startsWith(k))) runs.push([{ field: 'disallow', value, line, raw: content, end: lineEnd }])
     })
   return { sitemaps, runs }
 }
@@ -300,10 +348,10 @@ export function delistedRobots(text) {
 /**
  * The first rule in robots.txt that blocks some crawler from each URL path (none: every crawler may fetch it), read as
  * above. Each path is checked bare and with a query string (`/about?…`): a Disallow that matches some query blocks
- * the path unless an Allow at least as long opens every query (ruleMatchesSomeQuery, ruleMatchesEveryQuery). A
+ * the path unless an Allow at least as long opens every query it closes (ruleMatchesSomeQuery, allowCoversQueries). A
  * Disallow whose value starts with neither `/` nor `*` is also tried with a `/` in front, as a crawler may read it,
- * and one with Unicode spaces at an end is also tried without them; an Allow is taken only as written. Empty rules
- * match nothing. Each path is checked in every request form (requestForms), and a block names the form it hit.
+ * and one with Unicode spaces at an end is also tried without them; an Allow is taken only as written, and only when
+ * every crawler reads it (overrides). Empty rules match nothing. Each path is checked in every request form (requestForms), and a block names the form it hit.
  * @param {string} text @param {string[]} urlPaths the URL paths to check, unencoded (`/café`)
  * @returns {{ path: string, line: number, rule: string, reading: string }[]}
  */
@@ -332,11 +380,11 @@ function firstBlock(runs, urlPath, sent) {
       const values = [...new Set([d.value, d.value.trim()])].filter((v) => v !== '').flatMap((v) => (/^[/*]/.test(v) ? [v] : [v, `/${v}`]))
       for (const [reading, rule, url] of READINGS) {
         const u = url(sent)
-        const allows = run.filter((a) => a.field === 'allow' && a.value !== '').map((a) => rule(a.value))
+        const allows = run.filter(overrides).map((a) => rule(a.value))
         for (const v of values) {
           const dv = rule(v)
           if (ruleMatches(dv, u) && !allows.some((a) => a.length >= dv.length && ruleMatches(a, u))) return { line: d.line, rule: d.raw, reading, query: false }
-          if (ruleMatchesSomeQuery(dv, u) && !allows.some((a) => a.length >= dv.length && ruleMatchesEveryQuery(a, u))) return { line: d.line, rule: d.raw, reading, query: true }
+          if (ruleMatchesSomeQuery(dv, u) && !allows.some((a) => a.length >= dv.length && allowCoversQueries(a, dv, u))) return { line: d.line, rule: d.raw, reading, query: true }
         }
       }
       for (const v of values.filter((x) => /%[0-9A-Fa-f]{2}/.test(x))) {

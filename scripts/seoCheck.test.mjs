@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-import { asciiTrim, componentPath, crawlPath, decodedRulePath, googleRulePath, normalizeRobotsPath, requestForms, robotsGroups, ruleMatches, ruleMatchesEveryQuery, ruleMatchesSomeQuery } from './lib/robots.mjs'
+import { allowCoversQueries, asciiTrim, componentPath, crawlPath, decodedRulePath, delistedRobots, GOOGLE_ROBOTS_LIMIT, googleRulePath, normalizeRobotsPath, overrides, requestForms, robotsGroups, ruleMatches, ruleMatchesEveryQuery, ruleMatchesSomeQuery } from './lib/robots.mjs'
 import { checkBuild, decodeReferences, delistedRedirect, htmlTokens, modeFrom, parsePage, parseRefresh, parseRobots, parseSitemap, readDelistedPage, refreshActedOn, servedUrls, siteUrlFor } from './seoCheck.mjs'
 
 const page = ({ title = 'Home', canonical = 'https://x.com/', links = [], extra = '' } = {}) =>
@@ -388,7 +388,7 @@ test('a noindex directive counts only from a real robots or googlebot meta eleme
   assert.deepEqual(p.links, ['/a'])
 })
 
-test('delisted mode: inert markup and a meta outside the head are not the page\'s', () => {
+test('delisted mode: inert markup is not the page\'s, and an active noindex meta counts in the head or the body', () => {
   const meta = '<meta name="robots" content="noindex">'
   const refresh = '<meta http-equiv="refresh" content="0; url=/about">'
   const head = (inner, body = '') => `<!doctype html><html><head><title>T</title>${inner}</head><body>${body}</body></html>`
@@ -396,14 +396,44 @@ test('delisted mode: inert markup and a meta outside the head are not the page\'
     ['inside a template', head(`<template>${meta}</template>`)],
     ['inside a nested template', head(`<template><template></template>${meta}</template>`)],
     ['inside noscript', head(`<noscript>${meta}</noscript>`)],
+    ['inside a body template', head('', `<template>${meta}</template>`)],
+    ['inside a body noscript', head('', `<noscript>${meta}</noscript>`)],
+    ['inside a textarea', head('', `<textarea>${meta}</textarea>`)],
+    ['inside a select', head('', `<select>${meta}</select>`)],
+    ['after a select', head('', `<select></select>${meta}`)],
+    ['in the body of a frameset page', head('', meta).replace('</body>', '</body><frameset></frameset>')],
+    ['in the body before a frameset', `<head><title>T</title></head><body>${meta}<frameset></frameset>`],
+    ['inside an SVG <foreignObject>', head('', `<svg><foreignObject><div>${meta}</div></foreignObject></svg>`)],
+    ['after an SVG <foreignObject> with markup', head('', `<svg><foreignObject><div></div></foreignObject></svg>${meta}`)],
+    ['inside a MathML text integration point', head('', `<math><mi><b>${meta}</b></mi></math>`)],
+    // `</p>` breaks out of SVG, so the <style> after it is HTML raw text, which the reader doesn't model.
+    ['after </p> in an svg', head('', `<svg></p><style>${meta}</style></svg>`)],
+    // `</div>` closes the div the svg sits in, and the svg with it.
+    ['after an end tag that closes foreign content another way', head('', `<div><svg></div><style>${meta}</style>`)],
+  ]) {
+    assert.equal(readDelistedPage(html).noindex, false, why)
+  }
+  // An active meta counts wherever a browser puts it: in the body, after </head>, or breaking out of an <svg>.
+  for (const [why, html] of [
     ['in the body', head('', meta)],
     ['after </head>', head('').replace('<body>', `${meta}<body>`)],
     ['after an element that ends the head', head(`<div></div>${meta}`)],
     ['after text that ends the head', head(`hello ${meta}`)],
-    ['inside an svg', head('', `<svg>${meta}</svg>`)],
+    ['breaking out of an svg', head('', `<svg>${meta}</svg>`)],
+    ['after a closed svg', head('', `<svg><g><path d="M0 0"></g></svg>${meta}`)],
+    ['after an svg <title> holding text only', head('', `<svg><title>Icon</title></svg>${meta}`)],
+    ['after a closed math', head('', `<math><mi>x</mi></math>${meta}`)],
+    ['inside a table', head('', `<table><tr><td>x</td></tr>${meta}</table>`)],
+    ['after the body and html end tags', `${head('')}${meta}`],
   ]) {
-    assert.equal(readDelistedPage(html).noindex, false, why)
+    assert.equal(readDelistedPage(html).noindex, true, why)
   }
+  // A refresh still counts only in the head.
+  assert.equal(readDelistedPage(head('', refresh)).refresh, null)
+  assert.equal(readDelistedPage(head(`<div></div>${refresh}`)).refresh, null)
+  // End to end: a page whose only noindex is in its body passes; one whose body meta is inert is named.
+  assert.deepEqual(delistedSite({ 'team/index.html': head('', `<p>Team</p>${meta}`).replace('<title>T</title>', '<title>Team</title>') }).problems, [])
+  assert.deepEqual(delistedSite({ 'team/index.html': head('', `<template>${meta}</template>`).replace('<title>T</title>', '<title>Team</title>') }).problems, ['/team is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page'])
   // A template's meta refresh doesn't make the page a redirect, so the page is checked, and named without its noindex.
   assert.equal(readDelistedPage(head(`<template>${refresh}</template>`)).refresh, null)
   assert.deepEqual(readDelistedPage(head(refresh)).refresh, { delay: 0, url: '/about' })
@@ -488,8 +518,10 @@ test('delisted mode reads a page with HTML parsing rules: a template slash, a ta
   assert.equal(readDelistedPage(head(`<script><!--<script></script>${meta}--></script>`)).noindex, false)
   assert.equal(readDelistedPage(head(`<script><!-- x --></script>${meta}`)).noindex, true)
   assert.equal(readDelistedPage(head(`<script>a<b</script>${meta}`)).noindex, true)
-  // Text that is a character reference ends the head even if it decodes to a space (fail safe).
-  assert.equal(readDelistedPage(head(`&#32;${meta}`)).noindex, false)
+  // Text that is a character reference ends the head even if it decodes to a space (fail safe): a refresh after it
+  // isn't read, and the meta after it counts as the body's.
+  assert.equal(readDelistedPage(head(`&#32;<meta http-equiv="refresh" content="0; url=/about">`)).refresh, null)
+  assert.equal(readDelistedPage(head(`&#32;${meta}`)).noindex, true)
 })
 
 test('delisted mode: only a refresh that navigates at once to another page makes a redirect', () => {
@@ -502,6 +534,14 @@ test('delisted mode: only a refresh that navigates at once to another page makes
   assert.deepEqual(parseRefresh('0.5;/about'), { delay: 0, url: '/about' }) // the fraction is read and dropped
   assert.deepEqual(parseRefresh('0'), { delay: 0, url: null })
   assert.deepEqual(parseRefresh('5; url=/about'), { delay: 5, url: '/about' })
+  // A `u` that doesn't go on to `url =` is part of the URL: everything from it on is the destination, quotes and all.
+  assert.deepEqual(parseRefresh('0; url.html'), { delay: 0, url: 'url.html' })
+  assert.deepEqual(parseRefresh('0; URL .html'), { delay: 0, url: 'URL .html' })
+  assert.deepEqual(parseRefresh('0; up.html'), { delay: 0, url: 'up.html' })
+  assert.deepEqual(parseRefresh("0; u'x'"), { delay: 0, url: "u'x'" })
+  assert.deepEqual(parseRefresh("0; 'url.html'"), { delay: 0, url: 'url.html' })
+  // So /url.html refreshing to url.html reloads itself: it is a page, not a redirect, and needs its noindex.
+  assert.equal(delistedRedirect(parseRefresh('0; url.html'), 'url.html', new Set(['url.html']), 'https://x.com'), false)
   const files = new Set(['old/index.html', 'about/index.html'])
   assert.equal(delistedRedirect({ delay: 0, url: '/about' }, 'old/index.html', files, 'https://x.com'), true)
   assert.equal(delistedRedirect({ delay: 0, url: 'https://y.com/' }, 'old/index.html', files, 'https://x.com'), true)
@@ -522,6 +562,7 @@ test('delisted mode: only a refresh that navigates at once to another page makes
     'twice/index.html': '<head><title>Twice</title><meta http-equiv="refresh" content="bad"><meta http-equiv="refresh" content="0; url=/about"></head>',
   })
   assert.deepEqual(r.problems, ['/later', '/old', '/self'].map(notNoindex))
+  assert.deepEqual(delistedSite({ 'url.html': pageWith('Url', '0; url.html') }).problems, [notNoindex('/url.html')])
 })
 
 test('delisted mode checks every page the release publishes: .htm and upper-case extensions too', () => {
@@ -583,6 +624,52 @@ test('delisted mode: a page requested with a query string must be crawlable too'
   assert.equal(ruleMatchesEveryQuery('/about?', '/about'), true)
   assert.equal(ruleMatchesEveryQuery('/about?$', '/about'), false)
   assert.equal(ruleMatchesEveryQuery('/about?r', '/about'), false)
+  // An Allow need only cover the queries the Disallow closes: an identical pair passes, anchored or not.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref=directory$\nAllow: /about?ref=directory$\n'), [])
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref=directory\nAllow: /about?ref=directory\n'), [])
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref*\nAllow: /about?ref*\n'), [])
+  // One that is longer and still covers them passes; one that misses the Disallow's one URL doesn't.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref$\nAllow: /about?re*$\n'), [])
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref$\nAllow: /about?ref=$\n'), [queried('/about', 2, 'Disallow: /about?ref$')])
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref\nAllow: /about?refs\n'), [queried('/about', 2, 'Disallow: /about?ref')])
+  assert.equal(allowCoversQueries('/about?ref=directory$', '/about?ref=directory$', '/about'), true)
+  assert.equal(allowCoversQueries('/about?r', '/about?ref*x', '/about'), true) // every URL it closes starts /about?r
+  assert.equal(allowCoversQueries('/about?ref*', '/about?', '/about'), false)
+  assert.equal(allowCoversQueries('/about?$', '/about?', '/about'), false)
+  assert.equal(allowCoversQueries('/abou', '/a*', '/about'), true)
+})
+
+test('delisted mode: only an Allow every crawler reads reopens what a Disallow closes', () => {
+  const problems = (robots) => delistedSite({ 'robots.txt': robots }).problems
+  const all = ['/', ...URLS[404], ...URLS.about, '/index.html', '/index.html/', ...URLS.old]
+  // `Allow: *` isn't an RFC 9309 path-pattern (it must start with /), so a strict crawler drops it and stays blocked.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow: *\n'), all.map((p) => blocks(p, 2, 'Disallow: /')))
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about\nAllow: *about\n'), URLS.about.map((p) => blocks(p, 2, 'Disallow: /about')))
+  // A parser that can't read `Allow: *` may end its group there, so a valid Allow after it doesn't count either;
+  // an empty `Allow:` is valid and ends nothing.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow: *\nAllow: /\n'), all.map((p) => blocks(p, 2, 'Disallow: /')))
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow:\nAllow: /\n'), [])
+  assert.deepEqual(delistedRobots('User-agent: *\nDisallow: /\nAllow: *\nAllow: /\n').runs.map((r) => r.map((x) => x.raw)), [['Disallow: /'], ['Allow: /']])
+  assert.equal(overrides({ field: 'allow', value: '/', end: 0 }), true)
+  assert.equal(overrides({ field: 'allow', value: '/*', end: 0 }), true)
+  assert.equal(overrides({ field: 'allow', value: '/café', end: 0 }), true)
+  for (const value of ['*', '', 'about', '/a b', '/a\tb', '/a\x7f']) assert.equal(overrides({ field: 'allow', value, end: 0 }), false, JSON.stringify(value))
+  assert.equal(overrides({ field: 'disallow', value: '/', end: 0 }), false)
+  // Google reads only the first 500 KiB: an Allow whose line ends past it opens nothing, one ending on it still counts.
+  const head = 'User-agent: *\nDisallow: /\n'
+  const tail = '\nAllow: /'
+  const pad = (bytes) => `#${'x'.repeat(bytes - 1)}`
+  const fits = head + pad(GOOGLE_ROBOTS_LIMIT - head.length - tail.length) + tail
+  assert.equal(Buffer.byteLength(fits), GOOGLE_ROBOTS_LIMIT)
+  assert.deepEqual(problems(fits), [])
+  const over = head + pad(GOOGLE_ROBOTS_LIMIT - head.length - tail.length + 1) + tail
+  assert.deepEqual(problems(over), all.map((p) => blocks(p, 2, 'Disallow: /')))
+  // Bytes count, not characters, and a byte order mark counts too.
+  assert.deepEqual(problems(head + `#${'é'.repeat(Math.ceil((GOOGLE_ROBOTS_LIMIT - head.length - tail.length) / 2))}` + tail), all.map((p) => blocks(p, 2, 'Disallow: /')))
+  assert.deepEqual(problems(`\uFEFF${fits}`), all.map((p) => blocks(p, 2, 'Disallow: /')))
+  assert.equal(delistedRobots('\uFEFFUser-agent: *\r\nDisallow: /\r\nAllow: /').runs[0][1].end, 3 + 'User-agent: *\r\nDisallow: /\r\n'.length + 'Allow: /'.length)
+  // A Disallow past the limit still counts: other crawlers read on.
+  assert.deepEqual(problems(`User-agent: *\n${pad(GOOGLE_ROBOTS_LIMIT)}\nDisallow: /about\n`), URLS.about.map((p) => blocks(p, 3, 'Disallow: /about')))
 })
 
 test('delisted mode: robots.txt is trimmed of ASCII whitespace only, so a non-breaking space stays in a rule', () => {
@@ -597,7 +684,7 @@ test('delisted mode: robots.txt is trimmed of ASCII whitespace only, so a non-br
   assert.deepEqual(problems('User-agent: *\nAllow: /\n Disallow: /about\n'), URLS.about.map((p) => blocks(p, 3, ' Disallow: /about')))
 })
 
-test('delisted mode: SVG and MathML inside a template are foreign content, and no meta after them counts', () => {
+test('delisted mode: SVG and MathML inside a template are foreign content, and a meta after them counts only once they close', () => {
   const head = (inner) => `<!doctype html><html><head><title>T</title>${inner}</head><body><p>x</p></body></html>`
   const meta = '<meta name="robots" content="noindex">'
   const refresh = '<meta http-equiv="refresh" content="0; url=/about">'
@@ -613,10 +700,18 @@ test('delisted mode: SVG and MathML inside a template are foreign content, and n
     const fo = readDelistedPage(head(`<template><svg><foreignObject><div></div><![CDATA[></template>${tag}]]></foreignObject></svg></template>`))
     assert.equal(fo.noindex, false, what)
     assert.equal(fo.refresh, null, what)
-    const after = readDelistedPage(head(`<template><svg></svg></template>${tag}`))
-    assert.equal(after.noindex, false, what)
-    assert.equal(after.refresh, null, what)
+    // A template's `</template>` while its SVG is still open closes both, which the reader doesn't model: it fails safe.
+    const unclosed = readDelistedPage(head(`<template><svg></template>${tag}`))
+    assert.equal(unclosed.noindex, false, what)
+    assert.equal(unclosed.refresh, null, what)
   }
+  // After a closed `<template><svg></svg></template>` the head is still open and the reader knows where it is, so a
+  // head meta there counts, noindex and refresh alike; so does one after a template's closed MathML or SVG title.
+  assert.equal(readDelistedPage(head(`<template><svg></svg></template>${meta}`)).noindex, true)
+  assert.deepEqual(readDelistedPage(head(`<template><svg></svg></template>${refresh}`)).refresh, { delay: 0, url: '/about' })
+  assert.equal(readDelistedPage(head(`<template><math><mi>x</mi></math></template>${meta}`)).noindex, true)
+  assert.equal(readDelistedPage(head(`<template><svg><title>Icon</title><path d="M0 0"/></svg></template>${meta}`)).noindex, true)
+  assert.deepEqual(delistedSite({ 'team/index.html': head(`<template><svg></svg></template>${meta}`).replace('<title>T</title>', '<title>Team</title>') }).problems, [])
   // A meta before the template's SVG still counts.
   assert.equal(readDelistedPage(head(`${meta}<template><svg></svg></template>`)).noindex, true)
   assert.deepEqual(readDelistedPage(head(`${refresh}<template><svg></svg></template>`)).refresh, { delay: 0, url: '/about' })

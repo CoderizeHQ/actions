@@ -29,10 +29,11 @@
 //   a built /café page, fails.
 // - the build has no sitemap*.xml, in any case;
 // - every page the release publishes (lib/build.mjs isPage: .html or .htm, any case) except redirect and error pages
-//   has a robots or googlebot meta element with noindex in its head, as a browser builds the page (readDelistedPage,
-//   after the WHATWG tokenizer and tree construction rules): not inside an attribute value, a comment, a script, a
-//   <template> (`<template/>` included) or a <noscript>, not a tag cut off by the end of the page, not after the head
-//   has ended, and not after any <svg> or <math> (one inside a template included); each page without one is named.
+//   has an active robots or googlebot meta element with noindex, in its head or body, as a browser builds the page
+//   (readDelistedPage, after the WHATWG tokenizer and tree construction rules): not inside an attribute value, a
+//   comment, a script, a <template> (`<template/>` included) or a <noscript>, not a tag cut off by the end of the page,
+//   not after markup the reader doesn't model (an SVG <foreignObject>, an end tag that closes foreign content another
+//   way, a <select>), and not in the body of a page with a <frameset>; each page without one is named.
 //   Every built file is checked on its own, even when two share a URL path (guide.html, guide.html/index.html), and
 //   only 404.html and 500.html themselves are error pages.
 //   A page is a redirect only when its head's first meta refresh a browser acts on navigates at once to another http
@@ -386,6 +387,10 @@ const HEAD_ELEMENTS = new Set(['html', 'head', 'base', 'basefont', 'bgsound', 'l
 // HTML start tags that break out of SVG or MathML content (tree construction, "in foreign content").
 const BREAKOUT = new Set('b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li listing menu meta nobr ol p pre ruby s small span strong strike sub sup table tt u ul var'.split(' '))
 
+// SVG and MathML elements whose content follows HTML rules again (HTML and MathML text integration points), by
+// lower-case name whatever their namespace, so a MathML <title> counts too (more of them only fails more pages).
+const INTEGRATION_POINTS = new Set(['foreignobject', 'desc', 'title', 'annotation-xml', 'mi', 'mo', 'mn', 'ms', 'mtext'])
+
 const ASCII_SPACE = /[\t\n\f\r ]/
 
 /**
@@ -412,14 +417,17 @@ export function parseRefresh(content) {
     skip()
   }
   if (i >= n) return { delay, url: null }
-  // "skip URL": an optional `url =`, matched letter by letter; a miss jumps to "skip quotes" where it stands.
-  urlPrefix: {
+  // "skip URL": an optional `url =`, matched letter by letter. A miss on the `u` goes on to "skip quotes" where it
+  // stands; a miss after it jumps straight to "parse" with everything from the `u` on, quotes and all, so
+  // `0; url.html` refreshes to url.html, not .html.
+  const start = i
+  if ((content[i] ?? '').toLowerCase() === 'u') {
     for (const letter of 'url') {
-      if ((content[i] ?? '').toLowerCase() !== letter) break urlPrefix
+      if ((content[i] ?? '').toLowerCase() !== letter) return { delay, url: content.slice(start) }
       i++
     }
     skip()
-    if (content[i] !== '=') break urlPrefix
+    if (content[i] !== '=') return { delay, url: content.slice(start) }
     i++
     skip()
   }
@@ -447,13 +455,14 @@ export function refreshActedOn(refresh) {
 
 /**
  * The SEO-relevant parts of one page in delisted mode, read from the elements a browser would really build
- * (htmlTokens). `noindex` and `refresh` come only from meta elements in the page's head: before `</head>`, `<body>`,
- * or the first element or text that ends the head, and never inside a <template> (inert, even written `<template/>`:
- * HTML ignores the slash), a <noscript> or another raw-text element, and never after an <svg> or <math> start tag (in a
- * template too: see foreignSeen). A meta after `</head>` that a browser would still
- * move into the head isn't counted (it fails safe). `noindex`: a meta whose name is exactly robots or googlebot
+ * (htmlTokens). `noindex` and `refresh` come only from active meta elements: never inside a <template> (inert, even
+ * written `<template/>`: HTML ignores the slash), a <noscript> or another raw-text element, and never after markup the
+ * reader doesn't model (see unsure). SVG and MathML are followed element by element, so a meta after a closed
+ * `<template><svg></svg></template>`, or one that breaks out of an <svg>, counts. `noindex`: a meta anywhere in the
+ * page, head or body (a body one only on a page with no <frameset>), whose name is exactly robots or googlebot
  * (any case, no spaces) and whose content has a `noindex` or `none` token (split on commas and ASCII spaces).
- * `refresh`: the first refresh meta a browser acts on (parseRefresh, refreshActedOn), or null. The
+ * `refresh`: the first refresh meta a browser acts on (parseRefresh, refreshActedOn) in the page's head (before
+ * `</head>`, `<body>`, or the first element or text that ends the head; a later one isn't counted), or null. The
  * title is the first <title> outside a template and outside SVG or MathML; canonicals are <link rel=canonical>
  * elements outside a template and foreign content; links are every <a href>, a template's too; bases are every
  * <base href> in the page, wherever it is.
@@ -464,23 +473,34 @@ export function readDelistedPage(html) {
   const canonicals = []
   const links = []
   const bases = []
-  let noindex = false
+  let headNoindex = false
+  let bodyNoindex = false
   let refresh
   let inHead = true // "before head" and "in head" alike: a meta there ends up in the head
   let template = 0
-  let foreign = 0
-  // Once an <svg> or <math> has opened, in a template or not, no later meta counts. Outside a template it ends the
-  // head anyway; inside one, SVG and MathML change how the rest of the page is tokenized (CDATA sections, HTML
-  // integration points such as <foreignObject>), and the reader doesn't model all of that, so it fails safe.
-  let foreignSeen = false
-  for (const t of htmlTokens(html, { foreign: () => foreign > 0 })) {
+  // The open SVG and MathML elements, by name, outermost first: foreign content is open while there are any. A
+  // template's content is tokenized like any other, so its SVG and MathML are foreign content too.
+  const foreign = []
+  // Once the reader meets markup it doesn't model, no later meta counts (it fails safe): any start tag inside an HTML
+  // or MathML text integration point (<foreignObject>, an SVG <title> or <desc>, <annotation-xml>, <mi>...), where
+  // HTML rules apply again; an end tag in foreign content that closes no open SVG or MathML element (`</p>`, `</br>`,
+  // `</template>` or `</div>` there may close the foreign content, or the template, a different way); and a <select>,
+  // in which a browser may drop a meta. Text alone inside an integration point (`<svg><title>Icon</title>`) is fine.
+  let unsure = false
+  // A <frameset> can throw away the body, its metas with it, so a body meta counts only on a page without one.
+  let frameset = false
+  for (const t of htmlTokens(html, { foreign: () => foreign.length > 0 })) {
     if (t.type === 'text') {
       if (inHead && template === 0 && /[^\t\n\f\r ]/.test(t.data)) inHead = false
       continue
     }
     if (t.type === 'end') {
-      if (foreign > 0 && (t.name === 'svg' || t.name === 'math')) foreign--
-      else if (t.name === 'template' && template > 0 && foreign === 0) template--
+      if (foreign.length) {
+        // An end tag in foreign content closes the innermost open element of its name (and those inside it).
+        const at = t.name === 'p' || t.name === 'br' ? -1 : foreign.lastIndexOf(t.name)
+        if (at >= 0) foreign.length = at
+        else unsure = true
+      } else if (t.name === 'template' && template > 0) template--
       else if (template === 0 && ['head', 'body', 'html', 'br'].includes(t.name)) inHead = false
       continue
     }
@@ -488,20 +508,19 @@ export function readDelistedPage(html) {
     // Every <base href>, wherever it is (a template's or SVG's too): delistedRedirect resolves the refresh against each
     // of them as well as the page's own URL, so a base the reader misplaces can only make a page fail.
     if (name === 'base' && a.href !== undefined) bases.push(a.href)
-    if (foreign > 0) {
-      if (BREAKOUT.has(name) || (name === 'font' && ['color', 'face', 'size'].some((x) => Object.hasOwn(a, x)))) foreign = 0
+    if (foreign.length) {
+      if (INTEGRATION_POINTS.has(foreign.at(-1))) unsure = true
+      if (BREAKOUT.has(name) || (name === 'font' && ['color', 'face', 'size'].some((x) => Object.hasOwn(a, x)))) foreign.length = 0
       else {
-        if ((name === 'svg' || name === 'math') && !t.selfClosing) foreign++
+        if (!t.selfClosing) foreign.push(name)
         if (name === 'a' && a.href !== undefined) links.push(a.href)
         continue
       }
     }
     if (name === 'a' && a.href !== undefined) links.push(a.href)
     if (name === 'svg' || name === 'math') {
-      // A template's content is tokenized like any other, so its SVG and MathML are foreign content too.
-      foreignSeen = true
       if (template === 0 && inHead) inHead = false
-      if (!t.selfClosing) foreign++
+      if (!t.selfClosing) foreign.push(name)
       continue
     }
     if (name === 'template') {
@@ -509,20 +528,26 @@ export function readDelistedPage(html) {
       continue
     }
     if (template > 0) continue
+    if (name === 'select') unsure = true
+    if (name === 'frameset') frameset = true
     if (inHead && !HEAD_ELEMENTS.has(name)) inHead = false
     if (name === 'title') titles.push((t.text ?? '').replace(/\s+/g, ' ').trim())
     else if (name === 'link' && (a.rel ?? '').toLowerCase().split(/[\t\n\f\r ]+/).includes('canonical')) canonicals.push(a.href ?? '')
-    else if (name === 'meta' && inHead && !foreignSeen) {
-      if (/^(robots|googlebot)$/i.test(a.name ?? '') && (a.content ?? '').split(/[\t\n\f\r ,]+/).some((x) => /^(noindex|none)$/i.test(x))) noindex = true
+    else if (name === 'meta' && !unsure) {
+      if (/^(robots|googlebot)$/i.test(a.name ?? '') && (a.content ?? '').split(/[\t\n\f\r ,]+/).some((x) => /^(noindex|none)$/i.test(x))) {
+        if (inHead) headNoindex = true
+        else bodyNoindex = true
+      }
       // The first refresh a browser acts on is the one it follows; later ones are ignored. One it ignores (content
-      // that doesn't parse, a URL that doesn't, a javascript: URL) doesn't count as first (refreshActedOn).
-      if (!refresh && (a['http-equiv'] ?? '').toLowerCase() === 'refresh' && a.content) {
+      // that doesn't parse, a URL that doesn't, a javascript: URL) doesn't count as first (refreshActedOn). Only a
+      // head's refresh is read: one later in the page comes after it, and never makes a page a redirect.
+      if (inHead && !refresh && (a['http-equiv'] ?? '').toLowerCase() === 'refresh' && a.content) {
         const parsed = parseRefresh(a.content)
         if (parsed && refreshActedOn(parsed)) refresh = parsed
       }
     }
   }
-  return { title: titles[0] ?? '', canonicals, noindex, refresh: refresh ?? null, links, bases }
+  return { title: titles[0] ?? '', canonicals, noindex: headNoindex || (bodyNoindex && !frameset), refresh: refresh ?? null, links, bases }
 }
 
 /** robots.txt's sitemaps, and whether its `User-agent: *` group disallows everything. */
