@@ -44,8 +44,10 @@
 //    and name no sitemap (robotsProblems' `noindex`), and no sitemap is fetched. A delisted site (platform's
 //    `delisted` exception, a public site leaving search: its repo's SITE_SEARCH Actions variable, which only platform's
 //    tofu sets, is exactly `delisted`) gets the same header but is the opposite case: robots.txt must stay open to
-//    every crawler for every built page, so crawlers see each page's noindex and drop it, and name no sitemap, and the
-//    home page must be noindex (the header or its own robots meta); no sitemap is fetched (delistedProblems);
+//    every crawler for every built page, so crawlers see each page's noindex and drop it, and name no sitemap, and
+//    every page the release publishes must be served noindex (its own X-Robots-Tag header or robots meta), except
+//    redirect and error pages, as ci-site's delisted mode excepts them; no sitemap is fetched (delistedProblems,
+//    delistedLivePages);
 // 6. records it all as a GitHub deployment to `live`, created once the manifest is read (its payload names the commit,
 //    the release PR, the approver and the manifest hash) and marked successful or failed at the end.
 //
@@ -81,8 +83,8 @@ import {
   readManifest,
 } from './lib/build.mjs'
 import { hashes, plainEtag } from './lib/files.mjs'
-import { blockedPaths, delistedRobots, notClosedToEveryCrawler } from './lib/robots.mjs'
-import { readDelistedPage, servedUrls } from './seoCheck.mjs'
+import { blockedPaths, crawlPath, delistedRobots, notClosedToEveryCrawler } from './lib/robots.mjs'
+import { delistedRedirect, ERROR_FILES, readDelistedPage, servedUrls } from './seoCheck.mjs'
 import { gh } from './lib/github.mjs'
 import { checkClaims, requestClaims } from './lib/oidc.mjs'
 import {
@@ -432,11 +434,12 @@ export function robotsProblems(text, { noindex = false } = {}) {
  * Problems with a delisted site on live (platform's `delisted` exception, SITE_SEARCH=delisted; step 5), as ci-site's
  * delisted mode reads them at PR time: robots.txt must let every crawler fetch every URL a built page is served at
  * (scripts/lib/robots.mjs blockedPaths, under every reading), so crawlers see each page's noindex and drop it; it
- * names no sitemap; and the home page is noindex, by platform's X-Robots-Tag header or its own robots meta.
+ * names no sitemap; and every page delistedLivePages read from live is noindex, or a redirect or error page.
  * @param {string} text robots.txt
- * @param {{ pages: string[], homeNoindex: boolean }} opts the built pages' keys (index.html, about/index.html, ...)
+ * @param {{ pages: string[], live?: { file: string, shown: string, status: number, noindex: boolean, redirect: boolean }[] }} opts
+ *   pages: the built pages' keys (index.html, about/index.html, ...); live: what delistedLivePages read
  */
-export function delistedProblems(text, { pages, homeNoindex }) {
+export function delistedProblems(text, { pages, live = [] }) {
   const why = 'but the site is delisted (SITE_SEARCH is delisted)'
   const problems = []
   const servedAt = [...new Set(['/', ...pages.flatMap(servedUrls)])]
@@ -444,8 +447,35 @@ export function delistedProblems(text, { pages, homeNoindex }) {
     problems.push(`robots.txt blocks ${b.path} (line ${b.line}, ${b.rule}, in ${b.reading} reading), ${why}: crawlers must reach each page to see its noindex and drop it`)
   }
   if (delistedRobots(text).sitemaps.length) problems.push(`robots.txt names a Sitemap, ${why}`)
-  if (!homeNoindex) problems.push(`the home page is not noindex (no X-Robots-Tag: noindex and no robots meta), ${why}: every page must be noindex`)
+  for (const p of live) {
+    if (p.status !== 200) problems.push(`${p.shown} answered ${p.status}, so its noindex can't be checked, ${why}: every page must be served noindex`)
+    else if (!p.noindex && !p.redirect) problems.push(`${p.shown} is not noindex (no X-Robots-Tag: noindex and no robots meta), ${why}: every page must be noindex`)
+  }
   return problems
+}
+
+const LIVE_PAGE_FETCHES = 8
+const noindexHeader = (res) => /(^|[\s,])(noindex|none)($|[\s,])/i.test(res.headers?.get?.('x-robots-tag') ?? '')
+
+/**
+ * Reads every page a delisted release publishes (lib/build.mjs isPage) from live, as ci-site's delisted mode reads the
+ * built ones: noindex is the response's own X-Robots-Tag (noindex or none) or the page's robots/googlebot meta
+ * (seoCheck readDelistedPage, the same reader), and a page whose head refreshes at once to another URL is a redirect
+ * (seoCheck delistedRedirect), which needs no noindex. Error pages (404.html, 500.html: seoCheck ERROR_FILES) are
+ * skipped, as ci-site skips them. Each page is fetched at its own object key (`/about/index.html`), which the live router
+ * serves as it is (seoCheck servedUrls), so two files sharing a URL path are each read; the home page reuses `home`.
+ * @param {{ files: string[], home: { status: number, headers?: Headers, body: Buffer }, get: (url: string) => Promise<{ status: number, headers?: Headers, body: Buffer }>, host: string, origin: string }} opts
+ */
+export async function delistedLivePages({ files, home, get, host, origin }) {
+  const fileSet = new Set(files)
+  const pages = files.filter((f) => isPage(f) && !ERROR_FILES.has(f)).sort()
+  return pool(pages, LIVE_PAGE_FETCHES, async (file) => {
+    const res = file === 'index.html' ? home : await get(`https://${host}${crawlPath(`/${file}`)}`)
+    const shown = file === 'index.html' ? 'the home page' : `/${file}`
+    if (res.status !== 200) return { file, shown, status: res.status, noindex: false, redirect: false }
+    const page = readDelistedPage(res.body.toString('utf8'))
+    return { file, shown, status: 200, noindex: noindexHeader(res) || page.noindex, redirect: delistedRedirect(page.refresh, file, fileSet, origin, page.bases) }
+  })
 }
 
 const sitemapsIn = (text) => [...text.matchAll(/^\s*sitemap\s*:\s*(\S+)/gim)].map((m) => m[1])
@@ -485,11 +515,13 @@ export async function checkLiveSite({ domain, site, host = domain, files, search
 
   const text = robots.body.toString('utf8')
   // Platform's live noindex headers policy, given only to a record with "indexed": false (step 5 above).
-  const noindex = /(^|[\s,])(noindex|none)($|[\s,])/i.test(home.headers?.get?.('x-robots-tag') ?? '')
+  const noindex = noindexHeader(home)
   if (search === 'delisted') {
-    // Platform gives a delisted site the same noindex header, so this comes first. No sitemap is fetched.
-    const homeNoindex = noindex || (home.status === 200 && readDelistedPage(home.body.toString('utf8')).noindex)
-    problems.push(...delistedProblems(text, { pages: files.map((f) => f.path).filter(isPage), homeNoindex }))
+    // Platform gives a delisted site the same noindex header, so this comes first. Every published page is read from
+    // live (not just the home page); no sitemap is fetched.
+    const keys = files.map((f) => f.path)
+    const live = await delistedLivePages({ files: keys, home, get, host, origin: `https://${domain ?? host}` })
+    problems.push(...delistedProblems(text, { pages: keys.filter(isPage), live }))
     return problems
   }
   problems.push(...robotsProblems(text, { noindex }))

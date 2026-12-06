@@ -10,6 +10,7 @@ import {
   checkLiveSite,
   contentRefusal,
   deploymentEnvironment,
+  delistedLivePages,
   delistedProblems,
   deploymentPayload,
   describe,
@@ -288,11 +289,87 @@ test('live checks of a delisted site refuse a robots.txt that blocks a page or n
 })
 
 test('delistedProblems checks every URL a built page is served at', () => {
-  assert.deepEqual(delistedProblems('User-agent: *\nAllow: /\n', { pages: ['index.html', 'about/index.html'], homeNoindex: true }), [])
-  const p = delistedProblems('User-agent: *\nDisallow: /about/index.html\n', { pages: ['index.html', 'about/index.html'], homeNoindex: true })
+  assert.deepEqual(delistedProblems('User-agent: *\nAllow: /\n', { pages: ['index.html', 'about/index.html'] }), [])
+  const p = delistedProblems('User-agent: *\nDisallow: /about/index.html\n', { pages: ['index.html', 'about/index.html'] })
   // The file's own URL and its trailing-slash form; /about itself stays open.
   assert.deepEqual(p.map((x) => x.split(' ')[2]), ['/about/index.html', '/about/index.html/'])
-  assert.deepEqual(delistedProblems('', { pages: [], homeNoindex: true }), [])
+  assert.deepEqual(delistedProblems('', { pages: [] }), [])
+})
+
+// A delisted site whose X-Robots-Tag is set per path (headers: pathname -> value or null), so one page can lack it.
+function perPathSite(pages, headers = {}) {
+  const serve = fakeSite(pages)
+  const fetched = []
+  const fetchImpl = async (url) => {
+    const p = new URL(url).pathname
+    fetched.push(p)
+    const tag = Object.hasOwn(headers, p) ? headers[p] : null
+    return { ...(await serve(url)), headers: new Headers(tag ? { 'x-robots-tag': tag } : {}) }
+  }
+  return { fetchImpl, fetched }
+}
+const delistedRun = (which, site) => checkLiveSite({ domain, files: builtFrom(which), search: 'delisted', fetchImpl: site.fetchImpl, waitMs: 0, ...quiet })
+
+test('live checks of a delisted site read every published page, not just the home page (W-2269 review)', async () => {
+  // The home page is noindex, but an interior page serves neither the header nor a robots meta.
+  const leaky = { ...delistedFiles, 'about/index.html': '<html><head><title>about</title></head><body>about</body></html>' }
+  const metaHome = perPathSite(delistedPages(leaky))
+  const problems = await delistedRun(leaky, metaHome)
+  assert.equal(problems.length, 1)
+  assert.match(problems[0], /^\/about\/index\.html is not noindex \(no X-Robots-Tag: noindex and no robots meta\)/)
+  assert.ok(metaHome.fetched.includes('/about/index.html'))
+  // The home page's header doesn't stand in for another page's: each response is read on its own.
+  const headerHomeOnly = perPathSite(delistedPages(leaky), { '/': 'noindex' })
+  assert.match((await delistedRun(leaky, headerHomeOnly)).join('\n'), /\/about\/index\.html is not noindex/)
+  // That page's own header is enough, as is its own meta (the first delisted test).
+  const headerEverywhere = perPathSite(delistedPages(leaky), { '/': 'noindex', '/about/index.html': 'noindex, nofollow' })
+  assert.deepEqual(await delistedRun(leaky, headerEverywhere), [])
+  // .htm and upper-case pages are pages too (isPage), as in ci-site's delisted mode.
+  const htm = { ...delistedFiles, 'Old.HTM': '<html><head><title>old</title></head><body>old</body></html>' }
+  assert.match((await delistedRun(htm, perPathSite(delistedPages(htm)))).join('\n'), /\/Old\.HTM is not noindex/)
+})
+
+test("live checks of a delisted site skip redirect and error pages, as ci-site's delisted mode does, and refuse a page live doesn't serve", async () => {
+  const withSpecial = {
+    ...delistedFiles,
+    'old/index.html': '<html><head><meta http-equiv="refresh" content="0; url=/about"><title>moved</title></head></html>',
+    '404.html': '<html><head><title>Not found</title></head><body>404</body></html>',
+    '500.html': '<html><head><title>Error</title></head><body>500</body></html>',
+  }
+  assert.deepEqual(await delistedRun(withSpecial, perPathSite(delistedPages(withSpecial))), [])
+
+  // A delayed refresh shows the page first, so it is a page and needs its noindex; so does a refresh to itself.
+  const delayed = { ...delistedFiles, 'old/index.html': '<html><head><meta http-equiv="refresh" content="5; url=/about"><title>moved</title></head></html>' }
+  assert.match((await delistedRun(delayed, perPathSite(delistedPages(delayed)))).join('\n'), /\/old\/index\.html is not noindex/)
+  const self = { ...delistedFiles, 'old/index.html': '<html><head><meta http-equiv="refresh" content="0; url=/old"><title>loop</title></head></html>' }
+  assert.match((await delistedRun(self, perPathSite(delistedPages(self)))).join('\n'), /\/old\/index\.html is not noindex/)
+
+  // Only 404.html and 500.html themselves are error pages.
+  const nested = { ...delistedFiles, '404.html/index.html': '<html><head><title>x</title></head><body>x</body></html>' }
+  assert.match((await delistedRun(nested, perPathSite(delistedPages(nested)))).join('\n'), /\/404\.html\/index\.html is not noindex/)
+
+  // A published page live answers with an error can't be checked, so it fails.
+  const pages = delistedPages(delistedFiles)
+  delete pages['/about/index.html']
+  assert.match((await delistedRun(delistedFiles, perPathSite(pages))).join('\n'), /\/about\/index\.html answered 404, so its noindex can't be checked/)
+})
+
+test('delistedLivePages fetches each page at its own percent-encoded key, the home page once', async () => {
+  const fetched = []
+  const get = async (url) => {
+    fetched.push(url)
+    return { status: 200, body: Buffer.from('<html><head><meta name="robots" content="noindex"></head></html>') }
+  }
+  const home = { status: 200, body: Buffer.from('<html><head><title>home</title></head></html>') }
+  const live = await delistedLivePages({ files: ['index.html', 'café/index.html', 'robots.txt', '404.html'], home, get, host: 'd123.cloudfront.net', origin: 'https://example.com' })
+  assert.deepEqual(fetched, ['https://d123.cloudfront.net/caf%C3%A9/index.html'])
+  assert.deepEqual(
+    live.map((p) => [p.shown, p.noindex]),
+    [
+      ['/café/index.html', true],
+      ['the home page', false],
+    ],
+  )
 })
 
 test('indexed and noindex sites are checked as before whatever SITE_SEARCH holds unless it is exactly delisted', async () => {
