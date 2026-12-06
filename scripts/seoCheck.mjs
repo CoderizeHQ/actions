@@ -32,8 +32,10 @@
 //   has an active robots or googlebot meta element with noindex, in its head or body, as a browser builds the page
 //   (readDelistedPage, after the WHATWG tokenizer and tree construction rules): not inside an attribute value, a
 //   comment, a script, a <template> (`<template/>` included) or a <noscript>, not a tag cut off by the end of the page,
-//   not after markup the reader doesn't model (an SVG <foreignObject>, an end tag that closes foreign content another
-//   way, a <select>), and not in the body of a page with a <frameset>; each page without one is named.
+//   not inside a <select> (one after its `</select>` counts), not after markup the reader doesn't model (a start tag
+//   in a MathML text integration point, one in an SVG <foreignObject> it doesn't follow there, an end tag that closes
+//   foreign content or a <foreignObject>'s HTML another way), and not in the body of a page with a <frameset>; each
+//   page without one is named.
 //   Every built file is checked on its own, even when two share a URL path (guide.html, guide.html/index.html), and
 //   only 404.html and 500.html themselves are error pages.
 //   A page is a redirect only when its head's first meta refresh a browser acts on navigates at once to another http
@@ -258,12 +260,14 @@ function scriptEnd(html, i) {
  * content of a raw-text, RCDATA, script or plaintext element as `text`, an RCDATA one decoded), { type: 'end', name }
  * and { type: 'text', data } (as written). Comments (to `-->` or `--!>`; `<!-->` and `<!--->` are empty), doctypes,
  * processing instructions and bogus comments are dropped. A tag cut off by the end of the page is dropped too, as a
- * browser drops it. A quoted attribute value is never markup. `foreign()` says whether the tokenizer is in SVG or
- * MathML content (the reader knows): there no element's content is raw text, and a CDATA section is text.
+ * browser drops it. A quoted attribute value is never markup. The reader knows where the tokenizer is: `foreign()`
+ * says whether the current node is an SVG or MathML element, where a CDATA section is text; `htmlRules()` says whether
+ * the next start tag is read by HTML's rules, where a raw-text or RCDATA element's content is text (by default, when
+ * not in foreign content; inside an SVG <foreignObject>, too).
  * @param {string} input
- * @param {{ foreign?: () => boolean }} [options]
+ * @param {{ foreign?: () => boolean, htmlRules?: () => boolean }} [options]
  */
-export function* htmlTokens(input, { foreign = () => false } = {}) {
+export function* htmlTokens(input, { foreign = () => false, htmlRules = () => !foreign() } = {}) {
   const html = input.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n') // a decoder drops the BOM; CRs become LFs
   const n = html.length
   let i = 0
@@ -366,7 +370,7 @@ export function* htmlTokens(input, { foreign = () => false } = {}) {
       continue
     }
     const tag = { type: 'start', name, attrs, selfClosing }
-    if (!foreign()) {
+    if (htmlRules()) {
       let stop = null
       if (name === 'script') stop = scriptEnd(html, i)
       else if (name === 'plaintext') stop = n
@@ -390,6 +394,18 @@ const BREAKOUT = new Set('b big blockquote body br center code dd div dl dt em e
 // SVG and MathML elements whose content follows HTML rules again (HTML and MathML text integration points), by
 // lower-case name whatever their namespace, so a MathML <title> counts too (more of them only fails more pages).
 const INTEGRATION_POINTS = new Set(['foreignobject', 'desc', 'title', 'annotation-xml', 'mi', 'mo', 'mn', 'ms', 'mtext'])
+
+// SVG's HTML integration points. Every start tag inside one is read by HTML's rules and makes an HTML element there, so
+// the reader follows them as HTML (an SVG <title> or <desc> only in SVG: a MathML <title> is no integration point).
+const SVG_HTML_POINTS = new Set(['foreignobject', 'desc', 'title'])
+
+// HTML start tags that leave no open element (void elements, and col and frame, which the body ignores).
+const VOID = new Set('area base basefont bgsound br col embed frame hr image img input keygen link meta param source track wbr'.split(' '))
+
+// Start tags inside an SVG HTML integration point the reader doesn't follow: they switch the insertion mode (a select,
+// a table or its parts), open inert content (template), start foreign content again (svg, math), or reach the html,
+// head or body elements (frameset can throw the body away).
+const UNMODELED_IN_POINT = new Set('body caption col colgroup frameset head html math select svg table tbody td template tfoot th thead tr'.split(' '))
 
 const ASCII_SPACE = /[\t\n\f\r ]/
 
@@ -456,9 +472,11 @@ export function refreshActedOn(refresh) {
 /**
  * The SEO-relevant parts of one page in delisted mode, read from the elements a browser would really build
  * (htmlTokens). `noindex` and `refresh` come only from active meta elements: never inside a <template> (inert, even
- * written `<template/>`: HTML ignores the slash), a <noscript> or another raw-text element, and never after markup the
- * reader doesn't model (see unsure). SVG and MathML are followed element by element, so a meta after a closed
- * `<template><svg></svg></template>`, or one that breaks out of an <svg>, counts. `noindex`: a meta anywhere in the
+ * written `<template/>`: HTML ignores the slash), a <noscript>, another raw-text element or a <select>, and never
+ * after markup the reader doesn't model (see unsure). SVG and MathML are followed element by element, and so is HTML
+ * inside an SVG <foreignObject>, <title> or <desc>, so a meta after a closed `<template><svg></svg></template>`, after
+ * `<svg><foreignObject><div></div></foreignObject></svg>` or `<select></select>`, or one that breaks out of an <svg>,
+ * counts. `noindex`: a meta anywhere in the
  * page, head or body (a body one only on a page with no <frameset>), whose name is exactly robots or googlebot
  * (any case, no spaces) and whose content has a `noindex` or `none` token (split on commas and ASCII spaces).
  * `refresh`: the first refresh meta a browser acts on (parseRefresh, refreshActedOn) in the page's head (before
@@ -478,29 +496,47 @@ export function readDelistedPage(html) {
   let refresh
   let inHead = true // "before head" and "in head" alike: a meta there ends up in the head
   let template = 0
-  // The open SVG and MathML elements, by name, outermost first: foreign content is open while there are any. A
-  // template's content is tokenized like any other, so its SVG and MathML are foreign content too.
+  // The open elements of the current SVG or MathML content, outermost first, each { name, html }: foreign content is
+  // open while there are any. A template's content is tokenized like any other, so its SVG and MathML are foreign
+  // content too. Inside an SVG HTML integration point (<foreignObject>, an SVG <title> or <desc>) start tags are read
+  // by HTML's rules, and the HTML elements they open are on the stack too, with html: true.
   const foreign = []
-  // Once the reader meets markup it doesn't model, no later meta counts (it fails safe): any start tag inside an HTML
-  // or MathML text integration point (<foreignObject>, an SVG <title> or <desc>, <annotation-xml>, <mi>...), where
-  // HTML rules apply again; an end tag in foreign content that closes no open SVG or MathML element (`</p>`, `</br>`,
-  // `</template>` or `</div>` there may close the foreign content, or the template, a different way); and a <select>,
-  // in which a browser may drop a meta. Text alone inside an integration point (`<svg><title>Icon</title>`) is fine.
+  const top = () => foreign.at(-1)
+  // Whether the next start tag is read by HTML's rules: outside foreign content, or inside an SVG HTML integration
+  // point or an HTML element in one. Every entry shares the namespace of the outermost one, since the reader stops
+  // trusting markup (unsure) at anything that switches namespace inside foreign content.
+  const inPoint = () => foreign.length > 0 && (top().html || (foreign[0].name === 'svg' && SVG_HTML_POINTS.has(top().name)))
+  // Once the reader meets markup it doesn't model, no later meta counts (it fails safe): any start tag inside a
+  // MathML text integration point or <annotation-xml> (or one of these names in SVG); inside an SVG HTML integration
+  // point, a start tag it doesn't follow there (UNMODELED_IN_POINT); an end tag there that doesn't close the element
+  // opened last (HTML's rules may keep the integration point open, or close something else); and an end tag in
+  // foreign content that closes no open SVG or MathML element (`</p>`, `</br>`, `</template>` or `</div>` there may
+  // close the foreign content, or the template, a different way). Text alone inside an integration point
+  // (`<svg><title>Icon</title>`) is fine.
   let unsure = false
+  // A browser may drop a meta inside a <select>, so none counts until its `</select>`, which always closes it.
+  let select = false
   // A <frameset> can throw away the body, its metas with it, so a body meta counts only on a page without one.
   let frameset = false
-  for (const t of htmlTokens(html, { foreign: () => foreign.length > 0 })) {
+  for (const t of htmlTokens(html, { foreign: () => foreign.length > 0 && !top().html, htmlRules: () => foreign.length === 0 || inPoint() })) {
     if (t.type === 'text') {
       if (inHead && template === 0 && /[^\t\n\f\r ]/.test(t.data)) inHead = false
       continue
     }
     if (t.type === 'end') {
-      if (foreign.length) {
-        // An end tag in foreign content closes the innermost open element of its name (and those inside it).
-        const at = t.name === 'p' || t.name === 'br' ? -1 : foreign.lastIndexOf(t.name)
-        if (at >= 0) foreign.length = at
+      if (foreign.length && top().html) {
+        // HTML's rules: an end tag closes an integration point's HTML element only as the element opened last here.
+        if (t.name === top().name) foreign.pop()
+        else unsure = true
+      } else if (foreign.length) {
+        // An end tag in foreign content closes the innermost open element of its name (and those inside it), never
+        // past an HTML element inside an integration point.
+        let at = foreign.length - 1
+        while (at >= 0 && !foreign[at].html && foreign[at].name !== t.name) at--
+        if (t.name !== 'p' && t.name !== 'br' && at >= 0 && !foreign[at].html) foreign.length = at
         else unsure = true
       } else if (t.name === 'template' && template > 0) template--
+      else if (template === 0 && t.name === 'select') select = false
       else if (template === 0 && ['head', 'body', 'html', 'br'].includes(t.name)) inHead = false
       continue
     }
@@ -508,11 +544,19 @@ export function readDelistedPage(html) {
     // Every <base href>, wherever it is (a template's or SVG's too): delistedRedirect resolves the refresh against each
     // of them as well as the page's own URL, so a base the reader misplaces can only make a page fail.
     if (name === 'base' && a.href !== undefined) bases.push(a.href)
+    if (inPoint()) {
+      // An HTML element inside an SVG integration point (HTML ignores a self-closing slash). No meta here counts.
+      if (UNMODELED_IN_POINT.has(name)) unsure = true
+      if (name === 'frameset' && template === 0) frameset = true
+      if (name === 'a' && a.href !== undefined) links.push(a.href)
+      if (!VOID.has(name)) foreign.push({ name, html: true })
+      continue
+    }
     if (foreign.length) {
-      if (INTEGRATION_POINTS.has(foreign.at(-1))) unsure = true
+      if (INTEGRATION_POINTS.has(top().name)) unsure = true
       if (BREAKOUT.has(name) || (name === 'font' && ['color', 'face', 'size'].some((x) => Object.hasOwn(a, x)))) foreign.length = 0
       else {
-        if (!t.selfClosing) foreign.push(name)
+        if (!t.selfClosing) foreign.push({ name, html: false })
         if (name === 'a' && a.href !== undefined) links.push(a.href)
         continue
       }
@@ -520,7 +564,7 @@ export function readDelistedPage(html) {
     if (name === 'a' && a.href !== undefined) links.push(a.href)
     if (name === 'svg' || name === 'math') {
       if (template === 0 && inHead) inHead = false
-      if (!t.selfClosing) foreign.push(name)
+      if (!t.selfClosing) foreign.push({ name, html: false })
       continue
     }
     if (name === 'template') {
@@ -528,12 +572,12 @@ export function readDelistedPage(html) {
       continue
     }
     if (template > 0) continue
-    if (name === 'select') unsure = true
+    if (name === 'select') select = true
     if (name === 'frameset') frameset = true
     if (inHead && !HEAD_ELEMENTS.has(name)) inHead = false
     if (name === 'title') titles.push((t.text ?? '').replace(/\s+/g, ' ').trim())
     else if (name === 'link' && (a.rel ?? '').toLowerCase().split(/[\t\n\f\r ]+/).includes('canonical')) canonicals.push(a.href ?? '')
-    else if (name === 'meta' && !unsure) {
+    else if (name === 'meta' && !unsure && !select) {
       if (/^(robots|googlebot)$/i.test(a.name ?? '') && (a.content ?? '').split(/[\t\n\f\r ,]+/).some((x) => /^(noindex|none)$/i.test(x))) {
         if (inHead) headNoindex = true
         else bodyNoindex = true

@@ -400,12 +400,29 @@ test('delisted mode: inert markup is not the page\'s, and an active noindex meta
     ['inside a body noscript', head('', `<noscript>${meta}</noscript>`)],
     ['inside a textarea', head('', `<textarea>${meta}</textarea>`)],
     ['inside a select', head('', `<select>${meta}</select>`)],
-    ['after a select', head('', `<select></select>${meta}`)],
+    ['inside a select with an option', head('', `<select><option>a</option>${meta}</select>`)],
+    // An <input> may close a select early, but the reader waits for `</select>`; a `</select>` in a template doesn't count.
+    ['after an input in a select', head('', `<select><input>${meta}</select>`)],
+    ['after a template\'s </select>', head('', `<select><template></select></template>${meta}</select>`)],
+    ['after a select closed while its svg is open', head('', `<select><svg></select>${meta}`)],
     ['in the body of a frameset page', head('', meta).replace('</body>', '</body><frameset></frameset>')],
     ['in the body before a frameset', `<head><title>T</title></head><body>${meta}<frameset></frameset>`],
+    ['in the body before a frameset in a <foreignObject>', head('', `${meta}<svg><foreignObject><frameset></frameset></foreignObject></svg>`)],
     ['inside an SVG <foreignObject>', head('', `<svg><foreignObject><div>${meta}</div></foreignObject></svg>`)],
-    ['after an SVG <foreignObject> with markup', head('', `<svg><foreignObject><div></div></foreignObject></svg>${meta}`)],
     ['inside a MathML text integration point', head('', `<math><mi><b>${meta}</b></mi></math>`)],
+    ['after a MathML text integration point with markup', head('', `<math><mi><b></b></mi></math>${meta}`)],
+    // HTML's rules keep a <foreignObject> open while an HTML element in it is (`</foreignObject>` is ignored then).
+    ['after a <foreignObject> left with an open element', head('', `<svg><foreignObject><p></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> whose elements close out of order', head('', `<svg><foreignObject><b><i></b></i></foreignObject></svg>${meta}`)],
+    // Inside a <foreignObject> a <style> is HTML raw text, so the `</foreignObject></svg>` and the meta are its text.
+    ['inside a <foreignObject>\'s style', head('', `<svg><foreignObject><style></foreignObject></svg>${meta}</style></foreignObject></svg>`)],
+    ['inside a <foreignObject>\'s textarea', head('', `<svg><foreignObject><textarea></foreignObject></svg>${meta}</textarea></foreignObject></svg>`)],
+    // Right inside a <foreignObject> the current node is SVG, so a CDATA section is text there.
+    ['inside a <foreignObject>\'s CDATA section', head('', `<svg><foreignObject><![CDATA[></foreignObject></svg>${meta}]]></foreignObject></svg>`)],
+    ['after a <foreignObject> holding markup the reader doesn\'t follow', head('', `<svg><foreignObject><table></table></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> holding a select', head('', `<svg><foreignObject><select></select></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> holding an svg', head('', `<svg><foreignObject><div><svg></svg></div></foreignObject></svg>${meta}`)],
+    ['after a MathML <title> with markup', head('', `<math><title><b></b></title></math>${meta}`)],
     // `</p>` breaks out of SVG, so the <style> after it is HTML raw text, which the reader doesn't model.
     ['after </p> in an svg', head('', `<svg></p><style>${meta}</style></svg>`)],
     // `</div>` closes the div the svg sits in, and the svg with it.
@@ -423,6 +440,17 @@ test('delisted mode: inert markup is not the page\'s, and an active noindex meta
     ['after a closed svg', head('', `<svg><g><path d="M0 0"></g></svg>${meta}`)],
     ['after an svg <title> holding text only', head('', `<svg><title>Icon</title></svg>${meta}`)],
     ['after a closed math', head('', `<math><mi>x</mi></math>${meta}`)],
+    // A <select> holds no meta, but `</select>` always closes it, so one after it counts.
+    ['after a select', head('', `<select></select>${meta}`)],
+    ['after a select with options', head('', `<select name=s><option value=a>A</option><optgroup label=g><option>B</optgroup></select>${meta}`)],
+    ['after a select in a template', head('', `<template><select></template>${meta}`)],
+    // HTML inside an SVG <foreignObject> (or an SVG <title> or <desc>) is followed element by element.
+    ['after an SVG <foreignObject> with markup', head('', `<svg><foreignObject><div></div></foreignObject></svg>${meta}`)],
+    ['after an SVG <foreignObject> with nested markup and voids', head('', `<svg><foreignObject><div class=x><p>Hi <b>there</b><br><img src=a.png/></p><style>p{}</style><a href="/a">a</a></div></foreignObject></svg>${meta}`)],
+    ['after an SVG <title> with markup', head('', `<svg><title><b>Icon</b></title><desc><i>d</i></desc></svg>${meta}`)],
+    ['breaking out of an svg after a <foreignObject> with markup', head('', `<svg><foreignObject><span></span></foreignObject><g></g>${meta}</svg>`)],
+    // Inside an HTML element there the current node is HTML, so `<![CDATA[` is a bogus comment that ends at the first >.
+    ['after a <foreignObject> div with a bogus CDATA comment', head('', `<svg><foreignObject><div><![CDATA[></div>]]></foreignObject></svg>${meta}`)],
     ['inside a table', head('', `<table><tr><td>x</td></tr>${meta}</table>`)],
     ['after the body and html end tags', `${head('')}${meta}`],
   ]) {
@@ -650,6 +678,18 @@ test('delisted mode: only an Allow every crawler reads reopens what a Disallow c
   assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow: *\nAllow: /\n'), all.map((p) => blocks(p, 2, 'Disallow: /')))
   assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow:\nAllow: /\n'), [])
   assert.deepEqual(delistedRobots('User-agent: *\nDisallow: /\nAllow: *\nAllow: /\n').runs.map((r) => r.map((x) => x.raw)), [['Disallow: /'], ['Allow: /']])
+  // RFC 9309's whitespace is only space and horizontal tab: a vertical tab or a form feed around `Allow: /` stays in
+  // the line for a strict parser, which then can't read it, though Google's trim drops them. So that Allow opens
+  // nothing and ends its run, whichever side of the key or value the character is on.
+  for (const line of ['Allow: /\v', 'Allow: /\f', 'Allow:\v/', '\fAllow: /', 'Allow\v: /', 'Allow: /\v# comment']) {
+    const robots = `User-agent: *\nDisallow: /\n${line}\nAllow: /\n`
+    assert.deepEqual(problems(robots), all.map((p) => blocks(p, 2, 'Disallow: /')), JSON.stringify(line))
+    assert.deepEqual(delistedRobots(robots).runs.map((r) => r.map((x) => x.raw)), [['Disallow: /'], ['Allow: /']], JSON.stringify(line))
+  }
+  // Spaces and tabs are RFC 9309's own whitespace, so they still trim away.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\n \tAllow:\t/ \t\n'), [])
+  // An empty Allow with a vertical tab is no line a strict parser reads either, so a valid Allow after it opens nothing.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /\nAllow:\v\nAllow: /\n'), all.map((p) => blocks(p, 2, 'Disallow: /')))
   assert.equal(overrides({ field: 'allow', value: '/', end: 0 }), true)
   assert.equal(overrides({ field: 'allow', value: '/*', end: 0 }), true)
   assert.equal(overrides({ field: 'allow', value: '/café', end: 0 }), true)
@@ -696,8 +736,9 @@ test('delisted mode: SVG and MathML inside a template are foreign content, and a
     const math = readDelistedPage(head(`<template><math><![CDATA[></template>${tag}]]></math></template>`))
     assert.equal(math.noindex, false, what)
     assert.equal(math.refresh, null, what)
-    // HTML integration points (<foreignObject>) aren't modelled, so anything after a template's SVG fails safe.
-    const fo = readDelistedPage(head(`<template><svg><foreignObject><div></div><![CDATA[></template>${tag}]]></foreignObject></svg></template>`))
+    // Right inside a <foreignObject> after its HTML has closed, the current node is SVG again, so a CDATA section is
+    // text there too.
+    const fo =readDelistedPage(head(`<template><svg><foreignObject><div></div><![CDATA[></template>${tag}]]></foreignObject></svg></template>`))
     assert.equal(fo.noindex, false, what)
     assert.equal(fo.refresh, null, what)
     // A template's `</template>` while its SVG is still open closes both, which the reader doesn't model: it fails safe.
@@ -711,6 +752,9 @@ test('delisted mode: SVG and MathML inside a template are foreign content, and a
   assert.deepEqual(readDelistedPage(head(`<template><svg></svg></template>${refresh}`)).refresh, { delay: 0, url: '/about' })
   assert.equal(readDelistedPage(head(`<template><math><mi>x</mi></math></template>${meta}`)).noindex, true)
   assert.equal(readDelistedPage(head(`<template><svg><title>Icon</title><path d="M0 0"/></svg></template>${meta}`)).noindex, true)
+  // HTML inside a template's <foreignObject> is followed too, so a head meta after it counts, noindex and refresh.
+  assert.equal(readDelistedPage(head(`<template><svg><foreignObject><div><p>x</p></div></foreignObject></svg></template>${meta}`)).noindex, true)
+  assert.deepEqual(readDelistedPage(head(`<template><svg><foreignObject><div></div></foreignObject></svg></template>${refresh}`)).refresh, { delay: 0, url: '/about' })
   assert.deepEqual(delistedSite({ 'team/index.html': head(`<template><svg></svg></template>${meta}`).replace('<title>T</title>', '<title>Team</title>') }).problems, [])
   // A meta before the template's SVG still counts.
   assert.equal(readDelistedPage(head(`${meta}<template><svg></svg></template>`)).noindex, true)

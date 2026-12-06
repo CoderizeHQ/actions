@@ -67,7 +67,9 @@ export function notClosedToEveryCrawler(text) {
 // - A Disallow that matches the URL blocks it unless an Allow in its run also matches and is at least as long (RFC 9309
 //   and Google: the longest rule wins, an allow winning a tie). Only an Allow every crawler reads counts (overrides):
 //   its value must be a valid RFC 9309 path-pattern (section 2.2: a `/` and then no space or control character), so
-//   `Allow: *` opens nothing (and ends its run, as a line a parser can't read), and its line must end within the first
+//   `Allow: *` opens nothing (and ends its run, as a line a parser can't read). That is judged on the line trimmed of
+//   spaces and horizontal tabs only, RFC 9309's whitespace, so `Allow: /` followed by a vertical tab or a form feed
+//   fails it (strictAllow), and its line must end within the first
 //   500 KiB, the most of the file Google parses. A Disallow past that point still counts, since other crawlers read on.
 //   That must hold in every comparison crawlers make
 //   (READINGS): the rule as written, escaped as Google's matcher escapes it, or normalized as RFC 9309 says, against
@@ -263,6 +265,24 @@ export const overrides = (rule) => rule.field === 'allow' && PATH_PATTERN.test(r
 // RFC 9309's path-pattern: a `/`, then anything but a space, a control character or DEL (`#` starts a comment).
 const PATH_PATTERN = /^\/[^\x00-\x20\x7f]*$/
 
+// RFC 9309's whitespace (section 2.2: SP and HTAB), the only characters a strict parser trims around a key or value.
+const rfcTrim = (value) => value.replace(/^[ \t]+|[ \t]+$/g, '')
+
+/**
+ * Whether a line delistedRobots reads as an Allow (the key `allow` and a colon) is also one a strict RFC 9309 parser
+ * reads, trimming only spaces and horizontal tabs: its key is `allow` and its value is empty (an Allow that matches
+ * nothing) or a path-pattern. `Allow: *`, `Allow: about`, `Allow: /` followed by a vertical tab or a form feed, and
+ * a form feed before the key all fail it.
+ * @param {string} raw the line @param {number} comment where its `#` is, or -1
+ */
+function strictAllow(raw, comment) {
+  const content = rfcTrim(comment >= 0 ? raw.slice(0, comment) : raw)
+  const colon = content.indexOf(':')
+  if (colon < 0 || rfcTrim(content.slice(0, colon)).toLowerCase() !== 'allow') return false
+  const value = rfcTrim(content.slice(colon + 1))
+  return value === '' || PATH_PATTERN.test(value)
+}
+
 const compiled = new Map()
 
 /**
@@ -329,9 +349,11 @@ export function delistedRobots(text) {
         value = words[1]
       }
       if (SITEMAP_KEYS.some((k) => key.startsWith(k))) sitemaps.push(value)
-      // An Allow with a value that is no path-pattern (`Allow: *`) is a line a strict parser can't read, and an older
-      // one ends its group there, so it ends the run: no Allow after it reopens what a Disallow before it closed.
-      if (colon >= 0 && key === 'allow' && value !== '' && !PATH_PATTERN.test(value)) return end()
+      // An Allow a strict parser can't read ends the run, as an older parser ends its group there: no Allow after it
+      // reopens what a Disallow before it closed. RFC 9309's whitespace is only space and horizontal tab, so the line
+      // is read again trimmed of those alone (strictAllow): `Allow: /` followed by a vertical tab or a form feed has
+      // the value `/\v` there, no path-pattern, though asciiTrim reads it as `/`.
+      if (colon >= 0 && key === 'allow' && !strictAllow(raw, comment)) return end()
       if (colon >= 0 && (key === 'allow' || key === 'disallow')) {
         run ??= []
         if (!run.length) runs.push(run)

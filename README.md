@@ -119,9 +119,10 @@ In this order, so nothing from the site runs before the checks on its committed 
      decoding: `Allow: /%61bout` doesn't open `/about` for Google), or normalized as RFC 9309 says, against the path
      as a browser sends it. In a rule, `*` matches any run of characters and a final `$` anchors the end of the path.
      A `Disallow` that matches some query (`Disallow: /about?`, `Disallow: /*?`) blocks the page unless an `Allow` at
-     least as long opens every query that `Disallow` closes (an identical pair, like `Disallow:` and
-     `Allow: /about?ref=directory$`, passes). Only an `Allow` every crawler reads counts: its value must be an RFC 9309
-     path-pattern (a `/`, then no space or control character), so `Allow: *` opens nothing and ends its run, and its
+     least as long opens every query that `Disallow` closes (an identical pair, like `Disallow: /about?ref=directory$`
+     and `Allow: /about?ref=directory$`, passes). Only an `Allow` every crawler reads counts: its value must be an RFC 9309
+     path-pattern (a `/`, then no space or control character), read with only spaces and tabs trimmed as RFC 9309 says, so
+     `Allow: *`, or `Allow: /` with a vertical tab or form feed after it, opens nothing and ends its run, and its
      line must end within the first 500 KiB, all Google parses (a `Disallow` past that still counts). Keys and values are trimmed of ASCII whitespace only, as Google's parser does,
      so a non-breaking space at the end of an `Allow` stays in it and the `Allow` opens nothing. A `Disallow`
      holding a percent-encoding is also read decoded against the page's path (`Disallow: /a%2Bb` closes `/a+b` in
@@ -136,9 +137,11 @@ In this order, so nothing from the site runs before the checks on its committed 
      WHATWG tokenizer and tree construction rules as far as it needs them): markup inside an attribute value, a
      comment, a script, a `<template>` (`<template/>` too: HTML ignores the slash), a `<noscript>` or a tag cut off by
      the end of the page doesn't count. SVG and MathML are followed element by element (a CDATA section there is
-     text), so a meta after a closed `<template><svg></svg></template>` counts; after markup the reader doesn't model
-     (a start tag inside `<foreignObject>` or another integration point, an end tag that closes foreign content some
-     other way, a `<select>`) no meta counts, and a body meta doesn't count on a page with a `<frameset>`. The name must be exactly `robots` or `googlebot` (any case), and the content
+     text), and so is HTML inside an SVG `<foreignObject>`, `<title>` or `<desc>`, so a meta after a closed
+     `<template><svg></svg></template>` or `<svg><foreignObject><div></div></foreignObject></svg>` counts. A meta inside
+     a `<select>` doesn't count, one after its `</select>` does. After markup the reader doesn't model (a start tag in a
+     MathML text integration point, a table, select, template, svg or math inside `<foreignObject>`, an end tag that
+     closes foreign content or a `<foreignObject>`'s HTML some other way) no meta counts, and a body meta doesn't count on a page with a `<frameset>`. The name must be exactly `robots` or `googlebot` (any case), and the content
      holds `noindex` or `none` once character references are decoded. Each page without one is named. Every built
      file is checked on its own, even when two share a URL path (`guide.html` and `guide.html/index.html`, each then
      named by its own key), and only `404.html` and `500.html` themselves are error pages. A page is a
