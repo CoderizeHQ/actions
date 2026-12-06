@@ -41,7 +41,11 @@
 //    the sitemap answers. A site the live home page answers with `X-Robots-Tag: noindex` is noindex on purpose: that
 //    header comes only from platform's `coderizehq-live-noindex` headers policy, which it gives only to a record
 //    with `"indexed": false` (a build can't set it). For such a site robots.txt must instead disallow every crawler
-//    and name no sitemap (robotsProblems' `noindex`), and no sitemap is fetched;
+//    and name no sitemap (robotsProblems' `noindex`), and no sitemap is fetched. A delisted site (platform's
+//    `delisted` exception, a public site leaving search: its repo's SITE_SEARCH Actions variable, which only platform's
+//    tofu sets, is exactly `delisted`) gets the same header but is the opposite case: robots.txt must stay open to
+//    every crawler for every built page, so crawlers see each page's noindex and drop it, and name no sitemap, and the
+//    home page must be noindex (the header or its own robots meta); no sitemap is fetched (delistedProblems);
 // 6. records it all as a GitHub deployment to `live`, created once the manifest is read (its payload names the commit,
 //    the release PR, the approver and the manifest hash) and marked successful or failed at the end.
 //
@@ -77,7 +81,8 @@ import {
   readManifest,
 } from './lib/build.mjs'
 import { hashes, plainEtag } from './lib/files.mjs'
-import { notClosedToEveryCrawler } from './lib/robots.mjs'
+import { blockedPaths, delistedRobots, notClosedToEveryCrawler } from './lib/robots.mjs'
+import { readDelistedPage, servedUrls } from './seoCheck.mjs'
 import { gh } from './lib/github.mjs'
 import { checkClaims, requestClaims } from './lib/oidc.mjs'
 import {
@@ -423,16 +428,37 @@ export function robotsProblems(text, { noindex = false } = {}) {
   return problems
 }
 
+/**
+ * Problems with a delisted site on live (platform's `delisted` exception, SITE_SEARCH=delisted; step 5), as ci-site's
+ * delisted mode reads them at PR time: robots.txt must let every crawler fetch every URL a built page is served at
+ * (scripts/lib/robots.mjs blockedPaths, under every reading), so crawlers see each page's noindex and drop it; it
+ * names no sitemap; and the home page is noindex, by platform's X-Robots-Tag header or its own robots meta.
+ * @param {string} text robots.txt
+ * @param {{ pages: string[], homeNoindex: boolean }} opts the built pages' keys (index.html, about/index.html, ...)
+ */
+export function delistedProblems(text, { pages, homeNoindex }) {
+  const why = 'but the site is delisted (SITE_SEARCH is delisted)'
+  const problems = []
+  const servedAt = [...new Set(['/', ...pages.flatMap(servedUrls)])]
+  for (const b of blockedPaths(text, servedAt)) {
+    problems.push(`robots.txt blocks ${b.path} (line ${b.line}, ${b.rule}, in ${b.reading} reading), ${why}: crawlers must reach each page to see its noindex and drop it`)
+  }
+  if (delistedRobots(text).sitemaps.length) problems.push(`robots.txt names a Sitemap, ${why}`)
+  if (!homeNoindex) problems.push(`the home page is not noindex (no X-Robots-Tag: noindex and no robots meta), ${why}: every page must be noindex`)
+  return problems
+}
+
 const sitemapsIn = (text) => [...text.matchAll(/^\s*sitemap\s*:\s*(\S+)/gim)].map((m) => m[1])
 
 /**
  * Step 5's checks against the live site: the home page and robots.txt are this build's bytes (waiting out the cache
  * clear), and every sitemap robots.txt names answers on this site. `host` is where the requests go: the domain, or the
  * distribution's own *.cloudfront.net name before an alias move (`domain` null, see findLive), where a sitemap on the
- * site's domain is fetched by its path.
+ * site's domain is fetched by its path. `search` is the site repo's SITE_SEARCH: exactly `delisted` checks the site as
+ * delisted (delistedProblems), anything else as before.
  * @returns {Promise<string[]>} problems
  */
-export async function checkLiveSite({ domain, site, host = domain, files, fetchImpl = fetch, waitMs = 10 * 60_000, pollMs = 15_000, log = console.log }) {
+export async function checkLiveSite({ domain, site, host = domain, files, search, fetchImpl = fetch, waitMs = 10 * 60_000, pollMs = 15_000, log = console.log }) {
   const byPath = new Map(files.map((f) => [f.path, f]))
   const get = async (url) => {
     const res = await fetchImpl(url, { redirect: 'follow', headers: { 'cache-control': 'no-cache' } })
@@ -460,6 +486,12 @@ export async function checkLiveSite({ domain, site, host = domain, files, fetchI
   const text = robots.body.toString('utf8')
   // Platform's live noindex headers policy, given only to a record with "indexed": false (step 5 above).
   const noindex = /(^|[\s,])(noindex|none)($|[\s,])/i.test(home.headers?.get?.('x-robots-tag') ?? '')
+  if (search === 'delisted') {
+    // Platform gives a delisted site the same noindex header, so this comes first. No sitemap is fetched.
+    const homeNoindex = noindex || (home.status === 200 && readDelistedPage(home.body.toString('utf8')).noindex)
+    problems.push(...delistedProblems(text, { pages: files.map((f) => f.path).filter(isPage), homeNoindex }))
+    return problems
+  }
   problems.push(...robotsProblems(text, { noindex }))
   if (noindex) return problems
   for (const url of sitemapsIn(text)) {
@@ -752,7 +784,7 @@ async function publishMain() {
 
   try {
     const result = await publishLive({ store, site, repo, commit, rebuild: storedRef, account, distributionId, stored, maxShare })
-    const siteProblems = await checkLiveSite({ domain, site, host, files: result.files })
+    const siteProblems = await checkLiveSite({ domain, site, host, files: result.files, search: env.SITE_SEARCH })
     summary(
       `### Live\n\nhttps://${host}: ${result.copies} copied, ${result.deletes} deleted, ${result.unchanged} unchanged, cache cleared (${result.invalidation}).\n\n` +
         `Commit \`${commit}\`, ${what}, manifest SHA-256 \`${result.manifestSha256}\`.` +

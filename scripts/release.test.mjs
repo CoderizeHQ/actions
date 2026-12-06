@@ -10,6 +10,7 @@ import {
   checkLiveSite,
   contentRefusal,
   deploymentEnvironment,
+  delistedProblems,
   deploymentPayload,
   describe,
   findLive,
@@ -235,6 +236,74 @@ test('live checks of a noindex site want a robots.txt that shuts crawlers out, a
   // Without the header the site is indexed, and a robots.txt that shuts crawlers out is refused as before.
   const plain = noindexSite({ '/': files['index.html'], '/robots.txt': closed }, null)
   assert.match((await checkLiveSite({ domain, files: closedBuild, fetchImpl: plain.fetchImpl, waitMs: 0, ...quiet })).join(' '), /disallows every crawler/)
+})
+
+// A delisted site (platform's delisted exception; the repo's SITE_SEARCH is delisted, W-2269): served with the same
+// X-Robots-Tag: noindex, but robots.txt stays open so crawlers see each page's noindex, and it names no sitemap.
+const delistedFiles = {
+  'index.html': '<html><head><meta name="robots" content="noindex"><title>home</title></head><body>home</body></html>',
+  'about/index.html': '<html><head><meta name="robots" content="noindex"><title>about</title></head><body>about</body></html>',
+  'robots.txt': 'User-agent: *\nAllow: /\n',
+}
+const builtFrom = (which) => Object.entries(which).map(([path, body]) => ({ path, size: Buffer.byteLength(body), sha256: hashes(Buffer.from(body)).sha256 }))
+const delistedPages = (which) => Object.fromEntries(Object.entries(which).map(([p, b]) => [p === 'index.html' ? '/' : `/${p}`, b]))
+
+test('live checks of a delisted site want robots.txt open to every crawler, no Sitemap and a noindex home, and fetch no sitemap', async () => {
+  // almontchamber-com-web v1.0.3 (run 47592422798): the header, an open robots.txt and no sitemap now pass.
+  const ok = noindexSite(delistedPages(delistedFiles))
+  assert.deepEqual(await checkLiveSite({ domain, files: builtFrom(delistedFiles), search: 'delisted', fetchImpl: ok.fetchImpl, waitMs: 0, ...quiet }), [])
+  assert.ok(!ok.fetched.some((p) => p.includes('sitemap')))
+  // The same site without the delisted signal is still read as noindex, and refused as before.
+  const noSignal = noindexSite(delistedPages(delistedFiles))
+  assert.match((await checkLiveSite({ domain, files: builtFrom(delistedFiles), fetchImpl: noSignal.fetchImpl, waitMs: 0, ...quiet })).join(' '), /must disallow every crawler/)
+  // Only exactly "delisted" switches the mode.
+  const other = noindexSite(delistedPages(delistedFiles))
+  assert.match((await checkLiveSite({ domain, files: builtFrom(delistedFiles), search: 'Delisted', fetchImpl: other.fetchImpl, waitMs: 0, ...quiet })).join(' '), /must disallow every crawler/)
+  // Without the header, the home page's own robots meta makes it noindex.
+  const metaOnly = noindexSite(delistedPages(delistedFiles), null)
+  assert.deepEqual(await checkLiveSite({ domain, files: builtFrom(delistedFiles), search: 'delisted', fetchImpl: metaOnly.fetchImpl, waitMs: 0, ...quiet }), [])
+})
+
+test('live checks of a delisted site refuse a robots.txt that blocks a page or names a sitemap, and a home page that is not noindex', async () => {
+  const closed = { ...delistedFiles, 'robots.txt': 'User-agent: *\nDisallow: /\n' }
+  const shut = noindexSite(delistedPages(closed))
+  const shutProblems = (await checkLiveSite({ domain, files: builtFrom(closed), search: 'delisted', fetchImpl: shut.fetchImpl, waitMs: 0, ...quiet })).join('\n')
+  assert.match(shutProblems, /robots\.txt blocks \/ \(line 2, Disallow: \/,.*but the site is delisted/)
+
+  const oneDir = { ...delistedFiles, 'robots.txt': 'User-agent: *\nAllow: /\n\nUser-agent: Googlebot\nDisallow: /about\n' }
+  const partly = noindexSite(delistedPages(oneDir))
+  const partlyProblems = (await checkLiveSite({ domain, files: builtFrom(oneDir), search: 'delisted', fetchImpl: partly.fetchImpl, waitMs: 0, ...quiet })).join('\n')
+  assert.match(partlyProblems, /robots\.txt blocks \/about /)
+  assert.doesNotMatch(partlyProblems, /blocks \/ \(/)
+
+  const mapped = { ...delistedFiles, 'robots.txt': 'User-agent: *\nAllow: /\nSitemap: https://sbmcdn.com/sitemap-index.xml\n' }
+  const withMap = noindexSite(delistedPages(mapped))
+  assert.match((await checkLiveSite({ domain, files: builtFrom(mapped), search: 'delisted', fetchImpl: withMap.fetchImpl, waitMs: 0, ...quiet })).join(' '), /names a Sitemap, but the site is delisted/)
+  assert.ok(!withMap.fetched.some((p) => p.includes('sitemap')))
+
+  // No header and no robots meta: the home page is not noindex.
+  const plainHome = { ...delistedFiles, 'index.html': '<html><head><title>home</title></head><body>home</body></html>' }
+  const bare = noindexSite(delistedPages(plainHome), null)
+  assert.match((await checkLiveSite({ domain, files: builtFrom(plainHome), search: 'delisted', fetchImpl: bare.fetchImpl, waitMs: 0, ...quiet })).join(' '), /home page is not noindex/)
+})
+
+test('delistedProblems checks every URL a built page is served at', () => {
+  assert.deepEqual(delistedProblems('User-agent: *\nAllow: /\n', { pages: ['index.html', 'about/index.html'], homeNoindex: true }), [])
+  const p = delistedProblems('User-agent: *\nDisallow: /about/index.html\n', { pages: ['index.html', 'about/index.html'], homeNoindex: true })
+  // The file's own URL and its trailing-slash form; /about itself stays open.
+  assert.deepEqual(p.map((x) => x.split(' ')[2]), ['/about/index.html', '/about/index.html/'])
+  assert.deepEqual(delistedProblems('', { pages: [], homeNoindex: true }), [])
+})
+
+test('indexed and noindex sites are checked as before whatever SITE_SEARCH holds unless it is exactly delisted', async () => {
+  const fetchImpl = fakeSite({ '/': files['index.html'], '/robots.txt': robots, '/sitemap-index.xml': files['sitemap-index.xml'] })
+  for (const search of [undefined, '', 'indexed', 'DELISTED']) {
+    assert.deepEqual(await checkLiveSite({ domain, files: built, search, fetchImpl, waitMs: 0, ...quiet }), [])
+  }
+  const closed = 'User-agent: *\nDisallow: /\n'
+  const closedBuild = built.map((f) => (f.path === 'robots.txt' ? { ...f, size: closed.length, sha256: hashes(Buffer.from(closed)).sha256 } : f))
+  const noindexOk = noindexSite({ '/': files['index.html'], '/robots.txt': closed })
+  assert.deepEqual(await checkLiveSite({ domain, files: closedBuild, search: 'indexed', fetchImpl: noindexOk.fetchImpl, waitMs: 0, ...quiet }), [])
 })
 
 test('the deployment payload names the commit, PR, approver and manifest', () => {
