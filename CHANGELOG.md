@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.16.0](https://github.com/CoderizeHQ/actions/compare/v1.15.3...v1.16.0) (2026-12-06)
+
+
+### Features
+
+* **ci-site:** add a delisted SEO mode for sites leaving search ([#82](https://github.com/CoderizeHQ/actions/issues/82)) ([a86aae4](https://github.com/CoderizeHQ/actions/commit/a86aae41bf2976ccf54035d3e462b6a12e278ea5))
+
 ## [1.15.3](https://github.com/CoderizeHQ/actions/compare/v1.15.2...v1.15.3) (2026-12-04)
 
 
