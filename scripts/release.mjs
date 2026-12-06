@@ -45,9 +45,9 @@
 //    `delisted` exception, a public site leaving search: its repo's SITE_SEARCH Actions variable, which only platform's
 //    tofu sets, is exactly `delisted`) gets the same header but is the opposite case: robots.txt must stay open to
 //    every crawler for every built page, so crawlers see each page's noindex and drop it, and name no sitemap, and
-//    every page the release publishes must be served noindex (its own X-Robots-Tag header or robots meta), except
-//    redirect and error pages, as ci-site's delisted mode excepts them; no sitemap is fetched (delistedProblems,
-//    delistedLivePages);
+//    every page the release publishes must answer 200 noindex at its own key (its own X-Robots-Tag header or robots
+//    meta; an HTTP redirect is never followed, so a 3xx fails), except meta-refresh redirect and error pages, as
+//    ci-site's delisted mode excepts them; no sitemap is fetched (delistedProblems, delistedLivePages);
 // 6. records it all as a GitHub deployment to `live`, created once the manifest is read (its payload names the commit,
 //    the release PR, the approver and the manifest hash) and marked successful or failed at the end.
 //
@@ -436,7 +436,7 @@ export function robotsProblems(text, { noindex = false } = {}) {
  * (scripts/lib/robots.mjs blockedPaths, under every reading), so crawlers see each page's noindex and drop it; it
  * names no sitemap; and every page delistedLivePages read from live is noindex, or a redirect or error page.
  * @param {string} text robots.txt
- * @param {{ pages: string[], live?: { file: string, shown: string, status: number, noindex: boolean, redirect: boolean }[] }} opts
+ * @param {{ pages: string[], live?: { file: string, shown: string, status: number, location?: string | null, noindex: boolean, redirect: boolean }[] }} opts
  *   pages: the built pages' keys (index.html, about/index.html, ...); live: what delistedLivePages read
  */
 export function delistedProblems(text, { pages, live = [] }) {
@@ -448,7 +448,8 @@ export function delistedProblems(text, { pages, live = [] }) {
   }
   if (delistedRobots(text).sitemaps.length) problems.push(`robots.txt names a Sitemap, ${why}`)
   for (const p of live) {
-    if (p.status !== 200) problems.push(`${p.shown} answered ${p.status}, so its noindex can't be checked, ${why}: every page must be served noindex`)
+    if (p.status >= 300 && p.status < 400) problems.push(`${p.shown} answered ${p.status}${p.location ? ` (a redirect to ${p.location})` : ''}, not the page, so its noindex can't be checked (redirects aren't followed), ${why}: every page must be served noindex`)
+    else if (p.status !== 200) problems.push(`${p.shown} answered ${p.status}, so its noindex can't be checked, ${why}: every page must be served noindex`)
     else if (!p.noindex && !p.redirect) problems.push(`${p.shown} is not noindex (no X-Robots-Tag: noindex and no robots meta), ${why}: every page must be noindex`)
   }
   return problems
@@ -462,17 +463,20 @@ const noindexHeader = (res) => /(^|[\s,])(noindex|none)($|[\s,])/i.test(res.head
  * built ones: noindex is the response's own X-Robots-Tag (noindex or none) or the page's robots/googlebot meta
  * (seoCheck readDelistedPage, the same reader), and a page whose head refreshes at once to another URL is a redirect
  * (seoCheck delistedRedirect), which needs no noindex. Error pages (404.html, 500.html: seoCheck ERROR_FILES) are
- * skipped, as ci-site skips them. Each page is fetched at its own object key (`/about/index.html`), which the live router
- * serves as it is (seoCheck servedUrls), so two files sharing a URL path are each read; the home page reuses `home`.
- * @param {{ files: string[], home: { status: number, headers?: Headers, body: Buffer }, get: (url: string) => Promise<{ status: number, headers?: Headers, body: Buffer }>, host: string, origin: string }} opts
+ * skipped, as ci-site skips them. Each page is fetched at its own object key (`/about/index.html`; the home page at
+ * `/`), which the live router serves as it is (seoCheck servedUrls), so two files sharing a URL path are each read.
+ * `get` must not follow HTTP redirects (checkLiveSite passes one with redirect: 'manual'): a page key that answers a
+ * 3xx is a page live doesn't serve, so it fails as any non-200 does, and a redirect's destination (another page, or
+ * another host) is never fetched or credited with that page's noindex.
+ * @param {{ files: string[], get: (url: string) => Promise<{ status: number, headers?: Headers, body: Buffer }>, host: string, origin: string }} opts
  */
-export async function delistedLivePages({ files, home, get, host, origin }) {
+export async function delistedLivePages({ files, get, host, origin }) {
   const fileSet = new Set(files)
   const pages = files.filter((f) => isPage(f) && !ERROR_FILES.has(f)).sort()
   return pool(pages, LIVE_PAGE_FETCHES, async (file) => {
-    const res = file === 'index.html' ? home : await get(`https://${host}${crawlPath(`/${file}`)}`)
+    const res = await get(`https://${host}${file === 'index.html' ? '/' : crawlPath(`/${file}`)}`)
     const shown = file === 'index.html' ? 'the home page' : `/${file}`
-    if (res.status !== 200) return { file, shown, status: res.status, noindex: false, redirect: false }
+    if (res.status !== 200) return { file, shown, status: res.status, location: res.headers?.get?.('location') ?? null, noindex: false, redirect: false }
     const page = readDelistedPage(res.body.toString('utf8'))
     return { file, shown, status: 200, noindex: noindexHeader(res) || page.noindex, redirect: delistedRedirect(page.refresh, file, fileSet, origin, page.bases) }
   })
@@ -490,8 +494,8 @@ const sitemapsIn = (text) => [...text.matchAll(/^\s*sitemap\s*:\s*(\S+)/gim)].ma
  */
 export async function checkLiveSite({ domain, site, host = domain, files, search, fetchImpl = fetch, waitMs = 10 * 60_000, pollMs = 15_000, log = console.log }) {
   const byPath = new Map(files.map((f) => [f.path, f]))
-  const get = async (url) => {
-    const res = await fetchImpl(url, { redirect: 'follow', headers: { 'cache-control': 'no-cache' } })
+  const get = async (url, { follow = true } = {}) => {
+    const res = await fetchImpl(url, { redirect: follow ? 'follow' : 'manual', headers: { 'cache-control': 'no-cache' } })
     return { status: res.status, url: res.url || url, headers: res.headers, body: Buffer.from(await res.arrayBuffer()) }
   }
   const matches = (r, file) => r.status === 200 && (!byPath.has(file) || hashes(r.body).sha256 === byPath.get(file).sha256)
@@ -518,9 +522,9 @@ export async function checkLiveSite({ domain, site, host = domain, files, search
   const noindex = noindexHeader(home)
   if (search === 'delisted') {
     // Platform gives a delisted site the same noindex header, so this comes first. Every published page is read from
-    // live (not just the home page); no sitemap is fetched.
+    // live (not just the home page), each at its own key without following a redirect; no sitemap is fetched.
     const keys = files.map((f) => f.path)
-    const live = await delistedLivePages({ files: keys, home, get, host, origin: `https://${domain ?? host}` })
+    const live = await delistedLivePages({ files: keys, get: (url) => get(url, { follow: false }), host, origin: `https://${domain ?? host}` })
     problems.push(...delistedProblems(text, { pages: keys.filter(isPage), live }))
     return problems
   }

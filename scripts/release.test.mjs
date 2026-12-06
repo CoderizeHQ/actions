@@ -354,15 +354,60 @@ test("live checks of a delisted site skip redirect and error pages, as ci-site's
   assert.match((await delistedRun(delistedFiles, perPathSite(pages))).join('\n'), /\/about\/index\.html answered 404, so its noindex can't be checked/)
 })
 
-test('delistedLivePages fetches each page at its own percent-encoded key, the home page once', async () => {
+// A delisted site where some paths answer an HTTP redirect (redirects: pathname -> Location). Fetched with
+// redirect: 'follow', the fake serves the destination as fetch would (another host's included), with X-Robots-Tag:
+// noindex, so a check that follows would credit it; with 'manual' it answers the 301 itself.
+function redirectingSite(pages, redirects) {
+  const serve = fakeSite(pages)
+  const fetched = []
+  const fetchImpl = async (url, opts = {}) => {
+    const p = new URL(url).pathname
+    fetched.push({ url, redirect: opts.redirect })
+    if (Object.hasOwn(redirects, p)) {
+      const to = new URL(redirects[p], url).href
+      if (opts.redirect === 'follow') {
+        fetched.push({ url: to, redirect: 'follow' })
+        return { status: 200, url: to, headers: new Headers({ 'x-robots-tag': 'noindex' }), arrayBuffer: async () => Buffer.from(pages[p] ?? '<html><head><meta name="robots" content="noindex"></head></html>') }
+      }
+      return { status: 301, url, headers: new Headers({ location: redirects[p] }), arrayBuffer: async () => Buffer.from('') }
+    }
+    return { ...(await serve(url)), headers: new Headers({ 'x-robots-tag': 'noindex' }) }
+  }
+  return { fetchImpl, fetched }
+}
+
+test('live checks of a delisted site never follow an HTTP redirect at a page key, and fail it (W-2269 review)', async () => {
+  // /about/index.html answers 301 to a noindex page on another host: followed, its 200 and header would pass.
+  const offSite = redirectingSite(delistedPages(delistedFiles), { '/about/index.html': 'https://elsewhere.example/about' })
+  const problems = await delistedRun(delistedFiles, offSite)
+  assert.equal(problems.length, 1)
+  assert.match(problems[0], /^\/about\/index\.html answered 301 \(a redirect to https:\/\/elsewhere\.example\/about\), not the page, so its noindex can't be checked \(redirects aren't followed\)/)
+  assert.ok(!offSite.fetched.some((f) => f.url.startsWith('https://elsewhere.example')), 'the destination is never fetched')
+  assert.ok(offSite.fetched.filter((f) => new URL(f.url).pathname === '/about/index.html').every((f) => f.redirect === 'manual'))
+
+  // A redirect to a noindex page on the site itself fails the same way: the key must answer 200 on its own.
+  const onSite = redirectingSite(delistedPages(delistedFiles), { '/about/index.html': '/' })
+  assert.match((await delistedRun(delistedFiles, onSite)).join('\n'), /\/about\/index\.html answered 301 \(a redirect to \/\)/)
+
+  // The home page is read at / without following too, whatever the cache-wait loop saw.
+  const home = redirectingSite(delistedPages(delistedFiles), { '/': '/index.html' })
+  assert.match((await delistedRun(delistedFiles, home)).join('\n'), /the home page answered 301/)
+  assert.ok(home.fetched.some((f) => new URL(f.url).pathname === '/' && f.redirect === 'manual'))
+
+  // The meta-refresh exception still holds: a page whose own 200 body refreshes at once elsewhere needs no noindex.
+  const refresh = { ...delistedFiles, 'old/index.html': '<html><head><meta http-equiv="refresh" content="0; url=/about"><title>moved</title></head></html>' }
+  assert.deepEqual(await delistedRun(refresh, redirectingSite(delistedPages(refresh), {})), [])
+})
+
+test('delistedLivePages fetches each page at its own percent-encoded key, the home page at /', async () => {
   const fetched = []
   const get = async (url) => {
     fetched.push(url)
-    return { status: 200, body: Buffer.from('<html><head><meta name="robots" content="noindex"></head></html>') }
+    const home = new URL(url).pathname === '/'
+    return { status: 200, body: Buffer.from(home ? '<html><head><title>home</title></head></html>' : '<html><head><meta name="robots" content="noindex"></head></html>') }
   }
-  const home = { status: 200, body: Buffer.from('<html><head><title>home</title></head></html>') }
-  const live = await delistedLivePages({ files: ['index.html', 'café/index.html', 'robots.txt', '404.html'], home, get, host: 'd123.cloudfront.net', origin: 'https://example.com' })
-  assert.deepEqual(fetched, ['https://d123.cloudfront.net/caf%C3%A9/index.html'])
+  const live = await delistedLivePages({ files: ['index.html', 'café/index.html', 'robots.txt', '404.html'], get, host: 'd123.cloudfront.net', origin: 'https://example.com' })
+  assert.deepEqual(fetched.sort(), ['https://d123.cloudfront.net/', 'https://d123.cloudfront.net/caf%C3%A9/index.html'])
   assert.deepEqual(
     live.map((p) => [p.shown, p.noindex]),
     [
