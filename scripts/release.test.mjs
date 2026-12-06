@@ -20,6 +20,7 @@ import {
   holdLine,
   isSiteHost,
   KINDS,
+  noindexForEveryCrawler,
   publishLive,
   robotsProblems,
   verify,
@@ -316,7 +317,7 @@ test('live checks of a delisted site read every published page, not just the hom
   const metaHome = perPathSite(delistedPages(leaky))
   const problems = await delistedRun(leaky, metaHome)
   assert.equal(problems.length, 1)
-  assert.match(problems[0], /^\/about\/index\.html is not noindex \(no X-Robots-Tag: noindex and no robots meta\)/)
+  assert.match(problems[0], /^\/about\/index\.html is not noindex \(no X-Robots-Tag noindex for every crawler or Googlebot, and no robots meta\)/)
   assert.ok(metaHome.fetched.includes('/about/index.html'))
   // The home page's header doesn't stand in for another page's: each response is read on its own.
   const headerHomeOnly = perPathSite(delistedPages(leaky), { '/': 'noindex' })
@@ -397,6 +398,57 @@ test('live checks of a delisted site never follow an HTTP redirect at a page key
   // The meta-refresh exception still holds: a page whose own 200 body refreshes at once elsewhere needs no noindex.
   const refresh = { ...delistedFiles, 'old/index.html': '<html><head><meta http-equiv="refresh" content="0; url=/about"><title>moved</title></head></html>' }
   assert.deepEqual(await delistedRun(refresh, redirectingSite(delistedPages(refresh), {})), [])
+})
+
+test('live checks of a delisted site read the first / and robots.txt without following a redirect either (W-2269 review)', async () => {
+  // Every request a delisted check makes uses redirect: 'manual', the cache-wait loop's included.
+  const plain = redirectingSite(delistedPages(delistedFiles), {})
+  assert.deepEqual(await delistedRun(delistedFiles, plain), [])
+  assert.ok(plain.fetched.length > 0 && plain.fetched.every((f) => f.redirect === 'manual'))
+  // robots.txt answering a 301 to another host: never fetched there, and it fails as not this build's robots.txt.
+  const robotsAway = redirectingSite(delistedPages(delistedFiles), { '/robots.txt': 'https://elsewhere.example/robots.txt' })
+  assert.match((await delistedRun(delistedFiles, robotsAway)).join('\n'), /robots\.txt \(301\) isn't this build's robots\.txt/)
+  assert.ok(!robotsAway.fetched.some((f) => f.url.startsWith('https://elsewhere.example')))
+  // The home page answering a 301 to another host: the first read doesn't follow it either.
+  const homeAway = redirectingSite(delistedPages(delistedFiles), { '/': 'https://elsewhere.example/' })
+  const problems = (await delistedRun(delistedFiles, homeAway)).join('\n')
+  assert.match(problems, /the home page \(301\) isn't this build's index\.html/)
+  assert.ok(!homeAway.fetched.some((f) => f.url.startsWith('https://elsewhere.example')))
+  // An indexed site's cache-wait reads still follow, as before.
+  const indexed = noindexSite({ '/': files['index.html'], '/robots.txt': robots, '/sitemap-index.xml': files['sitemap-index.xml'] }, null)
+  const seen = []
+  const follows = async (url, opts) => (seen.push(opts.redirect), indexed.fetchImpl(url, opts))
+  assert.deepEqual(await checkLiveSite({ domain, files: built, fetchImpl: follows, waitMs: 0, ...quiet }), [])
+  assert.ok(seen.length > 0 && seen.every((r) => r === 'follow'))
+})
+
+test("a delisted page's X-Robots-Tag counts only when it is for every crawler or for Googlebot (W-2269 review)", async () => {
+  // Pages with no robots meta, so the header alone decides.
+  const bare = {
+    'index.html': '<html><head><title>home</title></head><body>home</body></html>',
+    'about/index.html': '<html><head><title>about</title></head><body>about</body></html>',
+    'robots.txt': 'User-agent: *\nAllow: /\n',
+  }
+  const run = (aboutTag) => delistedRun(bare, perPathSite(delistedPages(bare), { '/': 'noindex', '/about/index.html': aboutTag }))
+  // The regression: a header whose only noindex is for another crawler leaves the page indexable by Googlebot.
+  const other = await run('otherbot: noindex')
+  assert.equal(other.length, 1)
+  assert.match(other[0], /^\/about\/index\.html is not noindex/)
+  assert.match((await run('otherbot: noindex, nofollow')).join('\n'), /\/about\/index\.html is not noindex/)
+  assert.match((await run('googlebot-news: noindex')).join('\n'), /\/about\/index\.html is not noindex/)
+  // For every crawler, or for Googlebot, it counts.
+  for (const tag of ['noindex', 'NoIndex, nofollow', 'none', 'googlebot: noindex', 'Googlebot: none', 'otherbot: nofollow, googlebot: noindex', 'max-snippet: 20, noindex']) {
+    assert.deepEqual(await run(tag), [], tag)
+  }
+})
+
+test('noindexForEveryCrawler reads crawler-scoped X-Robots-Tag rules', () => {
+  for (const v of ['noindex', 'none', 'noindex, nofollow', 'nofollow, noindex', 'googlebot: noindex', 'GOOGLEBOT : none', 'unavailable_after: 25 Jun 2030 15:00:00 PST, noindex', 'max-image-preview: large, noindex', 'bingbot: nofollow, googlebot: noindex']) {
+    assert.equal(noindexForEveryCrawler(v), true, v)
+  }
+  for (const v of [undefined, null, '', 'nofollow', 'otherbot: noindex', 'otherbot: noindex, nofollow', 'otherbot: nofollow, noindex', 'googlebot-news: noindex', 'googlebot: noindex-ish', 'noindexing', 'max-snippet: noindex']) {
+    assert.equal(noindexForEveryCrawler(v), false, String(v))
+  }
 })
 
 test('delistedLivePages fetches each page at its own percent-encoded key, the home page at /', async () => {

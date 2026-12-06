@@ -45,8 +45,9 @@
 //    `delisted` exception, a public site leaving search: its repo's SITE_SEARCH Actions variable, which only platform's
 //    tofu sets, is exactly `delisted`) gets the same header but is the opposite case: robots.txt must stay open to
 //    every crawler for every built page, so crawlers see each page's noindex and drop it, and name no sitemap, and
-//    every page the release publishes must answer 200 noindex at its own key (its own X-Robots-Tag header or robots
-//    meta; an HTTP redirect is never followed, so a 3xx fails), except meta-refresh redirect and error pages, as
+//    every page the release publishes must answer 200 noindex at its own key (its own X-Robots-Tag header, unscoped or
+//    for Googlebot, or robots meta; an HTTP redirect is never followed, the first home page and robots.txt reads
+//    included, so a 3xx fails), except meta-refresh redirect and error pages, as
 //    ci-site's delisted mode excepts them; no sitemap is fetched (delistedProblems, delistedLivePages);
 // 6. records it all as a GitHub deployment to `live`, created once the manifest is read (its payload names the commit,
 //    the release PR, the approver and the manifest hash) and marked successful or failed at the end.
@@ -450,7 +451,7 @@ export function delistedProblems(text, { pages, live = [] }) {
   for (const p of live) {
     if (p.status >= 300 && p.status < 400) problems.push(`${p.shown} answered ${p.status}${p.location ? ` (a redirect to ${p.location})` : ''}, not the page, so its noindex can't be checked (redirects aren't followed), ${why}: every page must be served noindex`)
     else if (p.status !== 200) problems.push(`${p.shown} answered ${p.status}, so its noindex can't be checked, ${why}: every page must be served noindex`)
-    else if (!p.noindex && !p.redirect) problems.push(`${p.shown} is not noindex (no X-Robots-Tag: noindex and no robots meta), ${why}: every page must be noindex`)
+    else if (!p.noindex && !p.redirect) problems.push(`${p.shown} is not noindex (no X-Robots-Tag noindex for every crawler or Googlebot, and no robots meta), ${why}: every page must be noindex`)
   }
   return problems
 }
@@ -458,9 +459,36 @@ export function delistedProblems(text, { pages, live = [] }) {
 const LIVE_PAGE_FETCHES = 8
 const noindexHeader = (res) => /(^|[\s,])(noindex|none)($|[\s,])/i.test(res.headers?.get?.('x-robots-tag') ?? '')
 
+// X-Robots-Tag rules that take a value after a colon, so `max-snippet: 20` isn't read as a crawler named max-snippet.
+const VALUE_RULES = new Set(['max-snippet', 'max-image-preview', 'max-video-preview', 'unavailable_after'])
+
+/**
+ * Whether an X-Robots-Tag value tells every crawler, or Googlebot, not to index the page (delisted mode; the same
+ * crawlers seoCheck readDelistedPage's robots and googlebot meta cover). A `<crawler>: ` prefix scopes that rule and
+ * every later one, until the next prefix, to that crawler (Google's X-Robots-Tag syntax), so
+ * `otherbot: noindex` doesn't count and `googlebot: noindex` does. fetch joins repeated headers with ", ", which
+ * loses where one header ended: a crawler prefix then also scopes the next header's rules, so the reading can only
+ * miss a noindex (the page fails), never invent one.
+ * @param {string | null | undefined} value
+ */
+export function noindexForEveryCrawler(value) {
+  let scope = null
+  for (const part of (value ?? '').split(',')) {
+    let rule = part.trim().toLowerCase()
+    const m = /^([^\s:]+)\s*:\s*(.*)$/.exec(rule)
+    if (m && !VALUE_RULES.has(m[1])) {
+      scope = m[1]
+      rule = m[2].trim()
+    }
+    if ((scope === null || scope === 'googlebot') && (rule === 'noindex' || rule === 'none')) return true
+  }
+  return false
+}
+
 /**
  * Reads every page a delisted release publishes (lib/build.mjs isPage) from live, as ci-site's delisted mode reads the
- * built ones: noindex is the response's own X-Robots-Tag (noindex or none) or the page's robots/googlebot meta
+ * built ones: noindex is the response's own X-Robots-Tag (noindex or none, for every crawler or Googlebot:
+ * noindexForEveryCrawler, so `otherbot: noindex` doesn't count) or the page's robots/googlebot meta
  * (seoCheck readDelistedPage, the same reader), and a page whose head refreshes at once to another URL is a redirect
  * (seoCheck delistedRedirect), which needs no noindex. Error pages (404.html, 500.html: seoCheck ERROR_FILES) are
  * skipped, as ci-site skips them. Each page is fetched at its own object key (`/about/index.html`; the home page at
@@ -478,7 +506,7 @@ export async function delistedLivePages({ files, get, host, origin }) {
     const shown = file === 'index.html' ? 'the home page' : `/${file}`
     if (res.status !== 200) return { file, shown, status: res.status, location: res.headers?.get?.('location') ?? null, noindex: false, redirect: false }
     const page = readDelistedPage(res.body.toString('utf8'))
-    return { file, shown, status: 200, noindex: noindexHeader(res) || page.noindex, redirect: delistedRedirect(page.refresh, file, fileSet, origin, page.bases) }
+    return { file, shown, status: 200, noindex: noindexForEveryCrawler(res.headers?.get?.('x-robots-tag')) || page.noindex, redirect: delistedRedirect(page.refresh, file, fileSet, origin, page.bases) }
   })
 }
 
@@ -504,9 +532,12 @@ export async function checkLiveSite({ domain, site, host = domain, files, search
   const until = Date.now() + waitMs
   let home
   let robots
+  // A delisted site's live checks never follow an HTTP redirect, from the first request on (delistedLivePages): a 3xx
+  // here is simply not this build's file, so the loop waits it out and then fails it.
+  const follow = search !== 'delisted'
   for (;;) {
-    home = await get(`https://${host}/`)
-    robots = await get(`https://${host}/robots.txt`)
+    home = await get(`https://${host}/`, { follow })
+    robots = await get(`https://${host}/robots.txt`, { follow })
     if (matches(home, 'index.html') && matches(robots, 'robots.txt')) break
     if (Date.now() >= until) break
     log('waiting for the live cache to serve the new build…')
