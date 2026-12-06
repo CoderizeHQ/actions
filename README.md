@@ -122,11 +122,13 @@ In this order, so nothing from the site runs before the checks on its committed 
      least as long opens every query that `Disallow` closes (an identical pair, like `Disallow: /about?ref=directory$`
      and `Allow: /about?ref=directory$`, passes). Only an `Allow` every crawler reads counts: its value must be an RFC 9309
      path-pattern (a `/`, then no space or control character), read with only spaces and tabs trimmed as RFC 9309 says, so
-     `Allow: *`, or `Allow: /` with a vertical tab or form feed after it or in its comment, opens nothing and ends its run, and its
+     `Allow: *`, or `Allow: /` with a vertical tab or form feed after it or in its comment, or with a byte that isn't
+     valid UTF-8 anywhere on its line, opens nothing and ends its run, and its
      line must end within the first 500 KiB, all Google parses (a `Disallow` past that still counts). Keys and values are trimmed of ASCII whitespace only, as Google's parser does,
      so a non-breaking space at the end of an `Allow` stays in it and the `Allow` opens nothing. A `Disallow`
      holding a percent-encoding is also read decoded against the page's path (`Disallow: /a%2Bb` closes `/a+b` in
-     some form), and no `Allow` reopens that.
+     some form), and only an identical `Allow` reopens that (`Disallow: /about?ref=a%20b$` beside
+     `Allow: /about?ref=a%20b$` passes).
      A `Disallow` only some crawlers read as one (Google's misspellings, a missing colon) stands alone, so no `Allow`
      opens it; rules before the first `User-agent` count; Google's extra `Allow` for `/index.html` is not granted. So
      `Disallow: /` beside `Allow: /` passes and `Disallow: /*` fails: crawlers have to reach each page to see its
@@ -139,7 +141,8 @@ In this order, so nothing from the site runs before the checks on its committed 
      the end of the page doesn't count. SVG and MathML are followed element by element (a CDATA section there is
      text), and so is HTML inside an SVG `<foreignObject>`, `<title>` or `<desc>` or a MathML `<mi>`, `<mo>`, `<mn>`,
      `<ms>` or `<mtext>`, with any SVG or MathML nested in it and any table or select there that holds only its own
-     parts, so a meta after a closed `<template><svg></svg></template>`,
+     parts (the end tags HTML implies there, like an `<option>`'s at `</select>` or a cell's at `</table>`, included),
+     so a meta after a closed `<template><svg></svg></template>`,
      `<svg><foreignObject><div><svg></svg></div></foreignObject></svg>`,
      `<svg><foreignObject><table></table></foreignObject></svg>` or `<math><mtext><span>x</span></mtext></math>`
      counts. A meta inside a `<select>` doesn't count, one after the select
@@ -147,8 +150,9 @@ In this order, so nothing from the site runs before the checks on its committed 
      markup the reader doesn't model (a start tag in a MathML `<annotation-xml>`, a template inside an integration
      point, anything but a table's or select's own parts right inside one there, an end tag that closes foreign content
      or an integration point's HTML some other way) no meta counts. A meta right after `</head>` is the head's (HTML
-     puts it there). A body meta doesn't count when a `<frameset>` throws the body away, one inside a `<template>`
-     included; one HTML ignores (after a `<body>` tag, text that isn't whitespace once character references are
+     puts it there, and whitespace written as a character reference keeps it there). A body meta doesn't count when a
+     `<frameset>` throws the body away; one HTML ignores (after a `<body>` tag, a `<template>`, text that isn't
+     whitespace once character references are
      decoded, or an element such as `<img>`, `<input>` or `<select>`, in the body or inside an integration point)
      takes nothing. The name must be exactly `robots` or `googlebot` (any case), and the content
      holds `noindex` or `none` once character references are decoded. Each page without one is named. Every built

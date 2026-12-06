@@ -416,8 +416,12 @@ test('delisted mode: inert markup is not the page\'s, and an active noindex meta
     ['in an implied body before a frameset, after a tab written as a named reference', `<title>T</title><div>&Tab;&#x0A;</div>${meta}<frameset></frameset>`],
     ['in an implied body before a frameset, after a NUL', `<title>T</title><div>\0</div>${meta}<frameset></frameset>`],
     ['in an implied body before a frameset, after a CDATA space in an svg', `<title>T</title><svg><![CDATA[ ]]></svg>${meta}<frameset></frameset>`],
-    // A <frameset> in a body <template> still reaches HTML's in-body rules, which throw the body away.
-    ['in an implied body before a frameset in a template', `<title>T</title><div></div>${meta}<template><frameset></frameset></template>`],
+    // An <option> or a <p> left open closes with its select or div, but a <span> or a <b> left open in a <p> or a <li>
+    // isn't closed by the reader on the way (a <b> is reopened later), so it stays unsure.
+    ['after a <foreignObject> whose p holds an open b at </div>', head('', `<svg><foreignObject><div><p><b>x</div></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> whose heading is closed by another heading', head('', `<svg><foreignObject><h1>x</h2></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> whose select holds an option and is closed by </div>', head('', `<svg><foreignObject><div><select><option>A</div></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> whose table row holds a div', head('', `<svg><foreignObject><table><tr><div></div></tr></table></foreignObject></svg>${meta}`)],
     // After `</head>` a <noscript> starts the body, so the meta after it is the body's, and the frameset drops it.
     ['in an implied body after </head> and a noscript, before a frameset', `<head><title>T</title></head><noscript></noscript>${meta}<frameset></frameset>`],
     ['inside an SVG <foreignObject>', head('', `<svg><foreignObject><div>${meta}</div></foreignObject></svg>`)],
@@ -487,12 +491,35 @@ test('delisted mode: inert markup is not the page\'s, and an active noindex meta
     // A meta right after `</head>` goes in the head (HTML's after-head rules), so a later <frameset> doesn't drop it.
     ['after </head>, before a frameset', `<head><title>T</title></head>${meta}<frameset></frameset>`],
     ['after </head> and whitespace and a link, before a frameset', `<head><title>T</title></head>\n<link rel=icon href=/i.png> ${meta}<frameset></frameset>`],
+    // Whitespace written as a character reference is whitespace to tree construction: it keeps after-head mode.
+    ['after </head> and a space written as a reference, before a frameset', `<head><title>T</title></head>&#32;${meta}<frameset></frameset>`],
+    ['after </head> and a tab and a newline written as references, before a frameset', `<head><title>T</title></head>&Tab;&#x0A;${meta}<frameset></frameset>`],
+    // A letter written as a reference there starts the body, and as text it sets frameset-ok to not ok too.
+    ['in an implied body after </head> and a letter written as a reference, before a frameset', `<head><title>T</title></head>&#120;${meta}<frameset></frameset>`],
+    // A <template> sets frameset-ok to not ok as it opens (HTML's in-head rule, which the body uses too), so a
+    // <frameset> after it, inside it or not, is ignored and the body stays.
+    ['in an implied body before a frameset in a template', `<title>T</title><div></div>${meta}<template><frameset></frameset></template>`],
+    ['in an implied body after a template, before a frameset', `<title>T</title><div></div>${meta}<template></template><frameset></frameset>`],
+    ['in an implied body after a head template, before a frameset', `<head><title>T</title><template></template></head><div></div>${meta}<frameset></frameset>`],
     // A table or a select inside an integration point that closes as it opened leaves HTML in the body again.
     ['after a <foreignObject> holding a table', head('', `<svg><foreignObject><table></table></foreignObject></svg>${meta}`)],
     ['after a <foreignObject> holding a table with rows and cells', head('', `<svg><foreignObject><table><tbody><tr><td><b>x</b></td><th>y</th></tr></tbody><tr> <td></td></tr></table></foreignObject></svg>${meta}`)],
     ['after a <foreignObject> holding a select', head('', `<svg><foreignObject><select></select></foreignObject></svg>${meta}`)],
     ['after a <foreignObject> holding a select with options', head('', `<svg><foreignObject><select><optgroup label=g><option>a</option></optgroup></select></foreignObject></svg>${meta}`)],
     ['after a MathML <mtext> holding a table', head('', `<math><mtext><table><tr><td>1</td></tr></table></mtext></math>${meta}`)],
+    // The end tags HTML implies inside an integration point: an <option> or <optgroup> at `</select>`, the cells, rows
+    // and sections at `</table>` (and the <tbody> and <tr> HTML adds for a bare <td>), a <p>, <li>, <dd> or <dt>
+    // closed by the next one or by its parent's end tag, and a <span> at `</div>`.
+    ['after a <foreignObject> select whose option is closed by </select>', `<body><svg><foreignObject><select><option>A</select></foreignObject></svg>${meta}`],
+    ['after a <foreignObject> select whose options close each other', head('', `<svg><foreignObject><select><option>A<option>B<optgroup label=g><option>C<optgroup label=h><option>D</optgroup></select></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> table whose row and cell close at </table>', head('', `<svg><foreignObject><table><tr><td><p>x</table></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> table of bare cells', head('', `<svg><foreignObject><table><td>a<td><b>b</b><th>c<tr><td>d</tr></table></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> table with a caption, columns and sections', head('', `<svg><foreignObject><table><caption>c<col><colgroup><col></colgroup><thead><tr><th>h<tbody><tr><td>x</tbody><tfoot><td>f</table></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> whose p is closed by </div>', head('', `<svg><foreignObject><div><p>x</div></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> whose p is closed by a div', head('', `<svg><foreignObject><p>a<div>b</div><p>c<p>d</p></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> whose span is closed by </div>', head('', `<svg><foreignObject><div><span>x</div></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> whose list items close each other', head('', `<svg><foreignObject><ul><li>a<li><p>b</ul><dl><dt>t<dd>d<dt>u</dl></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> whose heading is closed by a heading', head('', `<svg><foreignObject><h1>a<h2>b</h2></foreignObject></svg>${meta}`)],
     // HTML inside an SVG <foreignObject> (or an SVG <title> or <desc>) is followed element by element.
     ['after an SVG <foreignObject> with markup', head('', `<svg><foreignObject><div></div></foreignObject></svg>${meta}`)],
     ['after an SVG <foreignObject> with nested markup and voids', head('', `<svg><foreignObject><div class=x><p>Hi <b>there</b><br><img src=a.png/></p><style>p{}</style><a href="/a">a</a></div></foreignObject></svg>${meta}`)],
@@ -607,9 +634,10 @@ test('delisted mode reads a page with HTML parsing rules: a template slash, a ta
   assert.equal(readDelistedPage(head(`<script><!--<script></script>${meta}--></script>`)).noindex, false)
   assert.equal(readDelistedPage(head(`<script><!-- x --></script>${meta}`)).noindex, true)
   assert.equal(readDelistedPage(head(`<script>a<b</script>${meta}`)).noindex, true)
-  // Text that is a character reference ends the head even if it decodes to a space (fail safe): a refresh after it
-  // isn't read, and the meta after it counts as the body's.
-  assert.equal(readDelistedPage(head(`&#32;<meta http-equiv="refresh" content="0; url=/about">`)).refresh, null)
+  // Tree construction sees a character reference decoded: one to a space keeps the head open, so a refresh after it
+  // is read; one to a letter ends the head, so a refresh after it isn't.
+  assert.deepEqual(readDelistedPage(head(`&#32;<meta http-equiv="refresh" content="0; url=/about">`)).refresh, { delay: 0, url: '/about' })
+  assert.equal(readDelistedPage(head(`&#120;<meta http-equiv="refresh" content="0; url=/about">`)).refresh, null)
   assert.equal(readDelistedPage(head(`&#32;${meta}`)).noindex, true)
 })
 
@@ -678,6 +706,27 @@ test('delisted mode checks every page the release publishes: .htm and upper-case
   }
 })
 
+test('delisted mode, end to end: a robots.txt Allow holding a byte that is not valid UTF-8 opens nothing', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'seo-'))
+  try {
+    mkdirSync(path.join(dir, 'dist'))
+    writeFileSync(path.join(dir, 'dist', 'index.html'), page({ title: 'Home', canonical: null, extra: noindexMeta }))
+    const run = (robots) => {
+      writeFileSync(path.join(dir, 'dist', 'robots.txt'), robots)
+      return spawnSync(process.execPath, [new URL('./seoCheck.mjs', import.meta.url).pathname], { cwd: dir, env: { PATH: process.env.PATH, SEARCH: 'delisted', DELISTED_SITE_URL: 'https://x.com' }, encoding: 'utf8' })
+    }
+    // The raw bytes: `Allow: / #` and 0xFF, which no UTF-8 decoder reads as a character.
+    const bad = run(Buffer.concat([Buffer.from('User-agent: *\nDisallow: /\nAllow: / #'), Buffer.from([0xff]), Buffer.from('\n')]))
+    assert.equal(bad.status, 1)
+    assert.match(bad.stdout, /::error::robots\.txt blocks \/ \(line 2, Disallow: \/, in as written reading\)/)
+    // The same file with a valid UTF-8 comment passes.
+    const good = run(Buffer.from('User-agent: *\nDisallow: /\nAllow: / # é\n'))
+    assert.equal(good.status, 0, good.stdout)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('delisted mode: a byte order mark is not text, and a page named with # or ? still resolves its refresh', () => {
   assert.equal(readDelistedPage('﻿<!doctype html><head><title>T</title><meta name="robots" content="noindex"></head>').noindex, true)
   const files = new Set(['a#b/index.html', 'about/index.html'])
@@ -717,6 +766,12 @@ test('delisted mode: a page requested with a query string must be crawlable too'
   assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref=directory$\nAllow: /about?ref=directory$\n'), [])
   assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref=directory\nAllow: /about?ref=directory\n'), [])
   assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref*\nAllow: /about?ref*\n'), [])
+  // An identical pair holding a percent-encoding passes too: the Allow ties the Disallow in every form and reading,
+  // the decoded one included. A Disallow read decoded with a different Allow still blocks.
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref=a%20b$\nAllow: /about?ref=a%20b$\n'), [])
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref=a%20b\nAllow: /about?ref=a%20b\n'), [])
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref=a%20b$\nAllow: /about?ref=a%20B$\n').length > 0, true)
+  assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref=a%20b$\nAllow: /about?ref=a+b$\n').length > 0, true)
   // One that is longer and still covers them passes; one that misses the Disallow's one URL doesn't.
   assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref$\nAllow: /about?re*$\n'), [])
   assert.deepEqual(problems('User-agent: *\nDisallow: /about?ref$\nAllow: /about?ref=$\n'), [queried('/about', 2, 'Disallow: /about?ref$')])
@@ -753,6 +808,12 @@ test('delisted mode: only an Allow every crawler reads reopens what a Disallow c
     const robots = `User-agent: *\nDisallow: /\n${line}\nAllow: /\n`
     assert.deepEqual(problems(robots), all.map((p) => blocks(p, 2, 'Disallow: /')), JSON.stringify(line))
     assert.deepEqual(delistedRobots(robots).runs.map((r) => r.map((x) => x.raw)), [['Disallow: /'], ['Allow: /']], JSON.stringify(line))
+  }
+  // A byte that isn't valid UTF-8 on an Allow line (U+FFFD once decoded, as the CLI decodes the file) makes it one a
+  // strict parser may drop: it opens nothing and ends its run, in its comment or its path.
+  for (const bytes of [[...Buffer.from('Allow: / #'), 0xff], [...Buffer.from('Allow: /'), 0xc3], [...Buffer.from('Allow: /'), 0xff, ...Buffer.from(' # x')]]) {
+    const robots = Buffer.concat([Buffer.from('User-agent: *\nDisallow: /\n'), Buffer.from(bytes), Buffer.from('\nAllow: /\n')]).toString('utf8')
+    assert.deepEqual(problems(robots), all.map((p) => blocks(p, 2, 'Disallow: /')), JSON.stringify(bytes))
   }
   // A comment of printable characters, tabs, spaces and more `#`s is fine, after a path or an empty Allow.
   for (const line of ['Allow: / # open\tit all ## é', 'Allow: /#x', 'Allow: # nothing\nAllow: /']) {

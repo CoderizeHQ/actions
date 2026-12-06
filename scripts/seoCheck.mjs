@@ -35,9 +35,10 @@
 //   not inside a <select> (one after the select closes counts: its `</select>`, or an <input> that closes it first),
 //   not after markup the reader doesn't model (a start tag in a MathML <annotation-xml>, one in an integration point it
 //   doesn't follow there, an end tag that closes foreign content or an integration point's HTML another way; a table
-//   or select there that closes as it opened is followed), and not in a body a <frameset> throws away (one HTML
-//   ignores, after a <body> tag, decoded text or an element such as <img>, in the body or an integration point,
-//   doesn't; one in a template still does). A meta right after `</head>` is the head's, as HTML puts it there. Each
+//   or select there that closes as it opened is followed, and so are the end tags HTML implies there, an <option>'s at
+//   `</select>` or a cell's at `</table>`), and not in a body a <frameset> throws away (one HTML ignores, after a
+//   <body> tag, a <template>, decoded text or an element such as <img>, in the body or an integration point, doesn't).
+//   A meta right after `</head>` (and whitespace, `&#32;` included) is the head's, as HTML puts it there. Each
 //   page without one is named.
 //   Every built file is checked on its own, even when two share a URL path (guide.html, guide.html/index.html), and
 //   only 404.html and 500.html themselves are error pages.
@@ -411,9 +412,9 @@ const MATH_TEXT_POINTS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext'])
 const SELECT_CLOSERS = new Set(['input', 'keygen', 'textarea', 'select'])
 
 // Start tags the body's rules answer by setting the frameset-ok flag to "not ok", after which a <frameset> is ignored
-// and the body stays (an `<input type=hidden>` doesn't). Only these, a <body> start tag and text are counted, so a
+// and the body stays (an `<input type=hidden>` doesn't; a <template> does, in the head too). Only these, a <body> start tag and text are counted, so a
 // flag the reader misses only keeps it treating a later <frameset> as throwing the body away.
-const FRAMESET_NOT_OK = new Set('applet area body br button dd dt embed hr iframe image img input keygen li listing marquee object pre select table textarea wbr xmp'.split(' '))
+const FRAMESET_NOT_OK = new Set('applet area body br button dd dt embed hr iframe image img input keygen li listing marquee object pre select table template textarea wbr xmp'.split(' '))
 
 // HTML start tags that leave no open element (void elements, and col and frame, which the body ignores).
 const VOID = new Set('area base basefont bgsound br col embed frame hr image img input keygen link meta param source track wbr'.split(' '))
@@ -433,6 +434,58 @@ const TABLE_PARTS = new Set('caption col colgroup tbody td tfoot th thead tr'.sp
 
 // A <select> inside an integration point is followed while it holds only <option>s and <optgroup>s (and text).
 const SELECT_CONTEXT = new Set(['select', 'optgroup', 'option'])
+
+const TABLE_SECTIONS = new Set(['tbody', 'thead', 'tfoot'])
+
+// The elements HTML's "generate implied end tags" closes: an end tag (or a start tag) that closes an element below
+// them closes these on the way.
+const IMPLIED_END = new Set('dd dt li optgroup option p rb rp rt rtc'.split(' '))
+
+// The elements a <li>, <dd> or <dt> start tag looks past for an open one to close (HTML's in-body rules stop at any
+// other special element; they also look past ordinary elements like <span>, which the reader doesn't, so it then keeps
+// the open one, as if nothing closed: it only ever keeps open what a browser may have closed, never the other way).
+const LIST_ITEM_PASS = new Set('address div p option optgroup rb rp rt rtc'.split(' '))
+
+// Start tags that close a <p> in button scope first. <table> is left out (it doesn't in quirks mode), and so is <form>
+// (ignored while a form is open).
+const P_CLOSERS = new Set('address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer header hgroup main menu nav ol p search section summary ul h1 h2 h3 h4 h5 h6 pre listing hr xmp plaintext li dd dt'.split(' '))
+const HEADINGS = new Set('h1 h2 h3 h4 h5 h6'.split(' '))
+
+// End tags whose in-body rule generates implied end tags and then pops up to the element ("If the stack doesn't have
+// the element in scope, ignore; otherwise generate implied end tags, pop until it is popped"), headings aside.
+const BLOCK_END = new Set('address article aside blockquote button center details dialog dir div dl fieldset figcaption figure footer header hgroup listing main menu nav ol pre search section summary ul li dd dt p'.split(' '))
+
+// Formatting elements: one an end tag pops is reopened by HTML later (its list of active formatting elements), so the
+// reader never closes one on the way.
+const FORMATTING = new Set('a b big code em font i nobr s small strike strong tt u'.split(' '))
+
+// HTML elements no end tag closes on the way in the reader: scope boundaries (`</div>` past one is ignored), list,
+// table and select structure (other insertion modes), and templates.
+const SCOPE_STOP = new Set('applet button caption colgroup html marquee object ol select table tbody td template tfoot th thead tr ul'.split(' '))
+
+// An element an end tag whose rule pops "until the element is popped" closes on the way, outside a cell.
+const ordinary = (n) => !SCOPE_STOP.has(n) && !FORMATTING.has(n) && !HEADINGS.has(n)
+// In a cell or a caption: closing it clears its formatting elements (a marker), and a heading there closes with it.
+const inCell = (n) => !SCOPE_STOP.has(n)
+const set = (names) => (n) => names.includes(n)
+const cellOr = (names) => (n) => inCell(n) || names.includes(n)
+
+// What each end tag closes on the way to its element, in an integration point's HTML: options at `</select>`, an
+// option at `</optgroup>`, what an open cell holds and the cells, rows and sections at `</table>`, a <p> or a <span> at
+// `</div>`, and so on. A heading closes only through IMPLIED_END elements.
+const CLOSES_THROUGH = new Map([
+  ['select', set(['option', 'optgroup'])],
+  ['optgroup', set(['option'])],
+  ['table', cellOr(['caption', 'colgroup', 'tbody', 'thead', 'tfoot', 'tr', 'td', 'th'])],
+  ...[...TABLE_SECTIONS].map((x) => [x, cellOr(['tr', 'td', 'th'])]),
+  ['tr', cellOr(['td', 'th'])],
+  ...['td', 'th', 'caption'].map((x) => [x, inCell]),
+  ...[...BLOCK_END].map((x) => [x, ordinary]),
+  ...[...HEADINGS].map((x) => [x, (n) => IMPLIED_END.has(n)]),
+])
+
+// The element a table part goes in (HTML's table modes), which the reader finds or implies.
+const TABLE_PARENT = { td: ['tr'], th: ['tr'], tr: [...TABLE_SECTIONS], tbody: ['table'], thead: ['table'], tfoot: ['table'], caption: ['table'], colgroup: ['table'], col: ['colgroup'] }
 
 // What stays in the head after `</head>` ("after head" insertion mode): these start tags put their element in the head
 // (html and head start tags are ignored there), and so does whitespace. Anything else, a <noscript> included, starts
@@ -513,13 +566,14 @@ export function refreshActedOn(refresh) {
  * written `<template/>`: HTML ignores the slash), a <noscript>, another raw-text element or a <select>, and never
  * after markup the reader doesn't model (see unsure). SVG and MathML are followed element by element, and so is HTML
  * inside an SVG <foreignObject>, <title> or <desc> or a MathML <mi>, <mo>, <mn>, <ms> or <mtext>, with any SVG or
- * MathML nested in it, and a table or select there that holds only its own parts, so a meta after a closed
+ * MathML nested in it, and a table or select there that holds only its own parts (with the end tags HTML implies
+ * there: `<select><option>A</select>`, `<table><tr><td>x</table>`, `<div><p>x</div>`), so a meta after a closed
  * `<template><svg></svg></template>`, after `<svg><foreignObject><div><svg></svg></div></foreignObject></svg>`,
  * `<svg><foreignObject><table></table></foreignObject></svg>`, `<math><mtext><span>x</span></mtext></math>`,
  * `<select></select>` or `<select><input>`, or one that breaks out of an <svg>, counts. `noindex`: a meta anywhere in
  * the page, head (after `</head>` too, where HTML still puts it) or body (a body one only when no <frameset> throws the
- * body away: one the parser ignores, after a <body> tag, decoded text or an element that sets frameset-ok to not ok, in
- * the body or an integration point, takes nothing; one in a template still does), whose name is exactly robots or
+ * body away: one the parser ignores, after a <body> tag, a <template>, decoded text or an element that sets frameset-ok
+ * to not ok, in the body or an integration point, takes nothing), whose name is exactly robots or
  * googlebot (any case, no spaces) and whose content has a `noindex` or `none` token (split on commas and ASCII spaces).
  * `refresh`: the first refresh meta a browser acts on (parseRefresh, refreshActedOn) in the page's head (before
  * `</head>`, `<body>`, or the first element or text that ends the head; a later one isn't counted), or null. The
@@ -556,12 +610,67 @@ export function readDelistedPage(html) {
     foreign.length > 0 && (top().ns === 'html' || (isPoint(top()) && !(top().ns === 'math' && (name === 'mglyph' || name === 'malignmark'))))
   // Whether the current node is an HTML element of one of these names inside an integration point.
   const pointHtml = (names) => foreign.length > 0 && top().ns === 'html' && names.has(top().name)
+  // The name of the current node when it is an HTML element in an integration point, else ''.
+  const htmlTop = (stack = foreign) => (stack.length > 0 && stack.at(-1).ns === 'html' ? stack.at(-1).name : '')
+  // Where an end tag in an integration point's HTML closes (the index of the element it pops, those above it with
+  // it), or -1: the element opened last, or the nearest one of its name with only CLOSES_THROUGH elements above it.
+  const closesThrough = (name) => {
+    if (htmlTop() === name) return foreign.length - 1
+    const pass = CLOSES_THROUGH.get(name)
+    if (!pass) return -1
+    let k = foreign.length - 1
+    while (k >= 0 && foreign[k].ns === 'html' && foreign[k].name !== name && pass(foreign[k].name)) k--
+    return k >= 0 && foreign[k].ns === 'html' && foreign[k].name === name ? k : -1
+  }
+  // A table part (TABLE_PARENT) in an integration point's table, placed as HTML's table modes place it: it closes an
+  // open cell or caption (and what IMPLIED_END closes in it), then the rows, sections and column groups it doesn't go
+  // in, and implies the <tbody>, <tr> or <colgroup> it needs. Returns false, changing nothing, outside a table there.
+  const openTablePart = (name) => {
+    const s = foreign.slice()
+    let k = s.length - 1
+    while (k >= 0 && s[k].ns === 'html' && IMPLIED_END.has(s[k].name)) k--
+    if (k >= 0 && s[k].ns === 'html' && ['td', 'th', 'caption'].includes(s[k].name)) s.length = k
+    else if (k !== s.length - 1) return false
+    for (;;) {
+      const at = htmlTop(s)
+      if (TABLE_PARENT[name].includes(at)) break
+      if (at === 'table') {
+        if (name === 'td' || name === 'th') s.push({ name: 'tbody', ns: 'html' }, { name: 'tr', ns: 'html' })
+        else if (name === 'tr') s.push({ name: 'tbody', ns: 'html' })
+        else if (name === 'col') s.push({ name: 'colgroup', ns: 'html' })
+        break
+      }
+      if (TABLE_SECTIONS.has(at) && (name === 'td' || name === 'th')) {
+        s.push({ name: 'tr', ns: 'html' })
+        break
+      }
+      if (at === 'tr' || at === 'colgroup' || TABLE_SECTIONS.has(at)) s.pop()
+      else return false
+    }
+    foreign.splice(0, foreign.length, ...s)
+    return true
+  }
+  // What an HTML start tag in an integration point closes first, outside a table or select there: an open <option> (at
+  // an <option> or <optgroup>), an open <li>, <dd> or <dt> (at another), a <p> (P_CLOSERS), a heading (at a heading).
+  const impliedStartCloses = (name) => {
+    const closeTo = (targets, pass) => {
+      let k = foreign.length - 1
+      while (k >= 0 && foreign[k].ns === 'html' && !targets.includes(foreign[k].name) && pass(foreign[k].name)) k--
+      if (k >= 0 && foreign[k].ns === 'html' && targets.includes(foreign[k].name)) foreign.length = k
+    }
+    if ((name === 'option' || name === 'optgroup') && htmlTop() === 'option') foreign.pop()
+    if (name === 'li') closeTo(['li'], (n) => LIST_ITEM_PASS.has(n))
+    if (name === 'dd' || name === 'dt') closeTo(['dd', 'dt'], (n) => LIST_ITEM_PASS.has(n))
+    if (P_CLOSERS.has(name)) closeTo(['p'], ordinary)
+    if (HEADINGS.has(name) && HEADINGS.has(htmlTop())) foreign.pop()
+  }
   // Once the reader meets markup it doesn't model, no later meta counts (it fails safe): any start tag inside a
   // MathML <annotation-xml> (or an SVG <mi>, a MathML <title> and the like, which are no integration points), an
   // <mglyph> or a <malignmark> in a MathML text integration point; inside an integration point, a start tag it doesn't
-  // follow there (UNMODELED_IN_POINT; right inside a table or select there, anything but its own parts: TABLE_CONTEXT,
-  // SELECT_CONTEXT), or text that isn't whitespace right inside a table there; an end tag there that doesn't close the
-  // element opened last (HTML's rules may keep the integration point open, or close something else); and an end tag in
+  // follow there (UNMODELED_IN_POINT, but for a table part openTablePart places; right inside a table or select there,
+  // anything but its own parts: TABLE_CONTEXT, SELECT_CONTEXT), or text that isn't whitespace right inside a table
+  // there; an end tag there that closes neither the element opened last nor one below elements HTML closes on the way
+  // (closesThrough: HTML's rules may keep the integration point open, or close something else); and an end tag in
   // foreign content that closes no open SVG or MathML element above the nearest HTML one (`</p>`, `</br>`,
   // `</template>` or `</div>` there may close the foreign content, or the template, a different way). Text alone
   // inside an integration point (`<svg><title>Icon</title>`) is fine, and so is a table or a select there that closes
@@ -574,8 +683,9 @@ export function readDelistedPage(html) {
   // HTML's frameset-ok flag: a <frameset> throws the body away, its metas with it, only while the flag is ok. A <body>
   // start tag, text (once its character references are decoded: `&#32;` is a space), or one of FRAMESET_NOT_OK, in the
   // body or inside an integration point, sets it to not ok, and a later <frameset> is then ignored. Inside a template
-  // or a select nothing is counted, which only keeps a later <frameset> throwing the body away; a <frameset> inside a
-  // template throws it away too (HTML's in-body rules reach it there).
+  // or a select nothing is counted, which only keeps a later <frameset> throwing the body away. A <template> sets it
+  // to not ok as it opens, so a <frameset> inside one is ignored (one inside a template opened in a select still
+  // counts, which only fails a page).
   let framesetOk = true
   let frameset = false
   const notOk = (name, a) => {
@@ -583,20 +693,21 @@ export function readDelistedPage(html) {
   }
   for (const t of htmlTokens(html, { foreign: () => foreign.length > 0 && top().ns !== 'html', htmlRules: () => foreign.length === 0 || inPoint() })) {
     if (t.type === 'text') {
-      // Text as written ends the head even when it is a reference to a space (`&#32;`), which can only fail a page: a
-      // refresh after it isn't read, and a meta after it counts as the body's.
-      if (place !== 'body' && template === 0 && SOLID.test(t.data)) place = 'body'
-      // frameset-ok reads the text as the tokenizer decodes it (references, but not in a CDATA section), so a space
-      // written `&#32;` leaves it ok and a later <frameset> still throws the body away.
+      // Tree construction sees the text as the tokenizer decodes it (references, but not in a CDATA section), so a
+      // space written `&#32;` is whitespace everywhere: it neither ends the head nor leaves after-head mode, and it
+      // leaves frameset-ok as it was.
       const data = t.cdata ? t.data : decodeReferences(t.data)
+      if (place !== 'body' && template === 0 && SOLID.test(data)) place = 'body'
       if (SOLID_FOR_FRAMESET.test(data) && template === 0 && !select) framesetOk = false
-      if (pointHtml(TABLE_CONTEXT) && SOLID.test(t.data)) unsure = true // foster-parented
+      if (pointHtml(TABLE_CONTEXT) && SOLID.test(data)) unsure = true // foster-parented
       continue
     }
     if (t.type === 'end') {
       if (foreign.length && top().ns === 'html') {
-        // HTML's rules: an end tag closes an integration point's HTML element only as the element opened last here.
-        if (t.name === top().name) foreign.pop()
+        // HTML's rules: an end tag closes an integration point's HTML element opened last here, or one below elements
+        // HTML closes on the way (closesThrough: an <option> at `</select>`, a cell at `</table>`, a <p> at `</div>`).
+        const at = closesThrough(t.name)
+        if (at >= 0) foreign.length = at
         else unsure = true
       } else if (foreign.length) {
         // An end tag in foreign content closes the innermost open element of its name (and those inside it), never
@@ -631,11 +742,19 @@ export function readDelistedPage(html) {
       // An HTML element inside an integration point (HTML ignores a self-closing slash), or new SVG or MathML
       // content there. No meta here counts. HTML's in-body rules (or in-table ones, which hand these to them) still
       // set frameset-ok here.
-      if (pointHtml(TABLE_CONTEXT)) {
-        if (!TABLE_PARTS.has(name)) unsure = true
-      } else if (pointHtml(SELECT_CONTEXT)) {
+      if (TABLE_PARTS.has(name) && openTablePart(name)) {
+        // A table part that HTML's table modes place, implied <tbody>, <tr> or <colgroup> and all: openTablePart has
+        // pushed what it implies, and this element is pushed below (a <col> is void).
+      } else if (pointHtml(TABLE_CONTEXT)) unsure = true
+      else if (pointHtml(SELECT_CONTEXT)) {
         if (name !== 'option' && name !== 'optgroup') unsure = true
+        else {
+          // An <option> closes an open option; an <optgroup> closes an open option and then an open optgroup.
+          if (top().name === 'option') foreign.pop()
+          if (name === 'optgroup' && pointHtml(new Set(['optgroup']))) foreign.pop()
+        }
       } else if (UNMODELED_IN_POINT.has(name)) unsure = true
+      else impliedStartCloses(name)
       notOk(name, a)
       if (name === 'frameset' && framesetOk) frameset = true
       if (name === 'a' && a.href !== undefined) links.push(a.href)
@@ -651,6 +770,9 @@ export function readDelistedPage(html) {
       continue
     }
     if (name === 'template') {
+      // HTML's in-head rule for <template> (which the body uses too) sets frameset-ok to not ok, so a <frameset> after
+      // it, inside the template or not, is ignored.
+      notOk(name, a)
       template++ // a self-closing slash is ignored: the template stays open until </template>
       continue
     }

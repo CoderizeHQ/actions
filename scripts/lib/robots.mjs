@@ -70,7 +70,8 @@ export function notClosedToEveryCrawler(text) {
 //   `Allow: *` opens nothing (and ends its run, as a line a parser can't read). That is judged on the line trimmed of
 //   spaces and horizontal tabs only, RFC 9309's whitespace, so `Allow: /` followed by a vertical tab or a form feed
 //   fails it (strictAllow), as does a comment holding a control character other than a tab (`Allow: / # x` and a
-//   vertical tab), and its line must end within the first
+//   vertical tab), or a line holding a byte that isn't valid UTF-8 (U+FFFD once decoded), and its line must end within
+//   the first
 //   500 KiB, the most of the file Google parses. A Disallow past that point still counts, since other crawlers read on.
 //   That must hold in every comparison crawlers make
 //   (READINGS): the rule as written, escaped as Google's matcher escapes it, or normalized as RFC 9309 says, against
@@ -85,7 +86,7 @@ export function notClosedToEveryCrawler(text) {
 // - Each page is checked in each form a link can carry (requestForms): as a browser sends it (`/a+b`) and with every
 //   segment percent-encoded (`/a%2Bb`), which the live router serves from the same object. A Disallow holding a
 //   percent-encoding is also read decoded against the page's path (`Disallow: /a%2Bb` closes /a+b in some form), and
-//   no Allow is counted on to reopen that.
+//   only an Allow identical to it is counted on to reopen that (it ties the Disallow in every form and reading).
 
 // Google's parser reads a key by prefix, case-insensitively, and takes these misspellings of disallow.
 const LOOSE_DISALLOW = ['disallow', 'dissallow', 'dissalow', 'disalow', 'diasllow', 'disallaw']
@@ -277,11 +278,14 @@ const rfcTrim = (value) => value.replace(/^[ \t]+|[ \t]+$/g, '')
  * Whether a line delistedRobots reads as an Allow (the key `allow` and a colon) is also one a strict RFC 9309 parser
  * reads, trimming only spaces and horizontal tabs: its key is `allow`, its value is empty (an Allow that matches
  * nothing) or a path-pattern, and its comment, if any, is an RFC 9309 comment. `Allow: *`, `Allow: about`,
- * `Allow: /` followed by a vertical tab or a form feed, a form feed before the key, and `Allow: / # x` with a
- * vertical tab in the comment all fail it.
+ * `Allow: /` followed by a vertical tab or a form feed, a form feed before the key, `Allow: / # x` with a vertical
+ * tab in the comment, and a line holding U+FFFD (a byte that isn't valid UTF-8, as the file is decoded) all fail it.
  * @param {string} raw the line @param {number} comment where its `#` is, or -1
  */
 function strictAllow(raw, comment) {
+  // A byte that isn't valid UTF-8 reaches here as U+FFFD (the CLI reads robots.txt with a replacing decoder), where a
+  // strict parser may drop the line, so a line holding one is no Allow every crawler reads.
+  if (raw.includes('\uFFFD')) return false
   if (comment >= 0 && !COMMENT.test(raw.slice(comment))) return false
   const content = rfcTrim(comment >= 0 ? raw.slice(0, comment) : raw)
   const colon = content.indexOf(':')
@@ -399,8 +403,8 @@ export function blockedPaths(text, urlPaths) {
 /**
  * The first Disallow that blocks the URL `sent` (one request form of the page served at `urlPath`), bare or with a
  * query, in any reading; or null. A Disallow holding a percent-encoding is also read decoded (decodedRulePath) against
- * the page's own path: it closes some encoded form of the page on the live router, and no Allow is counted on to
- * reopen every such form.
+ * the page's own path: it closes some encoded form of the page on the live router, and only an identical Allow is
+ * counted on to reopen every such form.
  */
 function firstBlock(runs, urlPath, sent) {
   for (const run of runs) {
@@ -417,6 +421,9 @@ function firstBlock(runs, urlPath, sent) {
         }
       }
       for (const v of values.filter((x) => /%[0-9A-Fa-f]{2}/.test(x))) {
+        // An identical Allow every crawler reads matches whatever the Disallow matches, in every form and reading, and
+        // is as long, so it wins every tie: the Disallow closes nothing then.
+        if (run.some((a) => overrides(a) && a.value === v)) continue
         const dv = decodedRulePath(v)
         if (ruleMatches(dv, urlPath)) return { line: d.line, rule: d.raw, reading: 'decoded', query: false }
         if (ruleMatchesSomeQuery(dv, urlPath)) return { line: d.line, rule: d.raw, reading: 'decoded', query: true }
