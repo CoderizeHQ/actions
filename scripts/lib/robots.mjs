@@ -69,7 +69,8 @@ export function notClosedToEveryCrawler(text) {
 //   its value must be a valid RFC 9309 path-pattern (section 2.2: a `/` and then no space or control character), so
 //   `Allow: *` opens nothing (and ends its run, as a line a parser can't read). That is judged on the line trimmed of
 //   spaces and horizontal tabs only, RFC 9309's whitespace, so `Allow: /` followed by a vertical tab or a form feed
-//   fails it (strictAllow), and its line must end within the first
+//   fails it (strictAllow), as does a comment holding a control character other than a tab (`Allow: / # x` and a
+//   vertical tab), and its line must end within the first
 //   500 KiB, the most of the file Google parses. A Disallow past that point still counts, since other crawlers read on.
 //   That must hold in every comparison crawlers make
 //   (READINGS): the rule as written, escaped as Google's matcher escapes it, or normalized as RFC 9309 says, against
@@ -80,7 +81,7 @@ export function notClosedToEveryCrawler(text) {
 //   of an Allow stays in it (and the Allow then opens nothing). A Disallow is also tried with Unicode spaces trimmed.
 // - Each page is checked bare and with a query string (`/about?ref=directory`, the same page): `Disallow: /about?`
 //   blocks it unless an Allow at least as long opens every query the Disallow closes (allowCoversQueries), so an
-//   identical `Disallow:` and `Allow: /about?ref=directory$` pass.
+//   identical `Disallow: /about?ref=directory$` and `Allow: /about?ref=directory$` pass.
 // - Each page is checked in each form a link can carry (requestForms): as a browser sends it (`/a+b`) and with every
 //   segment percent-encoded (`/a%2Bb`), which the live router serves from the same object. A Disallow holding a
 //   percent-encoding is also read decoded against the page's path (`Disallow: /a%2Bb` closes /a+b in some form), and
@@ -265,17 +266,23 @@ export const overrides = (rule) => rule.field === 'allow' && PATH_PATTERN.test(r
 // RFC 9309's path-pattern: a `/`, then anything but a space, a control character or DEL (`#` starts a comment).
 const PATH_PATTERN = /^\/[^\x00-\x20\x7f]*$/
 
+// RFC 9309's comment (section 2.2): a `#`, then any characters but control characters other than a horizontal tab.
+// DEL is refused too, as PATH_PATTERN refuses it, which only fails more files.
+const COMMENT = /^#[^\x00-\x08\x0a-\x1f\x7f]*$/
+
 // RFC 9309's whitespace (section 2.2: SP and HTAB), the only characters a strict parser trims around a key or value.
 const rfcTrim = (value) => value.replace(/^[ \t]+|[ \t]+$/g, '')
 
 /**
  * Whether a line delistedRobots reads as an Allow (the key `allow` and a colon) is also one a strict RFC 9309 parser
- * reads, trimming only spaces and horizontal tabs: its key is `allow` and its value is empty (an Allow that matches
- * nothing) or a path-pattern. `Allow: *`, `Allow: about`, `Allow: /` followed by a vertical tab or a form feed, and
- * a form feed before the key all fail it.
+ * reads, trimming only spaces and horizontal tabs: its key is `allow`, its value is empty (an Allow that matches
+ * nothing) or a path-pattern, and its comment, if any, is an RFC 9309 comment. `Allow: *`, `Allow: about`,
+ * `Allow: /` followed by a vertical tab or a form feed, a form feed before the key, and `Allow: / # x` with a
+ * vertical tab in the comment all fail it.
  * @param {string} raw the line @param {number} comment where its `#` is, or -1
  */
 function strictAllow(raw, comment) {
+  if (comment >= 0 && !COMMENT.test(raw.slice(comment))) return false
   const content = rfcTrim(comment >= 0 ? raw.slice(0, comment) : raw)
   const colon = content.indexOf(':')
   if (colon < 0 || rfcTrim(content.slice(0, colon)).toLowerCase() !== 'allow') return false

@@ -401,16 +401,18 @@ test('delisted mode: inert markup is not the page\'s, and an active noindex meta
     ['inside a textarea', head('', `<textarea>${meta}</textarea>`)],
     ['inside a select', head('', `<select>${meta}</select>`)],
     ['inside a select with an option', head('', `<select><option>a</option>${meta}</select>`)],
-    // An <input> may close a select early, but the reader waits for `</select>`; a `</select>` in a template doesn't count.
-    ['after an input in a select', head('', `<select><input>${meta}</select>`)],
+    // A `</select>` in a template doesn't close the select outside it.
     ['after a template\'s </select>', head('', `<select><template></select></template>${meta}</select>`)],
+    ['after a template\'s <input>', head('', `<select><template><input></template>${meta}</select>`)],
     ['after a select closed while its svg is open', head('', `<select><svg></select>${meta}`)],
-    ['in the body of a frameset page', head('', meta).replace('</body>', '</body><frameset></frameset>')],
-    ['in the body before a frameset', `<head><title>T</title></head><body>${meta}<frameset></frameset>`],
-    ['in the body before a frameset in a <foreignObject>', head('', `${meta}<svg><foreignObject><frameset></frameset></foreignObject></svg>`)],
+    // With no <body> tag, text or element that sets frameset-ok to not ok before it, a <frameset> throws the implied
+    // body away, its metas with it.
+    ['in an implied body a frameset replaces', `<head><title>T</title></head><div>${meta}</div><frameset></frameset>`],
+    ['in an implied body before a frameset, with no head tags', `<title>T</title><p>${meta}<frameset></frameset>`],
+    ['in an implied body before a frameset in a <foreignObject>', `<title>T</title><div>${meta}<svg><foreignObject><frameset></frameset></foreignObject></svg></div>`],
+    ['in an implied body before a frameset, after a hidden input', `<title>T</title><input type=HIDDEN>${meta}<frameset></frameset>`],
     ['inside an SVG <foreignObject>', head('', `<svg><foreignObject><div>${meta}</div></foreignObject></svg>`)],
     ['inside a MathML text integration point', head('', `<math><mi><b>${meta}</b></mi></math>`)],
-    ['after a MathML text integration point with markup', head('', `<math><mi><b></b></mi></math>${meta}`)],
     // HTML's rules keep a <foreignObject> open while an HTML element in it is (`</foreignObject>` is ignored then).
     ['after a <foreignObject> left with an open element', head('', `<svg><foreignObject><p></foreignObject></svg>${meta}`)],
     ['after a <foreignObject> whose elements close out of order', head('', `<svg><foreignObject><b><i></b></i></foreignObject></svg>${meta}`)],
@@ -421,8 +423,13 @@ test('delisted mode: inert markup is not the page\'s, and an active noindex meta
     ['inside a <foreignObject>\'s CDATA section', head('', `<svg><foreignObject><![CDATA[></foreignObject></svg>${meta}]]></foreignObject></svg>`)],
     ['after a <foreignObject> holding markup the reader doesn\'t follow', head('', `<svg><foreignObject><table></table></foreignObject></svg>${meta}`)],
     ['after a <foreignObject> holding a select', head('', `<svg><foreignObject><select></select></foreignObject></svg>${meta}`)],
-    ['after a <foreignObject> holding an svg', head('', `<svg><foreignObject><div><svg></svg></div></foreignObject></svg>${meta}`)],
     ['after a MathML <title> with markup', head('', `<math><title><b></b></title></math>${meta}`)],
+    // Raw text and CDATA in nested foreign content and in MathML text integration points: the meta is text there.
+    ['inside a CDATA section in an svg in a <foreignObject>', head('', `<svg><foreignObject><div><svg><![CDATA[${meta}]]></svg></div></foreignObject></svg>`)],
+    ['inside a style in a MathML <mtext>', head('', `<math><mtext><style>${meta}</style></mtext></math>`)],
+    ['inside a textarea in an <mi> in a <foreignObject>', head('', `<svg><foreignObject><math><mi><textarea>${meta}</textarea></mi></math></foreignObject></svg>`)],
+    // A nested svg left open keeps the reader from trusting what closes after it.
+    ['after a <foreignObject> whose nested svg is cut off by `</div>`', head('', `<svg><foreignObject><div><svg><g></div></foreignObject></svg><style>${meta}</style>`)],
     // `</p>` breaks out of SVG, so the <style> after it is HTML raw text, which the reader doesn't model.
     ['after </p> in an svg', head('', `<svg></p><style>${meta}</style></svg>`)],
     // `</div>` closes the div the svg sits in, and the svg with it.
@@ -444,6 +451,20 @@ test('delisted mode: inert markup is not the page\'s, and an active noindex meta
     ['after a select', head('', `<select></select>${meta}`)],
     ['after a select with options', head('', `<select name=s><option value=a>A</option><optgroup label=g><option>B</optgroup></select>${meta}`)],
     ['after a select in a template', head('', `<template><select></template>${meta}`)],
+    // An <input>, <keygen>, <textarea> or <select> start tag closes an open select before its `</select>`.
+    ['after an input in a select', head('', `<select><input>${meta}</select>`)],
+    ['after a keygen in a select', head('', `<select><option>a<keygen>${meta}`)],
+    ['after a textarea in a select', head('', `<select><textarea>x</textarea>${meta}</select>`)],
+    ['after a select in a select', head('', `<select><select>${meta}</select>`)],
+    // An explicit <body>, text, or an element like <img> or <select> sets frameset-ok to not ok, so a later
+    // <frameset> is ignored and the body stays.
+    ['in the body of a frameset page', head('', meta).replace('</body>', '</body><frameset></frameset>')],
+    ['in the body before a frameset', `<head><title>T</title></head><body>${meta}<frameset></frameset>`],
+    ['in the body before a frameset in a <foreignObject>', head('', `${meta}<svg><foreignObject><frameset></frameset></foreignObject></svg>`)],
+    ['in an implied body after text, before a frameset', `<title>T</title><p>hello</p>${meta}<frameset></frameset>`],
+    ['in an implied body after an img, before a frameset', `<title>T</title><div><img src=a.png></div>${meta}<frameset></frameset>`],
+    ['in an implied body after a select, before a frameset', `<title>T</title><select></select>${meta}<frameset></frameset>`],
+    ['in an implied body after an input, before a frameset', `<title>T</title><input type=text>${meta}<frameset></frameset>`],
     // HTML inside an SVG <foreignObject> (or an SVG <title> or <desc>) is followed element by element.
     ['after an SVG <foreignObject> with markup', head('', `<svg><foreignObject><div></div></foreignObject></svg>${meta}`)],
     ['after an SVG <foreignObject> with nested markup and voids', head('', `<svg><foreignObject><div class=x><p>Hi <b>there</b><br><img src=a.png/></p><style>p{}</style><a href="/a">a</a></div></foreignObject></svg>${meta}`)],
@@ -451,6 +472,16 @@ test('delisted mode: inert markup is not the page\'s, and an active noindex meta
     ['breaking out of an svg after a <foreignObject> with markup', head('', `<svg><foreignObject><span></span></foreignObject><g></g>${meta}</svg>`)],
     // Inside an HTML element there the current node is HTML, so `<![CDATA[` is a bogus comment that ends at the first >.
     ['after a <foreignObject> div with a bogus CDATA comment', head('', `<svg><foreignObject><div><![CDATA[></div>]]></foreignObject></svg>${meta}`)],
+    // SVG and MathML inside an integration point are followed too, through their close.
+    ['after a <foreignObject> holding an svg', head('', `<svg><foreignObject><div><svg></svg></div></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> holding an svg with its own <foreignObject>', head('', `<svg><foreignObject><div><svg><g><foreignObject><p>x</p></foreignObject></g></svg></div></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> holding a self-closed svg and a math', head('', `<svg><foreignObject><svg/><math><mi><b>x</b></mi></math></foreignObject></svg>${meta}`)],
+    // HTML inside a MathML text integration point (<mi>, <mo>, <mn>, <ms>, <mtext>) is followed like a <foreignObject>'s.
+    ['after a closed MathML <mtext> with markup', head('', `<math><mtext><span>x</span></mtext></math>${meta}`)],
+    ['after a MathML text integration point with markup', head('', `<math><mi><b></b></mi></math>${meta}`)],
+    ['after a MathML <mi> holding an svg', head('', `<math><mrow><mi><svg><g></g></svg></mi><mo>+</mo></mrow></math>${meta}`)],
+    // A <p> breaks out of the svg up to the <mtext>, so the svg and its <g> close and the <p> goes in the <mtext>.
+    ['after a tag that breaks out of an svg nested in a MathML <mtext>', head('', `<math><mtext><svg><g><p>x</p></mtext></math>${meta}`)],
     ['inside a table', head('', `<table><tr><td>x</td></tr>${meta}</table>`)],
     ['after the body and html end tags', `${head('')}${meta}`],
   ]) {
@@ -685,6 +716,17 @@ test('delisted mode: only an Allow every crawler reads reopens what a Disallow c
     const robots = `User-agent: *\nDisallow: /\n${line}\nAllow: /\n`
     assert.deepEqual(problems(robots), all.map((p) => blocks(p, 2, 'Disallow: /')), JSON.stringify(line))
     assert.deepEqual(delistedRobots(robots).runs.map((r) => r.map((x) => x.raw)), [['Disallow: /'], ['Allow: /']], JSON.stringify(line))
+  }
+  // RFC 9309's comment allows no control character but a tab, so a vertical tab, a form feed or another control
+  // character in an Allow's comment makes the line one a strict parser can't read: it opens nothing and ends its run.
+  for (const line of ['Allow: / # comment\v', 'Allow: /# \fcomment', 'Allow: / #\x01', 'Allow: /#\x7f']) {
+    const robots = `User-agent: *\nDisallow: /\n${line}\nAllow: /\n`
+    assert.deepEqual(problems(robots), all.map((p) => blocks(p, 2, 'Disallow: /')), JSON.stringify(line))
+    assert.deepEqual(delistedRobots(robots).runs.map((r) => r.map((x) => x.raw)), [['Disallow: /'], ['Allow: /']], JSON.stringify(line))
+  }
+  // A comment of printable characters, tabs, spaces and more `#`s is fine, after a path or an empty Allow.
+  for (const line of ['Allow: / # open\tit all ## é', 'Allow: /#x', 'Allow: # nothing\nAllow: /']) {
+    assert.deepEqual(problems(`User-agent: *\nDisallow: /\n${line}\n`), [], JSON.stringify(line))
   }
   // Spaces and tabs are RFC 9309's own whitespace, so they still trim away.
   assert.deepEqual(problems('User-agent: *\nDisallow: /\n \tAllow:\t/ \t\n'), [])
