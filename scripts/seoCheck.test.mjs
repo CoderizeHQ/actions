@@ -411,6 +411,15 @@ test('delisted mode: inert markup is not the page\'s, and an active noindex meta
     ['in an implied body before a frameset, with no head tags', `<title>T</title><p>${meta}<frameset></frameset>`],
     ['in an implied body before a frameset in a <foreignObject>', `<title>T</title><div>${meta}<svg><foreignObject><frameset></frameset></foreignObject></svg></div>`],
     ['in an implied body before a frameset, after a hidden input', `<title>T</title><input type=HIDDEN>${meta}<frameset></frameset>`],
+    // frameset-ok reads text as decoded: a reference to a space (or a tab, or a NUL, which the body ignores) leaves it ok.
+    ['in an implied body before a frameset, after a space written as a reference', `<title>T</title><div>&#32;</div>${meta}<frameset></frameset>`],
+    ['in an implied body before a frameset, after a tab written as a named reference', `<title>T</title><div>&Tab;&#x0A;</div>${meta}<frameset></frameset>`],
+    ['in an implied body before a frameset, after a NUL', `<title>T</title><div>\0</div>${meta}<frameset></frameset>`],
+    ['in an implied body before a frameset, after a CDATA space in an svg', `<title>T</title><svg><![CDATA[ ]]></svg>${meta}<frameset></frameset>`],
+    // A <frameset> in a body <template> still reaches HTML's in-body rules, which throw the body away.
+    ['in an implied body before a frameset in a template', `<title>T</title><div></div>${meta}<template><frameset></frameset></template>`],
+    // After `</head>` a <noscript> starts the body, so the meta after it is the body's, and the frameset drops it.
+    ['in an implied body after </head> and a noscript, before a frameset', `<head><title>T</title></head><noscript></noscript>${meta}<frameset></frameset>`],
     ['inside an SVG <foreignObject>', head('', `<svg><foreignObject><div>${meta}</div></foreignObject></svg>`)],
     ['inside a MathML text integration point', head('', `<math><mi><b>${meta}</b></mi></math>`)],
     // HTML's rules keep a <foreignObject> open while an HTML element in it is (`</foreignObject>` is ignored then).
@@ -421,8 +430,13 @@ test('delisted mode: inert markup is not the page\'s, and an active noindex meta
     ['inside a <foreignObject>\'s textarea', head('', `<svg><foreignObject><textarea></foreignObject></svg>${meta}</textarea></foreignObject></svg>`)],
     // Right inside a <foreignObject> the current node is SVG, so a CDATA section is text there.
     ['inside a <foreignObject>\'s CDATA section', head('', `<svg><foreignObject><![CDATA[></foreignObject></svg>${meta}]]></foreignObject></svg>`)],
-    ['after a <foreignObject> holding markup the reader doesn\'t follow', head('', `<svg><foreignObject><table></table></foreignObject></svg>${meta}`)],
-    ['after a <foreignObject> holding a select', head('', `<svg><foreignObject><select></select></foreignObject></svg>${meta}`)],
+    // A table or select inside an integration point is followed only while it holds its own parts: anything else
+    // right inside a table there is foster-parented, and a table left open keeps HTML in its table modes.
+    ['after a <foreignObject> table holding a div', head('', `<svg><foreignObject><table><div></div></table></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> table holding text', head('', `<svg><foreignObject><table>x</table></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> table left open', head('', `<svg><foreignObject><table></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> select holding a b', head('', `<svg><foreignObject><select><b></b></select></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> holding a template', head('', `<svg><foreignObject><template></template></foreignObject></svg>${meta}`)],
     ['after a MathML <title> with markup', head('', `<math><title><b></b></title></math>${meta}`)],
     // Raw text and CDATA in nested foreign content and in MathML text integration points: the meta is text there.
     ['inside a CDATA section in an svg in a <foreignObject>', head('', `<svg><foreignObject><div><svg><![CDATA[${meta}]]></svg></div></foreignObject></svg>`)],
@@ -465,6 +479,20 @@ test('delisted mode: inert markup is not the page\'s, and an active noindex meta
     ['in an implied body after an img, before a frameset', `<title>T</title><div><img src=a.png></div>${meta}<frameset></frameset>`],
     ['in an implied body after a select, before a frameset', `<title>T</title><select></select>${meta}<frameset></frameset>`],
     ['in an implied body after an input, before a frameset', `<title>T</title><input type=text>${meta}<frameset></frameset>`],
+    // An HTML <img> inside an integration point sets frameset-ok too, and so does a reference to a letter, or a
+    // CDATA section's text (not decoded: `&#32;` there is five characters).
+    ['in an implied body after an img in a closed <foreignObject>, before a frameset', `<title>T</title><svg><foreignObject><img src=a.png></foreignObject></svg>${meta}<frameset></frameset>`],
+    ['in an implied body after a letter written as a reference, before a frameset', `<title>T</title><div>&#120;</div>${meta}<frameset></frameset>`],
+    ['in an implied body after a CDATA reference in an svg, before a frameset', `<title>T</title><svg><![CDATA[&#32;]]></svg>${meta}<frameset></frameset>`],
+    // A meta right after `</head>` goes in the head (HTML's after-head rules), so a later <frameset> doesn't drop it.
+    ['after </head>, before a frameset', `<head><title>T</title></head>${meta}<frameset></frameset>`],
+    ['after </head> and whitespace and a link, before a frameset', `<head><title>T</title></head>\n<link rel=icon href=/i.png> ${meta}<frameset></frameset>`],
+    // A table or a select inside an integration point that closes as it opened leaves HTML in the body again.
+    ['after a <foreignObject> holding a table', head('', `<svg><foreignObject><table></table></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> holding a table with rows and cells', head('', `<svg><foreignObject><table><tbody><tr><td><b>x</b></td><th>y</th></tr></tbody><tr> <td></td></tr></table></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> holding a select', head('', `<svg><foreignObject><select></select></foreignObject></svg>${meta}`)],
+    ['after a <foreignObject> holding a select with options', head('', `<svg><foreignObject><select><optgroup label=g><option>a</option></optgroup></select></foreignObject></svg>${meta}`)],
+    ['after a MathML <mtext> holding a table', head('', `<math><mtext><table><tr><td>1</td></tr></table></mtext></math>${meta}`)],
     // HTML inside an SVG <foreignObject> (or an SVG <title> or <desc>) is followed element by element.
     ['after an SVG <foreignObject> with markup', head('', `<svg><foreignObject><div></div></foreignObject></svg>${meta}`)],
     ['after an SVG <foreignObject> with nested markup and voids', head('', `<svg><foreignObject><div class=x><p>Hi <b>there</b><br><img src=a.png/></p><style>p{}</style><a href="/a">a</a></div></foreignObject></svg>${meta}`)],
@@ -490,6 +518,8 @@ test('delisted mode: inert markup is not the page\'s, and an active noindex meta
   // A refresh still counts only in the head.
   assert.equal(readDelistedPage(head('', refresh)).refresh, null)
   assert.equal(readDelistedPage(head(`<div></div>${refresh}`)).refresh, null)
+  // A refresh after `</head>` goes in the head, but isn't read (it can only fail a page: the page then needs noindex).
+  assert.equal(readDelistedPage(head('').replace('<body>', `${refresh}<body>`)).refresh, null)
   // End to end: a page whose only noindex is in its body passes; one whose body meta is inert is named.
   assert.deepEqual(delistedSite({ 'team/index.html': head('', `<p>Team</p>${meta}`).replace('<title>T</title>', '<title>Team</title>') }).problems, [])
   assert.deepEqual(delistedSite({ 'team/index.html': head('', `<template>${meta}</template>`).replace('<title>T</title>', '<title>Team</title>') }).problems, ['/team is not noindex; a delisted site needs <meta name="robots" content="noindex"> on every page'])

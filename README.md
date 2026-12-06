@@ -138,14 +138,19 @@ In this order, so nothing from the site runs before the checks on its committed 
      comment, a script, a `<template>` (`<template/>` too: HTML ignores the slash), a `<noscript>` or a tag cut off by
      the end of the page doesn't count. SVG and MathML are followed element by element (a CDATA section there is
      text), and so is HTML inside an SVG `<foreignObject>`, `<title>` or `<desc>` or a MathML `<mi>`, `<mo>`, `<mn>`,
-     `<ms>` or `<mtext>`, with any SVG or MathML nested in it, so a meta after a closed
-     `<template><svg></svg></template>`, `<svg><foreignObject><div><svg></svg></div></foreignObject></svg>` or
-     `<math><mtext><span>x</span></mtext></math>` counts. A meta inside a `<select>` doesn't count, one after the select
+     `<ms>` or `<mtext>`, with any SVG or MathML nested in it and any table or select there that holds only its own
+     parts, so a meta after a closed `<template><svg></svg></template>`,
+     `<svg><foreignObject><div><svg></svg></div></foreignObject></svg>`,
+     `<svg><foreignObject><table></table></foreignObject></svg>` or `<math><mtext><span>x</span></mtext></math>`
+     counts. A meta inside a `<select>` doesn't count, one after the select
      closes does (its `</select>`, or an `<input>`, `<keygen>`, `<textarea>` or `<select>` that closes it first). After
-     markup the reader doesn't model (a start tag in a MathML `<annotation-xml>`, a table, select or template inside an
-     integration point, an end tag that closes foreign content or an integration point's HTML some other way) no meta
-     counts. A body meta doesn't count when a `<frameset>` throws the body away; one HTML ignores (after a `<body>` tag,
-     text, or an element such as `<img>`, `<input>` or `<select>`) takes nothing. The name must be exactly `robots` or `googlebot` (any case), and the content
+     markup the reader doesn't model (a start tag in a MathML `<annotation-xml>`, a template inside an integration
+     point, anything but a table's or select's own parts right inside one there, an end tag that closes foreign content
+     or an integration point's HTML some other way) no meta counts. A meta right after `</head>` is the head's (HTML
+     puts it there). A body meta doesn't count when a `<frameset>` throws the body away, one inside a `<template>`
+     included; one HTML ignores (after a `<body>` tag, text that isn't whitespace once character references are
+     decoded, or an element such as `<img>`, `<input>` or `<select>`, in the body or inside an integration point)
+     takes nothing. The name must be exactly `robots` or `googlebot` (any case), and the content
      holds `noindex` or `none` once character references are decoded. Each page without one is named. Every built
      file is checked on its own, even when two share a URL path (`guide.html` and `guide.html/index.html`, each then
      named by its own key), and only `404.html` and `500.html` themselves are error pages. A page is a

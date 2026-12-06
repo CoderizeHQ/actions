@@ -34,8 +34,10 @@
 //   comment, a script, a <template> (`<template/>` included) or a <noscript>, not a tag cut off by the end of the page,
 //   not inside a <select> (one after the select closes counts: its `</select>`, or an <input> that closes it first),
 //   not after markup the reader doesn't model (a start tag in a MathML <annotation-xml>, one in an integration point it
-//   doesn't follow there, an end tag that closes foreign content or an integration point's HTML another way), and not
-//   in a body a <frameset> throws away (one HTML ignores, after a <body> tag or text, doesn't); each
+//   doesn't follow there, an end tag that closes foreign content or an integration point's HTML another way; a table
+//   or select there that closes as it opened is followed), and not in a body a <frameset> throws away (one HTML
+//   ignores, after a <body> tag, decoded text or an element such as <img>, in the body or an integration point,
+//   doesn't; one in a template still does). A meta right after `</head>` is the head's, as HTML puts it there. Each
 //   page without one is named.
 //   Every built file is checked on its own, even when two share a URL path (guide.html, guide.html/index.html), and
 //   only 404.html and 500.html themselves are error pages.
@@ -259,8 +261,8 @@ function scriptEnd(html, i) {
  * The tokens of an HTML page, in order, after the WHATWG tokenizer: { type: 'start', name, attrs, selfClosing, text? }
  * (names lower-cased; attribute values with character references decoded; the first of a repeated attribute kept; the
  * content of a raw-text, RCDATA, script or plaintext element as `text`, an RCDATA one decoded), { type: 'end', name }
- * and { type: 'text', data } (as written). Comments (to `-->` or `--!>`; `<!-->` and `<!--->` are empty), doctypes,
- * processing instructions and bogus comments are dropped. A tag cut off by the end of the page is dropped too, as a
+ * and { type: 'text', data, cdata? } (as written; cdata: true for a CDATA section's, where references aren't decoded).
+ * Comments (to `-->` or `--!>`; `<!-->` and `<!--->` are empty), doctypes, processing instructions and bogus comments are dropped. A tag cut off by the end of the page is dropped too, as a
  * browser drops it. A quoted attribute value is never markup. The reader knows where the tokenizer is: `foreign()`
  * says whether the current node is an SVG or MathML element, where a CDATA section is text; `htmlRules()` says whether
  * the next start tag is read by HTML's rules, where a raw-text or RCDATA element's content is text (by default, when
@@ -290,7 +292,7 @@ export function* htmlTokens(input, { foreign = () => false, htmlRules = () => !f
     }
     if (next === '!' && html.startsWith('[CDATA[', lt + 2) && foreign()) {
       const at = html.indexOf(']]>', lt + 9)
-      yield { type: 'text', data: html.slice(lt + 9, at < 0 ? n : at) }
+      yield { type: 'text', data: html.slice(lt + 9, at < 0 ? n : at), cdata: true }
       i = at < 0 ? n : at + 3
       continue
     }
@@ -416,10 +418,32 @@ const FRAMESET_NOT_OK = new Set('applet area body br button dd dt embed hr ifram
 // HTML start tags that leave no open element (void elements, and col and frame, which the body ignores).
 const VOID = new Set('area base basefont bgsound br col embed frame hr image img input keygen link meta param source track wbr'.split(' '))
 
-// Start tags inside an integration point the reader doesn't follow: they switch the insertion mode (a select, a table
-// or its parts), open inert content (template), or reach the html, head or body elements (frameset can throw the
-// body away). An <svg> or <math> there starts foreign content again, which the reader follows.
-const UNMODELED_IN_POINT = new Set('body caption col colgroup frameset head html select table tbody td template tfoot th thead tr'.split(' '))
+// Start tags inside an integration point the reader doesn't follow: table parts outside a table it follows there (they
+// switch the insertion mode), inert content (template), or the html, head or body elements (frameset can throw the
+// body away). An <svg> or <math> there starts foreign content again, which the reader follows, and so is a <table> or
+// a <select> (see TABLE_CONTEXT and SELECT_CONTEXT).
+const UNMODELED_IN_POINT = new Set('body caption col colgroup frameset head html tbody td template tfoot th thead tr'.split(' '))
+
+// A <table> inside an integration point is followed while it holds only its own structure: right inside a table,
+// tbody, thead, tfoot, tr or colgroup there (HTML's in-table modes) a start tag must be one of TABLE_PARTS and text must
+// be whitespace. Anything else there is foster-parented or closes something implicitly, which the reader doesn't
+// model. Inside a cell or a caption HTML is followed as anywhere in the integration point.
+const TABLE_CONTEXT = new Set(['table', 'tbody', 'thead', 'tfoot', 'tr', 'colgroup'])
+const TABLE_PARTS = new Set('caption col colgroup tbody td tfoot th thead tr'.split(' '))
+
+// A <select> inside an integration point is followed while it holds only <option>s and <optgroup>s (and text).
+const SELECT_CONTEXT = new Set(['select', 'optgroup', 'option'])
+
+// What stays in the head after `</head>` ("after head" insertion mode): these start tags put their element in the head
+// (html and head start tags are ignored there), and so does whitespace. Anything else, a <noscript> included, starts
+// the body, and so does `</body>`, `</html>` or `</br>`.
+const AFTER_HEAD_ELEMENTS = new Set(['html', 'head', 'base', 'basefont', 'bgsound', 'link', 'meta', 'noframes', 'script', 'style', 'template', 'title'])
+
+// Text that isn't whitespace: in the head it starts the body (a NUL too).
+const SOLID = /[^\t\n\f\r ]/
+// Text that sets frameset-ok to not ok, once its character references are decoded: the same, but for NUL, which the
+// body ignores and foreign content replaces without touching the flag.
+const SOLID_FOR_FRAMESET = /[^\t\n\f\r \0]/
 
 const ASCII_SPACE = /[\t\n\f\r ]/
 
@@ -489,12 +513,14 @@ export function refreshActedOn(refresh) {
  * written `<template/>`: HTML ignores the slash), a <noscript>, another raw-text element or a <select>, and never
  * after markup the reader doesn't model (see unsure). SVG and MathML are followed element by element, and so is HTML
  * inside an SVG <foreignObject>, <title> or <desc> or a MathML <mi>, <mo>, <mn>, <ms> or <mtext>, with any SVG or
- * MathML nested in it, so a meta after a closed `<template><svg></svg></template>`, after
- * `<svg><foreignObject><div><svg></svg></div></foreignObject></svg>`, `<math><mtext><span>x</span></mtext></math>`,
+ * MathML nested in it, and a table or select there that holds only its own parts, so a meta after a closed
+ * `<template><svg></svg></template>`, after `<svg><foreignObject><div><svg></svg></div></foreignObject></svg>`,
+ * `<svg><foreignObject><table></table></foreignObject></svg>`, `<math><mtext><span>x</span></mtext></math>`,
  * `<select></select>` or `<select><input>`, or one that breaks out of an <svg>, counts. `noindex`: a meta anywhere in
- * the page, head or body (a body one only when no <frameset> throws the body away: one the parser ignores, after a
- * <body> tag, text or an element that sets frameset-ok to not ok, takes nothing), whose name is exactly robots or googlebot
- * (any case, no spaces) and whose content has a `noindex` or `none` token (split on commas and ASCII spaces).
+ * the page, head (after `</head>` too, where HTML still puts it) or body (a body one only when no <frameset> throws the
+ * body away: one the parser ignores, after a <body> tag, decoded text or an element that sets frameset-ok to not ok, in
+ * the body or an integration point, takes nothing; one in a template still does), whose name is exactly robots or
+ * googlebot (any case, no spaces) and whose content has a `noindex` or `none` token (split on commas and ASCII spaces).
  * `refresh`: the first refresh meta a browser acts on (parseRefresh, refreshActedOn) in the page's head (before
  * `</head>`, `<body>`, or the first element or text that ends the head; a later one isn't counted), or null. The
  * title is the first <title> outside a template and outside SVG or MathML; canonicals are <link rel=canonical>
@@ -510,7 +536,9 @@ export function readDelistedPage(html) {
   let headNoindex = false
   let bodyNoindex = false
   let refresh
-  let inHead = true // "before head" and "in head" alike: a meta there ends up in the head
+  // Where the page's own elements go: head ("before head" and "in head" alike), after (after `</head>`, where a meta
+  // still goes in the head: AFTER_HEAD_ELEMENTS) or body (the body has started, explicitly or not).
+  let place = 'head'
   let template = 0
   // The open elements of the current SVG or MathML content, outermost first, each { name, ns }: ns is svg or math for
   // a foreign element, html for an HTML element inside an integration point. Foreign content is open while there are
@@ -526,29 +554,43 @@ export function readDelistedPage(html) {
   // <malignmark> there), or an HTML element in one.
   const inPoint = (name = '') =>
     foreign.length > 0 && (top().ns === 'html' || (isPoint(top()) && !(top().ns === 'math' && (name === 'mglyph' || name === 'malignmark'))))
+  // Whether the current node is an HTML element of one of these names inside an integration point.
+  const pointHtml = (names) => foreign.length > 0 && top().ns === 'html' && names.has(top().name)
   // Once the reader meets markup it doesn't model, no later meta counts (it fails safe): any start tag inside a
   // MathML <annotation-xml> (or an SVG <mi>, a MathML <title> and the like, which are no integration points), an
   // <mglyph> or a <malignmark> in a MathML text integration point; inside an integration point, a start tag it doesn't
-  // follow there (UNMODELED_IN_POINT); an end tag there that doesn't close the element opened last (HTML's rules may
-  // keep the integration point open, or close something else); and an end tag in foreign content that closes no open
-  // SVG or MathML element above the nearest HTML one (`</p>`, `</br>`, `</template>` or `</div>` there may close the
-  // foreign content, or the template, a different way). Text alone inside an integration point
-  // (`<svg><title>Icon</title>`) is fine.
+  // follow there (UNMODELED_IN_POINT; right inside a table or select there, anything but its own parts: TABLE_CONTEXT,
+  // SELECT_CONTEXT), or text that isn't whitespace right inside a table there; an end tag there that doesn't close the
+  // element opened last (HTML's rules may keep the integration point open, or close something else); and an end tag in
+  // foreign content that closes no open SVG or MathML element above the nearest HTML one (`</p>`, `</br>`,
+  // `</template>` or `</div>` there may close the foreign content, or the template, a different way). Text alone
+  // inside an integration point (`<svg><title>Icon</title>`) is fine, and so is a table or a select there that closes
+  // as it opened (`<svg><foreignObject><table></table></foreignObject></svg>`): HTML's rules then reset the insertion
+  // mode from the elements still open, which the reader follows.
   let unsure = false
   // A browser may drop a meta inside a <select>, so none counts until the select closes: at its `</select>`, or at an
   // <input>, <keygen>, <textarea> or <select> start tag, which close it first.
   let select = false
   // HTML's frameset-ok flag: a <frameset> throws the body away, its metas with it, only while the flag is ok. A <body>
-  // start tag, text, or one of FRAMESET_NOT_OK in the body sets it to not ok, and a later <frameset> is then ignored.
+  // start tag, text (once its character references are decoded: `&#32;` is a space), or one of FRAMESET_NOT_OK, in the
+  // body or inside an integration point, sets it to not ok, and a later <frameset> is then ignored. Inside a template
+  // or a select nothing is counted, which only keeps a later <frameset> throwing the body away; a <frameset> inside a
+  // template throws it away too (HTML's in-body rules reach it there).
   let framesetOk = true
   let frameset = false
+  const notOk = (name, a) => {
+    if (template === 0 && !select && FRAMESET_NOT_OK.has(name) && !(name === 'input' && (a.type ?? '').toLowerCase() === 'hidden')) framesetOk = false
+  }
   for (const t of htmlTokens(html, { foreign: () => foreign.length > 0 && top().ns !== 'html', htmlRules: () => foreign.length === 0 || inPoint() })) {
     if (t.type === 'text') {
-      const solid = /[^\t\n\f\r ]/.test(t.data)
-      if (inHead && template === 0 && solid) inHead = false
-      // Text that isn't whitespace reaches the body (or foreign content), which sets frameset-ok to not ok. Inside a
-      // template or a select it isn't counted, which only keeps a later <frameset> throwing the body away.
-      if (solid && template === 0 && !select) framesetOk = false
+      // Text as written ends the head even when it is a reference to a space (`&#32;`), which can only fail a page: a
+      // refresh after it isn't read, and a meta after it counts as the body's.
+      if (place !== 'body' && template === 0 && SOLID.test(t.data)) place = 'body'
+      // frameset-ok reads the text as the tokenizer decodes it (references, but not in a CDATA section), so a space
+      // written `&#32;` leaves it ok and a later <frameset> still throws the body away.
+      const data = t.cdata ? t.data : decodeReferences(t.data)
+      if (SOLID_FOR_FRAMESET.test(data) && template === 0 && !select) framesetOk = false
+      if (pointHtml(TABLE_CONTEXT) && SOLID.test(t.data)) unsure = true // foster-parented
       continue
     }
     if (t.type === 'end') {
@@ -565,7 +607,8 @@ export function readDelistedPage(html) {
         else unsure = true
       } else if (t.name === 'template' && template > 0) template--
       else if (template === 0 && t.name === 'select') select = false
-      else if (template === 0 && ['head', 'body', 'html', 'br'].includes(t.name)) inHead = false
+      else if (template === 0 && place === 'head' && t.name === 'head') place = 'after'
+      else if (template === 0 && ['body', 'html', 'br'].includes(t.name)) place = 'body'
       continue
     }
     const { name, attrs: a } = t
@@ -586,9 +629,15 @@ export function readDelistedPage(html) {
     }
     if (foreign.length) {
       // An HTML element inside an integration point (HTML ignores a self-closing slash), or new SVG or MathML
-      // content there. No meta here counts.
-      if (UNMODELED_IN_POINT.has(name)) unsure = true
-      if (name === 'frameset' && template === 0 && framesetOk) frameset = true
+      // content there. No meta here counts. HTML's in-body rules (or in-table ones, which hand these to them) still
+      // set frameset-ok here.
+      if (pointHtml(TABLE_CONTEXT)) {
+        if (!TABLE_PARTS.has(name)) unsure = true
+      } else if (pointHtml(SELECT_CONTEXT)) {
+        if (name !== 'option' && name !== 'optgroup') unsure = true
+      } else if (UNMODELED_IN_POINT.has(name)) unsure = true
+      notOk(name, a)
+      if (name === 'frameset' && framesetOk) frameset = true
       if (name === 'a' && a.href !== undefined) links.push(a.href)
       if (name === 'svg' || name === 'math') {
         if (!t.selfClosing) foreign.push({ name, ns: name })
@@ -597,7 +646,7 @@ export function readDelistedPage(html) {
     }
     if (name === 'a' && a.href !== undefined) links.push(a.href)
     if (name === 'svg' || name === 'math') {
-      if (template === 0 && inHead) inHead = false
+      if (template === 0) place = 'body'
       if (!t.selfClosing) foreign.push({ name, ns: name })
       continue
     }
@@ -605,26 +654,32 @@ export function readDelistedPage(html) {
       template++ // a self-closing slash is ignored: the template stays open until </template>
       continue
     }
-    if (template > 0) continue
+    if (template > 0) {
+      if (name === 'frameset' && framesetOk) frameset = true
+      continue
+    }
     if (select && SELECT_CLOSERS.has(name)) {
       select = false
       if (name === 'select') continue // a <select> in a select closes it and is otherwise ignored
     }
-    if (!select && FRAMESET_NOT_OK.has(name) && !(name === 'input' && (a.type ?? '').toLowerCase() === 'hidden')) framesetOk = false
+    notOk(name, a)
     if (name === 'select') select = true
     if (name === 'frameset' && framesetOk) frameset = true
-    if (inHead && !HEAD_ELEMENTS.has(name)) inHead = false
+    if (place === 'head' && !HEAD_ELEMENTS.has(name)) place = 'body'
+    else if (place === 'after' && !AFTER_HEAD_ELEMENTS.has(name)) place = 'body'
     if (name === 'title') titles.push((t.text ?? '').replace(/\s+/g, ' ').trim())
     else if (name === 'link' && (a.rel ?? '').toLowerCase().split(/[\t\n\f\r ]+/).includes('canonical')) canonicals.push(a.href ?? '')
     else if (name === 'meta' && !unsure && !select) {
       if (/^(robots|googlebot)$/i.test(a.name ?? '') && (a.content ?? '').split(/[\t\n\f\r ,]+/).some((x) => /^(noindex|none)$/i.test(x))) {
-        if (inHead) headNoindex = true
+        // A meta after `</head>` goes in the head (HTML's after-head rules), so a <frameset> after it doesn't drop it.
+        if (place !== 'body') headNoindex = true
         else bodyNoindex = true
       }
       // The first refresh a browser acts on is the one it follows; later ones are ignored. One it ignores (content
-      // that doesn't parse, a URL that doesn't, a javascript: URL) doesn't count as first (refreshActedOn). Only a
-      // head's refresh is read: one later in the page comes after it, and never makes a page a redirect.
-      if (inHead && !refresh && (a['http-equiv'] ?? '').toLowerCase() === 'refresh' && a.content) {
+      // that doesn't parse, a URL that doesn't, a javascript: URL) doesn't count as first (refreshActedOn). Only one
+      // before `</head>` is read: a later one never makes a page a redirect, so the page needs its noindex (one after
+      // `</head>`, which HTML still puts in the head, isn't read either, which can only fail a page).
+      if (place === 'head' && !refresh && (a['http-equiv'] ?? '').toLowerCase() === 'refresh' && a.content) {
         const parsed = parseRefresh(a.content)
         if (parsed && refreshActedOn(parsed)) refresh = parsed
       }
