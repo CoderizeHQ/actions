@@ -1,0 +1,91 @@
+name: tag-app-release
+
+# For an app that runs on x86-64 (on Unraid, which pulls its release from ECR) rather than on the app server. Its
+# release workflow calls this from a version tag (the release PR James approved; platform docs/apps.md, "Releases"):
+#   uses: CoderizeHQ/actions/.github/workflows/tag-app-release.yml@v1
+#   with: { app: work-ledger }
+# It waits up to 15 minutes for build-app-image's <sha>-amd64 image of the tagged commit (as deploy-app waits for
+# <sha>; the app's build-app-image call needs `platforms: linux/arm64,linux/amd64`), then tags it vX.Y.Z-amd64 in the
+# app's ECR repository. Tags are immutable, so a re-run keeps the first one. Nothing is built, and nothing is deployed:
+# it never touches the app server.
+#
+# It runs in the app repo's `release` environment as coderizehq-app-release-<app>, which trusts only this file at v1 or
+# v1.*, in that environment, from a version tag, and may only read and tag images in the app's own ECR repository
+# (ecr:DescribeImages, ecr:BatchGetImage, ecr:PutImage). Its ARN comes from `app`, never from an input.
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: The app's name, as in platform/apps/<app>.json
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-26.04' }}
+    environment: release
+    concurrency:
+      group: tag-app-release-${{ inputs.app }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      # Before any credentials: the app name, and that the run is a release tag.
+      - name: Check the app name and the tag
+        env:
+          APP: ${{ inputs.app }}
+          REF_TYPE: ${{ github.ref_type }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          [[ "$APP" =~ ^[a-z][a-z0-9-]{0,29}$ ]] || { echo "::error::app must start with a-z and be at most 30 of a-z, 0-9 and -"; exit 1; }
+          [ "$REF_TYPE" = tag ] && [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "::error::tag-app-release runs from a release tag (vX.Y.Z)"; exit 1; }
+
+      - name: Find this workflow's commit
+        id: self
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: CoderizeHQ/actions/.github/workflows/tag-app-release.yml
+        run: |
+          shas=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --jq '[.referenced_workflows[] | select(.path | startswith(env.WORKFLOW + "@")) | .sha] | unique | .[]')
+          [ "$(wc -w <<<"$shas")" = 1 ] || { echo "::error::can't tell which commit of tag-app-release.yml this run uses"; exit 1; }
+          echo "sha=$shas" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CoderizeHQ/actions
+          ref: ${{ steps.self.outputs.sha }}
+          path: actions
+          persist-credentials: false
+
+      - name: Setup pnpm and Node
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          runtime: node@26
+          install: false
+          working-directory: actions
+
+      - run: pnpm install --frozen-lockfile
+        working-directory: actions
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: arn:aws:iam::243891826043:role/coderizehq-app-release-${{ inputs.app }}
+          aws-region: us-east-1
+
+      # The token only reads the app repo's runs (actions: read), to stop waiting early when the build ended without
+      # the image.
+      - name: Tag the release's amd64 image
+        env:
+          APP: ${{ inputs.app }}
+          COMMIT: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+          VERSION: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: node actions/scripts/tagAppRelease.mjs

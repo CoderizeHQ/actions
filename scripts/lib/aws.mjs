@@ -1,6 +1,6 @@
 // The only file that talks to AWS. deployPreview.mjs and release.mjs take a `store` with these methods, notify.mjs a
-// `mailer`, and appImage.mjs and deployApp.mjs their ECR, EC2 and SSM calls, so the tests (and a dry run) hand them
-// an in-memory fake instead. Credentials come from configure-aws-credentials.
+// `mailer`, and appImage.mjs, deployApp.mjs and tagAppRelease.mjs their ECR, EC2 and SSM calls, so the tests (and a
+// dry run) hand them an in-memory fake instead. Credentials come from configure-aws-credentials.
 
 // CloudFront KeyValueStore's API is signed with SigV4A; this registers the SDK's pure-JS signer for it (without it,
 // or the native CRT one, every call fails before it is sent). Only release reads a store, a government site's.
@@ -304,6 +304,43 @@ export function awsImages() {
   }
 }
 
+/** Adds `tag` to the image tagged `from` (same manifest). A tag already there is left as it is (tags are immutable). */
+const ecrAddTag = (ecr) =>
+  async function addTag(repository, from, tag) {
+    const got = await ecr.send(new BatchGetImageCommand({ repositoryName: repository, imageIds: [{ imageTag: from }] }))
+    const image = got.images?.[0]
+    if (!image) throw new Error(`${repository}:${from} is gone from ECR`)
+    try {
+      await ecr.send(
+        new PutImageCommand({
+          repositoryName: repository,
+          imageManifest: image.imageManifest,
+          imageManifestMediaType: image.imageManifestMediaType,
+          imageTag: tag,
+        }),
+      )
+      return true
+    } catch (err) {
+      if (['ImageAlreadyExistsException', 'ImageTagAlreadyExistsException'].includes(err?.name)) return false
+      throw err
+    }
+  }
+
+// ECR only, as coderizehq-app-release-<app> (tagAppRelease.mjs): read and tag images in the app's own repository.
+export function awsReleaseTag() {
+  const ecr = new ECRClient({ region: REGION })
+  return {
+    hasTag: awsImages().hasTag,
+    addTag: ecrAddTag(ecr),
+
+    /** The digest of the image tagged `tag`. */
+    async digest(repository, tag) {
+      const res = await ecr.send(new DescribeImagesCommand({ repositoryName: repository, imageIds: [{ imageTag: tag }] }))
+      return res.imageDetails?.[0]?.imageDigest ?? null
+    },
+  }
+}
+
 // ECR, EC2 and Systems Manager, as coderizehq-app-deploy-<app> (deployApp.mjs).
 export function awsDeploy() {
   const ecr = new ECRClient({ region: REGION })
@@ -311,27 +348,7 @@ export function awsDeploy() {
   const ssm = new SSMClient({ region: REGION })
   return {
     hasTag: awsImages().hasTag,
-
-    /** Adds `tag` to the image tagged `from` (same manifest). A tag already there is left as it is. */
-    async addTag(repository, from, tag) {
-      const got = await ecr.send(new BatchGetImageCommand({ repositoryName: repository, imageIds: [{ imageTag: from }] }))
-      const image = got.images?.[0]
-      if (!image) throw new Error(`${repository}:${from} is gone from ECR`)
-      try {
-        await ecr.send(
-          new PutImageCommand({
-            repositoryName: repository,
-            imageManifest: image.imageManifest,
-            imageManifestMediaType: image.imageManifestMediaType,
-            imageTag: tag,
-          }),
-        )
-        return true
-      } catch (err) {
-        if (['ImageAlreadyExistsException', 'ImageTagAlreadyExistsException'].includes(err?.name)) return false
-        throw err
-      }
-    },
+    addTag: ecrAddTag(ecr),
 
     /** The running instances tagged Name=<name>. */
     async instances(name) {

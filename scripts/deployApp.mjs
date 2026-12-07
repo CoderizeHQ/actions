@@ -35,11 +35,12 @@ export function imageBuildState(runs) {
 // image is often still building when the deploy starts. Waits for it: 45 checks 20 s apart, 15 minutes. With
 // `imageBuild` (the app repo's runs, from GitHub), it stops early when build-app-image ended without pushing the
 // image, or when nothing ran on main for the commit after `noRunChecks` checks (time for GitHub to start the run).
-// A lookup that fails only leaves ECR to decide.
-async function waitForImage({ aws, repository, commit, imageBuild, wait, pollMs, maxChecks, noRunChecks, log }) {
-  const noImage = (why) => new Error(`no image for ${commit} in ${repository}: ${why}`)
+// A lookup that fails only leaves ECR to decide. `tag` is the image's tag: the commit (arm64), or <commit>-amd64 for
+// tagAppRelease.mjs.
+export async function waitForImage({ aws, repository, commit, tag = commit, imageBuild, wait, pollMs, maxChecks, noRunChecks, log }) {
+  const noImage = (why) => new Error(`no image for ${tag} in ${repository}: ${why}`)
   for (let check = 0; ; check++) {
-    if (await aws.hasTag(repository, commit)) return
+    if (await aws.hasTag(repository, tag)) return
     let build = null
     if (imageBuild) {
       try {
@@ -51,12 +52,12 @@ async function waitForImage({ aws, repository, commit, imageBuild, wait, pollMs,
     }
     if (build?.state === 'done') {
       // A build that finished between the two reads has pushed by now.
-      if (await aws.hasTag(repository, commit)) return
+      if (await aws.hasTag(repository, tag)) return
       throw noImage(`build-app-image on main for this commit ended ${build.conclusion} without pushing it`)
     }
     if (build?.state === 'none' && check >= noRunChecks) throw noImage('nothing ran on main for this commit, so build-app-image never built it')
     if (check >= maxChecks) throw noImage('has build-app-image finished on main for this commit?')
-    log(`waiting for the image of ${commit} (build-app-image on main)`)
+    log(`waiting for the image of ${tag} (build-app-image on main)`)
     await wait(pollMs)
   }
 }
@@ -109,19 +110,23 @@ export async function deployApp({
   return { commandId, instanceId }
 }
 
+/**
+ * build-app-image's state for a commit, from the app repo's runs, read with the job's own token (actions: read).
+ * Optional: without a token and repo it's undefined, and the wait is on ECR alone.
+ */
+export function imageBuildLookup(token, repo) {
+  if (!token || !repo) return undefined
+  return async (sha) => {
+    const res = await gh(token, `/repos/${repo}/actions/runs?head_sha=${sha}&event=push&branch=main&per_page=100`)
+    if (!res) throw new Error(`${repo}'s workflow runs aren't readable`)
+    return imageBuildState(res.workflow_runs ?? [])
+  }
+}
+
 runIfMain(import.meta.url, async () => {
   const { awsDeploy } = await import('./lib/aws.mjs')
   const { APP: app, COMMIT: commit, GH_TOKEN: token, REPO: repo } = process.env
-  // The app repo's runs for the commit, with the job's own token (actions: read). Optional: without it, the deploy
-  // waits on ECR alone.
-  const imageBuild =
-    token && repo
-      ? async (sha) => {
-          const res = await gh(token, `/repos/${repo}/actions/runs?head_sha=${sha}&event=push&branch=main&per_page=100`)
-          if (!res) throw new Error(`${repo}'s workflow runs aren't readable`)
-          return imageBuildState(res.workflow_runs ?? [])
-        }
-      : undefined
+  const imageBuild = imageBuildLookup(token, repo)
   const { commandId } = await deployApp({ aws: awsDeploy(), app, commit, imageBuild })
   summary(`Deployed \`${app}\` at \`${commit}\` (${commandId})`)
 })
