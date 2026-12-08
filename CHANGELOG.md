@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.17.0](https://github.com/CoderizeHQ/actions/compare/v1.16.0...v1.17.0) (2026-12-08)
+
+
+### Features
+
+* **apps:** build an amd64 app image beside the arm64 one and tag its releases vX.Y.Z-amd64 ([#87](https://github.com/CoderizeHQ/actions/issues/87)) ([8174871](https://github.com/CoderizeHQ/actions/commit/81748716e4147351bcf423dc0b323517559aea11))
+
+
+### Bug Fixes
+
+* **release:** check a delisted site's live robots.txt as open and every live page as noindex ([#84](https://github.com/CoderizeHQ/actions/issues/84)) ([a292c57](https://github.com/CoderizeHQ/actions/commit/a292c579a71e8ce51ae5290c110b40847f1ecf11))
+
 ## [1.16.0](https://github.com/CoderizeHQ/actions/compare/v1.15.3...v1.16.0) (2026-12-06)
 
 
