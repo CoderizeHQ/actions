@@ -17,9 +17,9 @@
     "@aws-sdk/client-ssm": "^3.1169.0",
     "@aws-sdk/signature-v4a": "^3.1138.0",
     "@axe-core/playwright": "4.14.1",
-    "playwright": "1.65.1"
+    "playwright": "1.65.2"
   },
-  "packageManager": "pnpm@12.25.1",
+  "packageManager": "pnpm@12.28.0",
   "engines": {
     "node": ">=26"
   }
