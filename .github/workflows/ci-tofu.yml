@@ -23,7 +23,7 @@ on:
       roots:
         description: JSON list of the OpenTofu roots, each with the account its resources live in, "offline":true for a root planned against its last applied state with no provider credentials, and optionally "parallelism":N for how many resources its plan refreshes at once (default 10, OpenTofu's)
         type: string
-        default: '[{"root":"tofu","account":"243891826043"},{"root":"aws/live","account":"243891826043","parallelism":30},{"root":"aws/preview","account":"798070830797"},{"root":"cloudflare/ai","account":"243891826043","offline":true}]'
+        default: '[{"root":"tofu","account":"243891826043"},{"root":"aws/live","account":"243891826043","parallelism":30},{"root":"aws/preview","account":"798070830797"}]'
     # Named like the caller's repository secrets, so a caller can pass them one by one or with `secrets: inherit`.
     # The read App's client id is the caller's PLATFORM_READ_APP_CLIENT_ID variable.
     secrets:

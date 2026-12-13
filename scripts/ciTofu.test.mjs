@@ -30,16 +30,15 @@ const defaultRoots = () => {
 
 test('the default roots plan aws/live at 30 and leave every other root at the default', () => {
   const roots = defaultRoots()
-  assert.deepEqual(roots.map((r) => r.root), ['tofu', 'aws/live', 'aws/preview', 'cloudflare/ai'])
+  assert.deepEqual(roots.map((r) => r.root), ['tofu', 'aws/live', 'aws/preview'])
   assert.deepEqual(Object.fromEntries(roots.map((r) => [r.root, r.parallelism])), {
     tofu: undefined,
     'aws/live': 30,
     'aws/preview': undefined,
-    'cloudflare/ai': undefined,
   })
   // Nothing else about the roots moved.
   assert.deepEqual(roots.find((r) => r.root === 'aws/live'), { root: 'aws/live', account: '243891826043', parallelism: 30 })
-  assert.equal(roots.find((r) => r.root === 'cloudflare/ai').offline, true)
+  assert.ok(roots.every((r) => r.offline === undefined), 'no default root is planned offline')
 })
 
 test('the job gets the root\'s parallelism as JSON, with no default in the expression, and the plan alone uses it', () => {
