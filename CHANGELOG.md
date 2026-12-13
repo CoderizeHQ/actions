@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.17.1](https://github.com/CoderizeHQ/actions/compare/v1.17.0...v1.17.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **ci-tofu:** stop planning the retired cloudflare/ai root ([#88](https://github.com/CoderizeHQ/actions/issues/88)) ([d19c8ce](https://github.com/CoderizeHQ/actions/commit/d19c8ce969370cfd5a8f914a232a8f284532b0a9))
+
 ## [1.17.0](https://github.com/CoderizeHQ/actions/compare/v1.16.0...v1.17.0) (2026-12-08)
 
 
