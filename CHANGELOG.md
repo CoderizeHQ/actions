@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.18.1](https://github.com/CoderizeHQ/actions/compare/v1.18.0...v1.18.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **policy:** report ci / ci-site and axe / axe on Release Please's PRs so they can merge ([#92](https://github.com/CoderizeHQ/actions/issues/92)) ([6acc0df](https://github.com/CoderizeHQ/actions/commit/6acc0df1f16b48222fd39937a472d624b5ce246a))
+
 ## [1.18.0](https://github.com/CoderizeHQ/actions/compare/v1.17.1...v1.18.0) (2026-12-14)
 
 
