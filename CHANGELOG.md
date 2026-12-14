@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.18.2](https://github.com/CoderizeHQ/actions/compare/v1.18.1...v1.18.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **deps:** keep one @smithy/signature-v4 so the JS SigV4A signer registers where the S3 client looks ([#94](https://github.com/CoderizeHQ/actions/issues/94)) ([aa72960](https://github.com/CoderizeHQ/actions/commit/aa72960328dc9e70b52d26f32a0db98533b3dc39))
+
 ## [1.18.1](https://github.com/CoderizeHQ/actions/compare/v1.18.0...v1.18.1) (2026-12-14)
 
 
