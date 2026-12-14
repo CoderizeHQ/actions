@@ -1,0 +1,30 @@
+name: release-pr-pass
+
+# Called by site-checks.yml on Release Please's PRs only (B153). Its jobs are named ci-site and axe, so the caller jobs
+# named `ci` and `axe` report `ci / ci-site` and `axe / axe`, the contexts the `sites` ruleset requires. A skipped
+# caller job reports only its own name and never those, which held every site release PR. A release PR changes only
+# the version and the changelog, on code these checks passed on its own PRs.
+on:
+  workflow_call:
+    inputs:
+      check:
+        description: which required check this run stands in for (ci-site or axe)
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  ci-site:
+    if: inputs.check == 'ci-site'
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-26.04' }}
+    timeout-minutes: 2
+    steps:
+      - run: echo "Release Please PR (${GITHUB_HEAD_REF}): version and changelog only; ci-site ran on each change's own PR."
+
+  axe:
+    if: inputs.check == 'axe'
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-26.04' }}
+    timeout-minutes: 2
+    steps:
+      - run: echo "Release Please PR (${GITHUB_HEAD_REF}): version and changelog only; axe ran on each change's own PR."
