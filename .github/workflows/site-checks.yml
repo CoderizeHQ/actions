@@ -26,8 +26,13 @@ permissions:
 jobs:
   # GitHub also runs a ruleset workflow's pull_request trigger in the repo that holds it; the `if` keeps these off
   # actions' own PRs. It's never false in a site repo, so it can't skip a required check there.
+  #
+  # Release Please's PRs skip both jobs (James, B153, 2026-12-14): a release PR changes only the version and the
+  # changelog, on a commit whose code passed these checks on its own PRs. A job skipped by its `if` reports success, so
+  # the PR isn't held. Only the release App may create or update a release-please-- branch (platform's
+  # `release-please-branches` ruleset), so no other PR can take this path.
   ci:
-    if: github.repository != 'CoderizeHQ/actions'
+    if: github.repository != 'CoderizeHQ/actions' && !startsWith(github.head_ref, 'release-please--')
     uses: CoderizeHQ/actions/.github/workflows/ci-site.yml@v1
     with:
       search: ${{ vars.SITE_SEARCH }}
@@ -40,7 +45,7 @@ jobs:
   # target size included). `actions: read` lets both find which commit of their workflow the run uses and load their
   # scripts from it.
   axe:
-    if: github.repository != 'CoderizeHQ/actions'
+    if: github.repository != 'CoderizeHQ/actions' && !startsWith(github.head_ref, 'release-please--')
     uses: CoderizeHQ/actions/.github/workflows/axe.yml@v1
     permissions:
       contents: read

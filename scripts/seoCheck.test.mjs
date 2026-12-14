@@ -450,8 +450,10 @@ test('site-checks passes SITE_URL through ci-site to the SEO check only for a de
   const ciJob = siteChecks.slice(siteChecks.indexOf('\n  ci:\n'), siteChecks.indexOf('\n  axe:\n'))
   assert.match(ciJob, /\n {4}with:\n {6}search: \$\{\{ vars\.SITE_SEARCH \}\}\n {6}site-url: \$\{\{ vars\.SITE_SEARCH == 'delisted' && vars\.SITE_URL \|\| '' \}\}\n/)
   // The job names and if: guards the ruleset requires by name are unchanged.
-  assert.match(siteChecks, /\n {2}ci:\n {4}if: github\.repository != 'CoderizeHQ\/actions'\n {4}uses: CoderizeHQ\/actions\/\.github\/workflows\/ci-site\.yml@v1\n/)
-  assert.match(siteChecks, /\n {2}axe:\n {4}if: github\.repository != 'CoderizeHQ\/actions'\n/)
+  assert.match(siteChecks, /\n {2}ci:\n {4}if: github\.repository != 'CoderizeHQ\/actions' && !startsWith\(github\.head_ref, 'release-please--'\)\n {4}uses: CoderizeHQ\/actions\/\.github\/workflows\/ci-site\.yml@v1\n/)
+  assert.match(siteChecks, /\n {2}axe:\n {4}if: github\.repository != 'CoderizeHQ\/actions' && !startsWith\(github\.head_ref, 'release-please--'\)\n/)
+  // Release Please's PRs skip both jobs (B153), and only on its protected branch prefix.
+  assert.equal([...siteChecks.matchAll(/!startsWith\(github\.head_ref, 'release-please--'\)/g)].length, 2)
   const ciSite = workflow('ci-site.yml')
   assert.match(ciSite, /\n {6}site-url:\n {8}description: [^\n]+\n {8}type: string\n {8}default: ''\n/)
   const seoStep = ciSite.slice(ciSite.indexOf('- name: SEO check'))
