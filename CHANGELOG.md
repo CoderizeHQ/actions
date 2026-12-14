@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.18.0](https://github.com/CoderizeHQ/actions/compare/v1.17.1...v1.18.0) (2026-12-14)
+
+
+### Features
+
+* **policy:** skip the site checks on Release Please's PRs ([#90](https://github.com/CoderizeHQ/actions/issues/90)) ([8552e4d](https://github.com/CoderizeHQ/actions/commit/8552e4d8a1e9283476672d490108ac21bc82ed17))
+
 ## [1.17.1](https://github.com/CoderizeHQ/actions/compare/v1.17.0...v1.17.1) (2026-12-13)
 
 
