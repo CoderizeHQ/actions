@@ -1,0 +1,7 @@
+# Settings only (no packages: this repo is one package). pnpm 12 reads overrides here.
+overrides:
+  # One copy of @smithy/signature-v4: its signatureV4aContainer is where @aws-sdk/signature-v4a registers the JS SigV4A
+  # signer and where @aws-sdk/signature-v4-multi-region looks for it. Two copies (5.7.5 under @smithy/signature-v4a, 5.7.6
+  # under the newer SDK) leave the S3 client without a signer: "Neither CRT nor JS SigV4a implementation is available"
+  # (scripts/government.test.mjs, Renovate #86, 2026-12-14).
+  '@smithy/signature-v4': '^5.7.6'
