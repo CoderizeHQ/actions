@@ -454,6 +454,13 @@ test('site-checks passes SITE_URL through ci-site to the SEO check only for a de
   assert.match(siteChecks, /\n {2}axe:\n {4}if: github\.repository != 'CoderizeHQ\/actions' && !startsWith\(github\.head_ref, 'release-please--'\)\n/)
   // Release Please's PRs skip both jobs (B153), and only on its protected branch prefix.
   assert.equal([...siteChecks.matchAll(/!startsWith\(github\.head_ref, 'release-please--'\)/g)].length, 2)
+  // ...and stand-ins named ci and axe report the required ci / ci-site and axe / axe there instead (a skipped job reports
+  // only its own name).
+  assert.match(siteChecks, /\n {2}ci-release:\n {4}name: ci\n {4}if: github\.repository != 'CoderizeHQ\/actions' && startsWith\(github\.head_ref, 'release-please--'\)\n {4}uses: CoderizeHQ\/actions\/\.github\/workflows\/release-pr-pass\.yml@v1\n {4}with:\n {6}check: ci-site\n/)
+  assert.match(siteChecks, /\n {2}axe-release:\n {4}name: axe\n {4}if: github\.repository != 'CoderizeHQ\/actions' && startsWith\(github\.head_ref, 'release-please--'\)\n {4}uses: CoderizeHQ\/actions\/\.github\/workflows\/release-pr-pass\.yml@v1\n {4}with:\n {6}check: axe\n/)
+  const pass = workflow('release-pr-pass.yml')
+  assert.match(pass, /\n {2}ci-site:\n {4}if: inputs\.check == 'ci-site'\n/)
+  assert.match(pass, /\n {2}axe:\n {4}if: inputs\.check == 'axe'\n/)
   const ciSite = workflow('ci-site.yml')
   assert.match(ciSite, /\n {6}site-url:\n {8}description: [^\n]+\n {8}type: string\n {8}default: ''\n/)
   const seoStep = ciSite.slice(ciSite.indexOf('- name: SEO check'))
