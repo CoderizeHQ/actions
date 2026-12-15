@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.18.3](https://github.com/CoderizeHQ/actions/compare/v1.18.2...v1.18.3) (2026-12-15)
+
+
+### Bug Fixes
+
+* **ci:** retry setup-node and pnpm once before failing ([#96](https://github.com/CoderizeHQ/actions/issues/96)) ([f7c88e5](https://github.com/CoderizeHQ/actions/commit/f7c88e51c3adc6e554322ef6cf94afcae48d9c0c))
+
 ## [1.18.2](https://github.com/CoderizeHQ/actions/compare/v1.18.1...v1.18.2) (2026-12-14)
 
 
