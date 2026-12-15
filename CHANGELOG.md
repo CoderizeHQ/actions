@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.22.0](https://github.com/CoderizeHQ/actions/compare/v1.21.0...v1.22.0) (2026-12-15)
+
+
+### Features
+
+* **release-check:** let a script drop test globs whose every file the PR deletes ([#107](https://github.com/CoderizeHQ/actions/issues/107)) ([6d51863](https://github.com/CoderizeHQ/actions/commit/6d518630928ed3ea784041e10d0bb28979a8fe22))
+
 ## [1.21.0](https://github.com/CoderizeHQ/actions/compare/v1.20.0...v1.21.0) (2026-12-15)
 
 
