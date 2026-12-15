@@ -1,0 +1,20 @@
+[
+  {
+    "id": "GHSA-2xp8-p559-r942",
+    "via": "svgo",
+    "reason": "css-what 7.0.0 arrives through svgo 4.1.0 (css-select 6) under astro, at build time, optimizing the site's own SVGs; no visitor input reaches a selector parser. svgo's latest release still requires css-what ^7. Remove when svgo moves to a patched css-what.",
+    "expires": "2027-03-12"
+  },
+  {
+    "id": "GHSA-4x64-245j-54h4",
+    "via": "svgo",
+    "reason": "css-what 7.0.0 arrives through svgo 4.1.0 (css-select 6) under astro, at build time, optimizing the site's own SVGs; no visitor input reaches a selector parser or serializer. svgo's latest release still requires css-what ^7. Remove when svgo moves to a patched css-what.",
+    "expires": "2027-03-12"
+  },
+  {
+    "id": "GHSA-9j36-46c5-8qff",
+    "via": "svgo",
+    "reason": "css-what 7.0.0 arrives through svgo 4.1.0 (css-select 6) under astro, at build time, serializing selectors from the site's own SVGs; no visitor input reaches it. svgo's latest release still requires css-what ^7. Remove when svgo moves to a patched css-what.",
+    "expires": "2027-03-12"
+  }
+]
