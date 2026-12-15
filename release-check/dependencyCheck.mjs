@@ -6,6 +6,14 @@
 //   `packageManager` line, to a minor or patch pnpm, with every other key unchanged;
 // - moved every package that changed version within its minor or patch line, from the npm registry only;
 // - passed every check on its last commit (ci-site's lockfile checks among them).
+// Only the site's direct dependencies (the lockfile's importers, at the merge) are held to that minor-or-patch line.
+// A transitive package, one the site gets only through another, may also move up a 0.x minor or to a prerelease,
+// within its major, but only inside a PR that moves at least one direct package and keeps every direct one to minor or
+// patch, with every check passed (B247, James 2026-12-15: astro 7.5.0's own @astrojs/internal-helpers 0.14.0 and
+// @emnapi/core 2.0.0-beta.3 blocked ~25 sites). A PR that moves no direct package, such as Renovate's weekly lock-file
+// maintenance, is held to the strict rule throughout; which it is comes from the diff, not the branch name. A
+// transitive package may still never move a major, go from 0.x to 1.x, go down, or come from anywhere but the
+// registry. A lockfile that can't be read or parsed makes every package direct.
 // The one other commit allowed is platform's own file sync: a commit the platform App wrote straight to main through
 // GitHub's API (signed by GitHub as web-flow) that touches only CODEOWNERS or renovate.json, which change neither the
 // build nor the release. Only bypass actors on the `sites` ruleset can write to main without a PR, and platform writes
@@ -184,6 +192,77 @@ export function isMinorOrPatch(from, to) {
   return a[1] !== '0' || a[2] === b[2]
 }
 
+// A release or prerelease version (no build metadata): 1.2.3, 2.0.0-beta.3.
+const VERSION = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/
+
+/** Semver precedence of two VERSIONs: negative when `a` is earlier, 0 when equal, positive when later. */
+function compareVersions(a, b) {
+  const x = VERSION.exec(a)
+  const y = VERSION.exec(b)
+  for (let i = 1; i <= 3; i++) if (x[i] !== y[i]) return Number(x[i]) - Number(y[i])
+  // A release is later than its own prereleases; prereleases compare field by field, numbers below words.
+  if (!x[4] || !y[4]) return (x[4] ? -1 : 0) + (y[4] ? 1 : 0)
+  const p = x[4].split('.')
+  const q = y[4].split('.')
+  for (let i = 0; i < Math.min(p.length, q.length); i++) {
+    if (p[i] === q[i]) continue
+    const [m, n] = [/^\d+$/.test(p[i]), /^\d+$/.test(q[i])]
+    if (m && n) return Number(p[i]) - Number(q[i])
+    if (m !== n) return m ? -1 : 1
+    return p[i] < q[i] ? -1 : 1
+  }
+  return p.length - q.length
+}
+
+/**
+ * What a transitive package may do beyond isMinorOrPatch (B247): move up within its major, so a 0.x minor
+ * (0.13.3 → 0.14.0) or a prerelease (1.2.3 → 1.3.0-beta.1). Never a major, 0.x → 1.x, or down.
+ */
+export function isTransitiveUpgrade(from, to) {
+  const a = VERSION.exec(from)
+  const b = VERSION.exec(to)
+  if (!a || !b || a[1] !== b[1]) return false
+  return compareVersions(from, to) < 0
+}
+
+// The importer sections whose packages a site depends on itself. configDependencies and packageManagerDependencies
+// (pnpm itself, in pnpm 11+'s env document) count as direct too: stricter, and they run at install.
+const DIRECT_SECTIONS = new Set(['dependencies', 'devDependencies', 'optionalDependencies', 'configDependencies', 'packageManagerDependencies'])
+// A dependency's name in an importer section, six spaces in: astro:   '@astrojs/sitemap':
+const DIRECT_NAME = /^ {6}(['"]?)((?:@[^/@\s'"]+\/)?[^@\s'":/]+)\1:\s*$/
+
+/**
+ * The names of a site's direct dependencies: every package under an importer's dependency sections in pnpm-lock.yaml
+ * v9, across every YAML document in it (pnpm 11+ writes an env document with its own importers first). Null, meaning
+ * treat everything as direct, when the lockfile is missing, has no importers or no dependencies in them, or a line in a
+ * dependency section isn't a plain name.
+ * @param {string | null | undefined} lockfile
+ * @returns {Set<string> | null}
+ */
+export function directDependencies(lockfile) {
+  if (typeof lockfile !== 'string') return null
+  const direct = new Set()
+  let importers = false
+  let section = false
+  for (const line of lockfile.split(/\r?\n/)) {
+    if (line.trim() === '') continue
+    const indent = /^ */.exec(line)[0].length
+    if (indent === 0) {
+      // A top-level key, or a new YAML document (---).
+      importers = /^importers:\s*$/.test(line)
+      section = false
+    } else if (!importers || indent > 6) continue
+    else if (indent === 2) section = false // an importer's path: '.', apps/web
+    else if (indent === 4) section = DIRECT_SECTIONS.has(/^ {4}(\w+):\s*$/.exec(line)?.[1])
+    else if (indent === 6 && section) {
+      const name = DIRECT_NAME.exec(line)?.[2]
+      if (!name) return null
+      direct.add(name)
+    } else if (indent !== 6) return null
+  }
+  return direct.size > 0 ? direct : null
+}
+
 // A package key in pnpm-lock.yaml v9's packages: or snapshots: section, two spaces in:
 //   '@scope/name@1.2.3':   name@1.2.3:   name@1.2.3(peer@4.5.6):
 const KEY = /^([+-]) {2}'?((?:@[^/@\s']+\/)?[^@\s'(]+)@([^('\s:]+)(?:\([^']*\))?'?:\s*$/
@@ -202,11 +281,14 @@ function isForeignResolution(line) {
 }
 
 /**
- * Reads the package versions a pnpm-lock.yaml diff adds and removes.
+ * Reads the package versions a pnpm-lock.yaml diff adds and removes. Packages in `direct` keep to plain minor or patch
+ * releases. When the diff moves a direct package and every direct one keeps to that, any other is transitive and may
+ * also make an isTransitiveUpgrade. Without `direct`, or without such a direct move, every package is strict.
  * @param {string | undefined} patch the PR file's patch from GitHub
+ * @param {Set<string> | null} [direct] the site's direct dependencies (directDependencies)
  * @returns {{ problems: string[], bumps: { name: string, from: string[], to: string }[] }}
  */
-export function lockfileChanges(patch) {
+export function lockfileChanges(patch, direct = null) {
   if (!patch) return { problems: ['the lockfile diff is too large for GitHub to show, so it cannot be checked'], bumps: [] }
   const problems = []
   const removed = new Map()
@@ -220,18 +302,35 @@ export function lockfileChanges(patch) {
     if (!into.has(name)) into.set(name, new Set())
     into.get(name).add(version)
   }
+  // B247's leeway is for the packages a direct update brings along: only when the diff moves at least one direct
+  // package and every direct version passes the strict rule. A diff that moves no direct package (Renovate's weekly
+  // lock-file maintenance) or a direct one too far stays strict throughout.
+  const strictOk = (name, to) => {
+    const before = removed.get(name)
+    return SEMVER.test(to) && (!before || before.has(to) || [...before].some((f) => isMinorOrPatch(f, to)))
+  }
+  const directAdded = direct ? [...added].filter(([name]) => direct.has(name)) : []
+  const leeway =
+    directAdded.some(([name, versions]) => removed.has(name) && [...versions].some((to) => !removed.get(name).has(to))) &&
+    directAdded.every(([name, versions]) => [...versions].every((to) => strictOk(name, to)))
   const bumps = []
   for (const [name, versions] of added) {
     const before = removed.get(name)
+    const strict = !leeway || direct.has(name)
     for (const to of versions) {
-      if (!SEMVER.test(to)) {
+      if (strict && !SEMVER.test(to)) {
         problems.push(`${name}@${to} is not a plain release version`)
+        continue
+      }
+      if (!strict && !VERSION.test(to)) {
+        problems.push(`transitive ${name}@${to} is not a release or prerelease version`)
         continue
       }
       if (!before || before.has(to)) continue // a new package, or only its peer suffix changed
       const from = [...before]
-      if (!from.some((f) => isMinorOrPatch(f, to))) problems.push(`${name} ${from.join(', ')} → ${to} is not a minor or patch update`)
-      else bumps.push({ name, from, to })
+      if (from.some((f) => isMinorOrPatch(f, to) || (!strict && isTransitiveUpgrade(f, to)))) bumps.push({ name, from, to })
+      else if (strict) problems.push(`${name} ${from.join(', ')} → ${to} is not a minor or patch update`)
+      else problems.push(`transitive ${name} ${from.join(', ')} → ${to} is not a minor or patch update, nor an upgrade within its major`)
     }
   }
   return { problems, bumps }
@@ -241,7 +340,7 @@ export function lockfileChanges(patch) {
  * @typedef {{ number: number, merged: boolean, mergeSha: string, baseRef: string, authorId: number, headRef: string,
  *   files: { name: string, status: string, patch?: string, previous?: string | null }[], commits: { authorId: number | null, verified: boolean }[],
  *   checks: { name: string, status: string, conclusion: string | null }[], statusState: string, statusCount: number,
- *   packageJson?: { before: string | null, after: string | null } }} Pr
+ *   packageJson?: { before: string | null, after: string | null }, direct?: Set<string> | null }} Pr
  * @param {{ base: { sha: string, tag: string } | null, head: string, compareStatus: string | null,
  *   commits: { sha: string, pr: Pr | null, commit?: Parameters<typeof platformSyncProblems>[0] }[] }} facts
  * @returns {{ ok: boolean, nothing: boolean, reasons: string[], prs: number[] }}
@@ -277,7 +376,7 @@ export function decideDependencyRun(facts) {
       const others = pr.files.filter((f) => f !== lock && f !== pkg)
       if (!lock || others.length > 0) reasons.push(`${n} changed more than pnpm-lock.yaml`)
       else {
-        for (const p of lockfileChanges(lock.patch).problems) reasons.push(`${n}: ${p}`)
+        for (const p of lockfileChanges(lock.patch, pr.direct ?? null).problems) reasons.push(`${n}: ${p}`)
         if (pkg) for (const p of packageManagerProblems(pr.packageJson?.before, pr.packageJson?.after)) reasons.push(`${n}: ${p}`)
       }
     } else {
@@ -358,7 +457,8 @@ async function readText(token, repo, path, ref) {
   return typeof f?.content === 'string' ? Buffer.from(f.content, 'base64').toString('utf8') : null
 }
 
-async function readPr(token, repo, sha) {
+/** A merged PR's facts for decideDependencyRun, or null when `sha` is no PR's merge. */
+export async function readPr(token, repo, sha) {
   const pulls = (await gh(token, `/repos/${repo}/commits/${sha}/pulls`)) ?? []
   const p = pulls.find((x) => x.merge_commit_sha === sha)
   if (!p) return null
@@ -379,10 +479,18 @@ async function readPr(token, repo, sha) {
       after: await readText(token, repo, 'package.json', sha),
     }
   }
+  // The direct dependencies from the lockfile at the merge, not the diff, which shows only the lines that moved. One
+  // that can't be read (an error, or over the contents API's 1 MB, where it comes back empty) leaves every package
+  // direct.
+  let direct = null
+  if (files.some((f) => f.filename === 'pnpm-lock.yaml')) {
+    direct = directDependencies(await readText(token, repo, 'pnpm-lock.yaml', sha).catch(() => null))
+  }
   return {
     number: p.number,
     merged: Boolean(p.merged_at),
     packageJson,
+    direct,
     mergeSha: p.merge_commit_sha,
     baseRef: p.base.ref,
     authorId: p.user?.id,
