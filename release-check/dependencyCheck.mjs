@@ -11,6 +11,11 @@
 // build nor the release. Only bypass actors on the `sites` ruleset can write to main without a PR, and platform writes
 // its files there (platform tofu/sites.tf), so without this one sync would block every later dependency-only release.
 // A sync of a workflow (deploy-preview.yml or release.yml) still leaves the next release for James.
+// A PR that isn't Renovate's is allowed too when it cannot change the built site (B241, after the fleet's 2026-12-14
+// make-image cleanup blocked every site's dependency releases): squash-merged into main, every check on its last commit
+// passed, and every file it touches is build-inert (inertPrProblems): Markdown docs or tests outside src/ and public/,
+// scripts/ files it deletes, and a package.json change that only removes scripts no install or build runs. A Renovate
+// PR is judged only by the Renovate rules above, never by these. A gap without a Renovate PR publishes nothing.
 // Anything else in the gap leaves the release for James.
 //
 // The gap starts at the last version tag's release, not the last dependency run. Version tags can only be cut by
@@ -95,6 +100,78 @@ export function packageManagerProblems(before, after) {
   return problems
 }
 
+// Where a site's build reads its inputs, at any depth, so a monorepo's apps/web/src/ counts as much as src/.
+const BUILD_DIR = /(?:^|\/)(?:src|public)\//
+const DOC = /\.md$/
+const TEST = /(?:^|\/)[^/]+\.test\.(?:js|mjs|cjs|jsx|ts|tsx)$|^tests?\//
+// Scripts pnpm runs itself on install, or that a build runs around `build`; a pre/post key of any other script is
+// refused too, as pnpm can run it with that script.
+const HOOKS = new Set(['build', 'prebuild', 'postbuild', 'install', 'preinstall', 'postinstall', 'prepare', 'prepack', 'postpack', 'pnpm:devPreinstall'])
+
+/** Why a package.json change is more than removing scripts that neither install nor build runs, or []. */
+function scriptRemovalProblems(before, after) {
+  let a
+  let b
+  try {
+    a = JSON.parse(before)
+    b = JSON.parse(after)
+  } catch {
+    return ['its package.json could not be read before and after']
+  }
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return ['its package.json could not be read before and after']
+  const { scripts: from = {}, ...restA } = a
+  const { scripts: to = {}, ...restB } = b
+  if (!from || !to || typeof from !== 'object' || typeof to !== 'object' || Array.isArray(from) || Array.isArray(to)) {
+    return ['its package.json scripts could not be read before and after']
+  }
+  const problems = []
+  if (!isDeepStrictEqual(restA, restB)) problems.push('changes package.json beyond removing scripts')
+  for (const [key, value] of Object.entries(to)) {
+    if (!Object.hasOwn(from, key)) problems.push(`adds the package.json script ${key}`)
+    else if (!isDeepStrictEqual(from[key], value)) problems.push(`changes the package.json script ${key}`)
+  }
+  for (const key of Object.keys(from)) {
+    if (Object.hasOwn(to, key)) continue
+    const hooked = /^(?:pre|post)(.+)$/.exec(key)?.[1]
+    if (HOOKS.has(key) || (hooked && Object.hasOwn(from, hooked))) problems.push(`removes the package.json script ${key}, which could change the build`)
+  }
+  return problems
+}
+
+/**
+ * Why a merged PR that isn't Renovate's could change the built site, or [] when every file it touches is build-inert:
+ * - Markdown docs, not under src/ or public/ (at any depth), where Astro could build them into pages;
+ * - tests (`*.test.{js,mjs,cjs,jsx,ts,tsx}`, or anything under a top-level test/ or tests/), not under src/ or public/,
+ *   where the build could import them;
+ * - files under scripts/ that it deletes: a script it adds or changes could run in the build;
+ * - package.json, when the only change is removing scripts that neither install nor build runs.
+ * Anything else, every NEVER_EXEMPT path but package.json, and any rename are refused.
+ * @param {Pick<Pr, 'files' | 'packageJson'>} pr
+ * @returns {string[]}
+ */
+export function inertPrProblems(pr) {
+  if (!pr.files?.length) return ['its files could not be listed']
+  const problems = []
+  for (const f of pr.files) {
+    // A rename could carry a build input in under an inert name.
+    if (f.status === 'renamed' || f.previous) {
+      problems.push(`renames ${f.previous ?? 'a file'} to ${f.name}`)
+      continue
+    }
+    if (f.name === 'package.json') {
+      if (f.status !== 'modified' || !pr.packageJson) problems.push('changes package.json, which could change the build')
+      else problems.push(...scriptRemovalProblems(pr.packageJson.before, pr.packageJson.after))
+      continue
+    }
+    const inert =
+      !NEVER_EXEMPT.test(f.name) &&
+      !BUILD_DIR.test(f.name) &&
+      (DOC.test(f.name) || TEST.test(f.name) || (f.name.startsWith('scripts/') && f.status === 'removed'))
+    if (!inert) problems.push(`changes ${f.name}, which could change the build`)
+  }
+  return problems
+}
+
 const OK_CONCLUSIONS = new Set(['success', 'skipped', 'neutral'])
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)$/
 
@@ -162,7 +239,7 @@ export function lockfileChanges(patch) {
 
 /**
  * @typedef {{ number: number, merged: boolean, mergeSha: string, baseRef: string, authorId: number, headRef: string,
- *   files: { name: string, status: string, patch?: string }[], commits: { authorId: number | null, verified: boolean }[],
+ *   files: { name: string, status: string, patch?: string, previous?: string | null }[], commits: { authorId: number | null, verified: boolean }[],
  *   checks: { name: string, status: string, conclusion: string | null }[], statusState: string, statusCount: number,
  *   packageJson?: { before: string | null, after: string | null } }} Pr
  * @param {{ base: { sha: string, tag: string } | null, head: string, compareStatus: string | null,
@@ -188,19 +265,24 @@ export function decideDependencyRun(facts) {
     }
     const n = `#${pr.number}`
     if (pr.baseRef !== 'main') reasons.push(`${n} was not merged into main`)
-    if (pr.authorId !== RENOVATE_ID) reasons.push(`${n} was not opened by Renovate`)
-    if (!pr.headRef.startsWith('renovate/')) reasons.push(`${n} is not from a renovate/ branch`)
-    if (pr.commits.length === 0 || !pr.commits.every((c) => c.authorId === RENOVATE_ID && c.verified)) {
-      reasons.push(`${n} has commits that are not Renovate's verified commits`)
-    }
-    // pnpm-lock.yaml, plus package.json only for a pnpm update's `packageManager` line.
-    const lock = pr.files.find((f) => f.name === 'pnpm-lock.yaml' && f.status === 'modified')
-    const pkg = pr.files.find((f) => f.name === 'package.json' && f.status === 'modified')
-    const others = pr.files.filter((f) => f !== lock && f !== pkg)
-    if (!lock || others.length > 0) reasons.push(`${n} changed more than pnpm-lock.yaml`)
-    else {
-      for (const p of lockfileChanges(lock.patch).problems) reasons.push(`${n}: ${p}`)
-      if (pkg) for (const p of packageManagerProblems(pr.packageJson?.before, pr.packageJson?.after)) reasons.push(`${n}: ${p}`)
+    if (pr.authorId === RENOVATE_ID) {
+      // Renovate's PRs are judged only as Renovate's: none falls through to the build-inert rules below.
+      if (!pr.headRef.startsWith('renovate/')) reasons.push(`${n} is not from a renovate/ branch`)
+      if (pr.commits.length === 0 || !pr.commits.every((c) => c.authorId === RENOVATE_ID && c.verified)) {
+        reasons.push(`${n} has commits that are not Renovate's verified commits`)
+      }
+      // pnpm-lock.yaml, plus package.json only for a pnpm update's `packageManager` line.
+      const lock = pr.files.find((f) => f.name === 'pnpm-lock.yaml' && f.status === 'modified')
+      const pkg = pr.files.find((f) => f.name === 'package.json' && f.status === 'modified')
+      const others = pr.files.filter((f) => f !== lock && f !== pkg)
+      if (!lock || others.length > 0) reasons.push(`${n} changed more than pnpm-lock.yaml`)
+      else {
+        for (const p of lockfileChanges(lock.patch).problems) reasons.push(`${n}: ${p}`)
+        if (pkg) for (const p of packageManagerProblems(pr.packageJson?.before, pr.packageJson?.after)) reasons.push(`${n}: ${p}`)
+      }
+    } else {
+      // Anyone else's PR only when it cannot change the built site.
+      for (const p of inertPrProblems(pr)) reasons.push(`${n} is not Renovate's and ${p}`)
     }
     const failing = pr.checks.filter((c) => c.status !== 'completed' || !OK_CONCLUSIONS.has(c.conclusion))
     if (pr.checks.length === 0) reasons.push(`${n} has no checks`)
@@ -209,8 +291,9 @@ export function decideDependencyRun(facts) {
   }
   if (facts.commits.length === 0) reasons.push('main is ahead of the last release but no commits were listed')
   const prs = facts.commits.map((c) => c.pr?.number).filter(Boolean)
-  // A gap of platform syncs alone changes nothing that is built, so there is nothing to publish.
-  if (reasons.length === 0 && prs.length === 0) return { ok: true, nothing: true, reasons, prs }
+  // A gap of platform syncs and build-inert PRs alone changes nothing that is built, so there is nothing to publish.
+  const updates = facts.commits.filter(({ sha, pr }) => pr?.merged && pr.mergeSha === sha && pr.authorId === RENOVATE_ID).length
+  if (reasons.length === 0 && updates === 0) return { ok: true, nothing: true, reasons, prs }
   return { ok: reasons.length === 0, nothing: false, reasons, prs }
 }
 
@@ -304,7 +387,7 @@ async function readPr(token, repo, sha) {
     baseRef: p.base.ref,
     authorId: p.user?.id,
     headRef: p.head.ref,
-    files: files.map((f) => ({ name: f.filename, status: f.status, patch: f.patch })),
+    files: files.map((f) => ({ name: f.filename, status: f.status, patch: f.patch, previous: f.previous_filename ?? null })),
     commits: commits.map((c) => ({ authorId: c.author?.id ?? null, verified: Boolean(c.commit?.verification?.verified) })),
     checks: checks.map((c) => ({ name: c.name, status: c.status, conclusion: c.conclusion })),
     statusState: status?.state ?? 'pending',

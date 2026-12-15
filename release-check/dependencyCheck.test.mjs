@@ -3,6 +3,7 @@ import { test } from 'node:test'
 
 import {
   decideDependencyRun,
+  inertPrProblems,
   isMinorOrPatch,
   lockfileChanges,
   packageManagerProblems,
@@ -105,7 +106,7 @@ test('with no earlier version release, or main not ahead of it, the run is refus
 test('one non-Renovate commit in the gap leaves the release for James', () => {
   const r = decideDependencyRun(facts({ commits: [{ sha: 'c0', pr: pr({ mergeSha: 'c0' }) }, { sha: 'c1', pr: pr({ number: 8, authorId: 74272118 }) }] }))
   assert.equal(r.ok, false)
-  assert.match(r.reasons.join(' '), /#8 was not opened by Renovate/)
+  assert.match(r.reasons.join(' '), /#8 is not Renovate's and changes pnpm-lock\.yaml/)
 })
 
 test('a direct push, another branch, extra files, unverified commits or a failed check are each refused', () => {
@@ -220,4 +221,107 @@ test('package.json may change only its packageManager line, and only to a minor 
   assert.match(packageManagerProblems(pkgJson('pnpm@12.20.1'), pkgJson('pnpm@12.20.0')).join(' '), /not a minor or patch/)
   assert.match(packageManagerProblems(pkgJson('pnpm@12.15.0'), pkgJson('yarn@4.1.0')).join(' '), /not a pnpm release/)
   assert.match(packageManagerProblems('{', pkgJson('pnpm@12.20.0')).join(' '), /could not be read/)
+})
+
+// A PR that cannot change the built site: coderize-com-web #33 (2026-12-14), the fleet's make-image cleanup, merged by
+// the bot from a box branch.
+const BOT_ID = 250000001
+const sitePkg = (scripts, extra = {}) =>
+  JSON.stringify({ name: 'coderize-com-web', private: true, type: 'module', scripts, dependencies: { astro: '^7.3.0' }, ...extra }, null, 2)
+const scripts = { build: 'astro build', dev: 'astro dev', 'make-image': 'node scripts/makeImage.js', test: 'node --test' }
+const without = (from, key) => Object.fromEntries(Object.entries(from).filter(([k]) => k !== key))
+const pkgOnly = (before, after) => ({ files: [{ name: 'package.json', status: 'modified', patch: '' }], packageJson: { before, after } })
+
+const inert = (over = {}) =>
+  pr({
+    number: 33,
+    mergeSha: 'c0',
+    authorId: BOT_ID,
+    headRef: 'feature/w-3140-box',
+    files: [
+      { name: 'CLAUDE.md', status: 'modified', patch: '' },
+      { name: 'package.json', status: 'modified', patch: '' },
+      { name: 'scripts/makeImage.js', status: 'removed' },
+      { name: 'scripts/makeImage.test.js', status: 'removed' },
+    ],
+    commits: [{ authorId: BOT_ID, verified: true }],
+    packageJson: { before: sitePkg(scripts), after: sitePkg(without(scripts, 'make-image')) },
+    ...over,
+  })
+const withRenovate = (inertPr) => facts({ commits: [{ sha: 'c0', pr: inertPr }, { sha: 'c1', pr: pr() }] })
+
+test("a PR that can't change the build doesn't stop the Renovate PRs beside it", () => {
+  assert.deepEqual(decideDependencyRun(withRenovate(inert())), { ok: true, nothing: false, reasons: [], prs: [33, 7] })
+})
+
+test('a gap of build-inert PRs alone publishes nothing', () => {
+  assert.deepEqual(decideDependencyRun(facts({ commits: [{ sha: 'c0', pr: inert() }] })), { ok: true, nothing: true, reasons: [], prs: [33] })
+})
+
+test('a non-Renovate PR touching anything that could change the build is refused, naming the file', () => {
+  const refuse = (over, re) => {
+    const r = decideDependencyRun(withRenovate(inert(over)))
+    assert.equal(r.ok, false)
+    assert.match(r.reasons.join(' '), re)
+  }
+  const one = (name, status = 'modified', extra = {}) => ({ files: [{ name, status, patch: '', ...extra }] })
+  refuse(one('scripts/build.js'), /#33 is not Renovate's and changes scripts\/build\.js, which could change the build/)
+  refuse(one('scripts/x.js', 'added'), /#33 is not Renovate's and changes scripts\/x\.js/)
+  refuse(one('src/pages/x.md'), /changes src\/pages\/x\.md/)
+  refuse(one('apps/web/src/content/x.md'), /changes apps\/web\/src\/content\/x\.md/)
+  refuse(one('src/lib/a.test.js'), /changes src\/lib\/a\.test\.js/)
+  refuse(one('public/robots.txt'), /changes public\/robots\.txt/)
+  refuse(one('astro.config.mjs'), /changes astro\.config\.mjs/)
+  refuse(one('pnpm-lock.yaml'), /#33 is not Renovate's and changes pnpm-lock\.yaml/)
+  refuse(one('README.md', 'renamed', { previous: 'src/pages/about.md' }), /renames src\/pages\/about\.md to README\.md/)
+  const prebuilt = { ...scripts, prebuild: 'node scripts/gen.js' }
+  refuse(pkgOnly(sitePkg(prebuilt), sitePkg(without(prebuilt, 'prebuild'))), /removes the package\.json script prebuild/)
+  refuse(pkgOnly(sitePkg(scripts), sitePkg(without(scripts, 'build'))), /removes the package\.json script build/)
+  refuse(pkgOnly(sitePkg(scripts), sitePkg({ ...scripts, lint: 'eslint .' })), /adds the package\.json script lint/)
+  refuse(pkgOnly(sitePkg(scripts), sitePkg(scripts, { dependencies: { astro: '^7.4.0' } })), /changes package\.json beyond removing scripts/)
+})
+
+test('a build-inert PR whose checks failed is refused', () => {
+  const r = decideDependencyRun(withRenovate(inert({ checks: [{ name: 'ci / ci-site', status: 'completed', conclusion: 'failure' }] })))
+  assert.equal(r.ok, false)
+  assert.match(r.reasons.join(' '), /#33: check ci \/ ci-site is failure/)
+  for (const over of [{ checks: [] }, { statusCount: 1, statusState: 'failure' }, { baseRef: 'develop' }]) {
+    assert.equal(decideDependencyRun(withRenovate(inert(over))).ok, false, JSON.stringify(over))
+  }
+})
+
+test('a Renovate PR is judged only as Renovate, never as build-inert', () => {
+  const renovate = pr({ files: [...pr().files, { name: 'CLAUDE.md', status: 'modified', patch: '' }] })
+  const r = decideDependencyRun(facts({ commits: [{ sha: 'c1', pr: renovate }] }))
+  assert.equal(r.ok, false)
+  assert.match(r.reasons.join(' '), /#7 changed more than pnpm-lock\.yaml/)
+  assert.doesNotMatch(r.reasons.join(' '), /is not Renovate's/)
+})
+
+test('only docs, tests, deleted scripts and script removals are build-inert', () => {
+  const files = (...f) => ({ files: f.map(([name, status = 'modified']) => ({ name, status })) })
+  assert.deepEqual(inertPrProblems(inert()), [])
+  assert.deepEqual(
+    inertPrProblems(files(['README.md'], ['docs/setup.md', 'added'], ['tests/e2e/home.spec.js'], ['apps/web/lib/date.test.ts'], ['scripts/old.mjs', 'removed'])),
+    [],
+  )
+  for (const [name, status] of [
+    ['tsconfig.json'],
+    ['.github/CODEOWNERS'],
+    ['.github/workflows/README.md'],
+    ['apps/web/package.json'],
+    ['apps/web/public/x.md'],
+    ['src/tests/a.js'],
+    ['package.json', 'added'],
+    ['scripts/x.js', 'renamed'],
+  ]) {
+    assert.match(inertPrProblems(files([name, status])).join(' '), new RegExp(name.replaceAll('.', '\\.')), name)
+  }
+  assert.match(inertPrProblems({ files: [{ name: 'package.json', status: 'modified' }] }).join(' '), /changes package\.json/, 'no before and after')
+  // A pre/post hook of a script that is still there, or removed with it, runs with that script.
+  const hooked = { ...scripts, 'premake-image': 'node scripts/fetch.js' }
+  assert.match(inertPrProblems(pkgOnly(sitePkg(hooked), sitePkg(without(hooked, 'premake-image')))).join(' '), /removes the package\.json script premake-image/)
+  assert.match(inertPrProblems(pkgOnly(sitePkg(scripts), sitePkg({ ...scripts, dev: 'astro dev --host' }))).join(' '), /changes the package\.json script dev/)
+  assert.match(inertPrProblems(pkgOnly('{', sitePkg(scripts))).join(' '), /could not be read/)
+  assert.match(inertPrProblems({ files: [] }).join(' '), /could not be listed/)
 })
