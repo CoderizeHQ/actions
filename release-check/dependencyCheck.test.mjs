@@ -3,12 +3,15 @@ import { test } from 'node:test'
 
 import {
   decideDependencyRun,
+  directDependencies,
   inertPrProblems,
   isMinorOrPatch,
+  isTransitiveUpgrade,
   lockfileChanges,
   packageManagerProblems,
   PLATFORM_ID,
   platformSyncProblems,
+  readPr,
   RENOVATE_ID,
   WEB_FLOW_ID,
 } from './dependencyCheck.mjs'
@@ -324,4 +327,245 @@ test('only docs, tests, deleted scripts and script removals are build-inert', ()
   assert.match(inertPrProblems(pkgOnly(sitePkg(scripts), sitePkg({ ...scripts, dev: 'astro dev --host' }))).join(' '), /changes the package\.json script dev/)
   assert.match(inertPrProblems(pkgOnly('{', sitePkg(scripts))).join(' '), /could not be read/)
   assert.match(inertPrProblems({ files: [] }).join(' '), /could not be listed/)
+})
+
+// Renovate's "update astro monorepo" (coderize-com-web #32, 2026-12-15): astro's minor moved astro's own packages too.
+const astroPatch = [
+  '-  astro@7.4.14:',
+  '+  astro@7.5.0:',
+  "-  '@astrojs/internal-helpers@0.13.3':",
+  "+  '@astrojs/internal-helpers@0.14.0':",
+  "-  '@oxc-project/types@0.160.0':",
+  "+  '@oxc-project/types@0.161.0':",
+  "+  '@emnapi/core@2.0.0-beta.3':",
+  '+    resolution: {integrity: sha512-x}',
+].join('\n')
+const siteDirect = new Set(['astro', '@astrojs/check', '@astrojs/sitemap', 'tailwindcss'])
+const astroPr = (over = {}) => pr({ files: [{ name: 'pnpm-lock.yaml', status: 'modified', patch: astroPatch }], ...over })
+
+test('a transitive 0.x minor or prerelease inside a minor direct update passes (B247)', () => {
+  const { problems, bumps } = lockfileChanges(astroPatch, siteDirect)
+  assert.deepEqual(problems, [])
+  assert.deepEqual(bumps.map((b) => `${b.name} ${b.to}`), ['astro 7.5.0', '@astrojs/internal-helpers 0.14.0', '@oxc-project/types 0.161.0'])
+  const r = decideDependencyRun(facts({ commits: [{ sha: 'c1', pr: astroPr({ direct: siteDirect }) }] }))
+  assert.deepEqual(r, { ok: true, nothing: false, reasons: [], prs: [7] })
+})
+
+test('direct packages stay strict: no 0.x minor, no prerelease', () => {
+  const check = "-  '@astrojs/check@0.9.0':\n+  '@astrojs/check@0.10.0':"
+  assert.match(lockfileChanges(check, siteDirect).problems.join(' '), /^@astrojs\/check 0\.9\.0 → 0\.10\.0 is not a minor or patch/)
+  const beta = '-  astro@7.4.14:\n+  astro@7.5.0-beta.1:'
+  assert.match(lockfileChanges(beta, siteDirect).problems.join(' '), /^astro@7\.5\.0-beta\.1 is not a plain release version/)
+  assert.match(lockfileChanges('+  tailwindcss@5.0.0-alpha.1:', siteDirect).problems.join(' '), /not a plain release version/, 'even a new one')
+  assert.match(lockfileChanges('-  astro@7.4.14:\n+  astro@8.0.0:', siteDirect).problems.join(' '), /not a minor or patch/)
+})
+
+// The direct update that opens B247's leeway for the transitive moves beside it.
+const astroMinor = '-  astro@7.4.14:\n+  astro@7.5.0:\n'
+
+test('a transitive major, 0.x → 1.x, downgrade or non-version is still refused, and says it is transitive', () => {
+  const refuse = (patch, re) => assert.match(lockfileChanges(astroMinor + patch, siteDirect).problems.join(' '), re, patch)
+  refuse('-  picomatch@2.3.1:\n+  picomatch@4.0.0:', /transitive picomatch 2\.3\.1 → 4\.0\.0 is not a minor or patch update, nor an upgrade within its major/)
+  refuse('-  picomatch@2.3.1:\n+  picomatch@3.0.0-beta.1:', /transitive picomatch/)
+  refuse("-  '@oxc-project/types@0.161.0':\n+  '@oxc-project/types@1.0.0':", /transitive @oxc-project\/types 0\.161\.0 → 1\.0\.0/)
+  refuse("-  '@astrojs/internal-helpers@0.14.0':\n+  '@astrojs/internal-helpers@0.13.3':", /transitive @astrojs\/internal-helpers 0\.14\.0 → 0\.13\.3/)
+  refuse("-  '@emnapi/core@2.0.0-beta.3':\n+  '@emnapi/core@2.0.0-beta.2':", /transitive @emnapi\/core/)
+  refuse("-  '@emnapi/core@2.0.0':\n+  '@emnapi/core@2.0.0-beta.3':", /transitive @emnapi\/core/)
+  refuse('+  odd@1.0.0+build.5:', /transitive odd@1\.0\.0\+build\.5 is not a release or prerelease version/)
+  refuse('+  evil@1.0.0-beta.1:\n+    resolution: {tarball: https://evil.example/e.tgz}', /not from the npm registry/)
+  // A move today's rules already allow stays allowed for a transitive package.
+  assert.deepEqual(lockfileChanges(astroMinor + '-  picomatch@2.3.1:\n+  picomatch@2.3.0:', siteDirect).problems, [])
+})
+
+test('without a direct update in the PR, or with one too far, every package is strict (lock-file maintenance)', () => {
+  // Renovate's weekly lock-file maintenance: transitive moves only, a 0.x minor among them.
+  const maintenance = [
+    "-  '@astrojs/internal-helpers@0.13.3':",
+    "+  '@astrojs/internal-helpers@0.14.0':",
+    '-  picomatch@4.0.2:',
+    '+  picomatch@4.0.3:',
+  ].join('\n')
+  const strictReason = ['@astrojs/internal-helpers 0.13.3 → 0.14.0 is not a minor or patch update']
+  assert.deepEqual(lockfileChanges(maintenance, siteDirect).problems, strictReason)
+  const r = decideDependencyRun(
+    facts({
+      commits: [
+        {
+          sha: 'c1',
+          pr: pr({ headRef: 'renovate/lock-file-maintenance', files: [{ name: 'pnpm-lock.yaml', status: 'modified', patch: maintenance }], direct: siteDirect }),
+        },
+      ],
+    }),
+  )
+  assert.equal(r.ok, false)
+  assert.deepEqual(r.reasons, [`#7: ${strictReason[0]}`])
+  // A direct package whose only change is its peer suffix hasn't moved, so it opens no leeway.
+  const peerOnly = '-  astro@7.5.0(@types/node@26.6.10):\n+  astro@7.5.0(@types/node@26.6.11):\n' + maintenance
+  assert.deepEqual(lockfileChanges(peerOnly, siteDirect).problems, strictReason)
+  // A direct major refuses the PR, and its transitive moves are judged strictly too.
+  assert.deepEqual(lockfileChanges('-  astro@7.4.14:\n+  astro@8.0.0:\n' + maintenance, siteDirect).problems, [
+    'astro 7.4.14 → 8.0.0 is not a minor or patch update',
+    ...strictReason,
+  ])
+  // The astro shape still opens it.
+  assert.deepEqual(lockfileChanges(astroMinor + maintenance, siteDirect).problems, [])
+})
+
+test('transitive upgrades follow semver precedence within the major', () => {
+  for (const [from, to] of [
+    ['0.13.3', '0.14.0'],
+    ['1.2.3', '1.3.0-beta.1'],
+    ['2.0.0-beta.2', '2.0.0-beta.10'],
+    ['2.0.0-beta.3', '2.0.0'],
+    ['2.0.0-1', '2.0.0-alpha'],
+  ]) {
+    assert.equal(isTransitiveUpgrade(from, to), true, `${from} → ${to}`)
+  }
+  for (const [from, to] of [
+    ['1.2.3', '2.0.0'],
+    ['0.9.0', '1.0.0'],
+    ['0.14.0', '0.13.3'],
+    ['2.0.0', '2.0.0-rc.1'],
+    ['2.0.0-beta', '2.0.0-alpha'],
+    ['1.2.3', '1.2.3'],
+    ['1.2.3', 'latest'],
+  ]) {
+    assert.equal(isTransitiveUpgrade(from, to), false, `${from} → ${to}`)
+  }
+})
+
+test('without the direct set every package is strict, as before', () => {
+  assert.deepEqual(lockfileChanges(astroPatch).problems, [
+    '@astrojs/internal-helpers 0.13.3 → 0.14.0 is not a minor or patch update',
+    '@oxc-project/types 0.160.0 → 0.161.0 is not a minor or patch update',
+    '@emnapi/core@2.0.0-beta.3 is not a plain release version',
+  ])
+  assert.equal(lockfileChanges(astroPatch, null).problems.length, 3)
+  assert.equal(decideDependencyRun(facts({ commits: [{ sha: 'c1', pr: astroPr() }] })).ok, false)
+})
+
+// pnpm 12's lockfile: an env document with pnpm itself, then the site's own, here a workspace of two importers.
+const lockfile = `---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    configDependencies: {}
+    packageManagerDependencies:
+      pnpm:
+        specifier: 12.29.0
+        version: 12.29.0
+
+packages:
+
+  pnpm@12.29.0:
+    resolution: {integrity: sha512-x}
+
+---
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+
+importers:
+
+  .:
+    devDependencies:
+      prettier:
+        specifier: ^3.10.1
+        version: 3.10.2
+
+  apps/web:
+    dependencies:
+      '@astrojs/sitemap':
+        specifier: ^3.7.5
+        version: 3.7.7
+      astro:
+        specifier: ^7.4.12
+        version: 7.5.0(@types/node@26.6.11)
+    optionalDependencies:
+      sharp:
+        specifier: ^0.34.0
+        version: 0.34.5
+    dependenciesMeta:
+      esbuild:
+        injected: true
+
+packages:
+
+  '@astrojs/internal-helpers@0.14.0':
+    resolution: {integrity: sha512-y}
+    dependencies:
+      picomatch: 4.0.3
+`
+const lockfileDirect = ['@astrojs/sitemap', 'astro', 'pnpm', 'prettier', 'sharp']
+
+test("the direct dependencies are every importer's dependency sections, in every document", () => {
+  assert.deepEqual([...directDependencies(lockfile)].sort(), lockfileDirect)
+  assert.deepEqual([...directDependencies(lockfile.replaceAll('\n', '\r\n'))].sort(), lockfileDirect)
+})
+
+test('a lockfile without readable importers gives no direct set, so everything is strict', () => {
+  for (const text of [
+    null,
+    undefined,
+    '',
+    'lockfileVersion: 9.0\n\npackages:\n\n  astro@7.5.0:\n',
+    "importers:\n\n  .:\n    dependencies:\n      { astro: '7' }\n",
+    'importers:\n\n  .:\n    configDependencies: {}\n',
+  ]) {
+    assert.equal(directDependencies(text), null, JSON.stringify(text))
+  }
+  assert.equal(directDependencies(lockfile.replace('      astro:', '     astro:')), null, 'an unexpected indent')
+})
+
+// GitHub's API for one merged Renovate PR; `lock` answers the request for the lockfile at its merge.
+const fakeGitHub = (lock) => async (url) => {
+  const path = new URL(url).pathname
+  const json = (body, status = 200) => new Response(JSON.stringify(body), { status })
+  if (path.endsWith('/commits/c1/pulls')) {
+    return json([
+      {
+        number: 7,
+        merge_commit_sha: 'c1',
+        merged_at: '2026-12-15T10:00:00Z',
+        base: { ref: 'main' },
+        head: { ref: 'renovate/astro-monorepo', sha: 'h1' },
+        user: { id: RENOVATE_ID },
+      },
+    ])
+  }
+  if (path.endsWith('/pulls/7/files')) return json([{ filename: 'pnpm-lock.yaml', status: 'modified', patch: astroPatch }])
+  if (path.endsWith('/pulls/7/commits')) return json([{ author: { id: RENOVATE_ID }, commit: { verification: { verified: true } } }])
+  if (path.endsWith('/commits/h1/check-runs')) return json({ check_runs: [{ name: 'ci / ci-site', status: 'completed', conclusion: 'success' }] })
+  if (path.endsWith('/commits/h1/status')) return json({ state: 'pending', total_count: 0 })
+  if (path.endsWith('/contents/pnpm-lock.yaml')) return lock()
+  return json({ message: 'Not Found' }, 404)
+}
+const base64 = (text) => new Response(JSON.stringify({ content: Buffer.from(text).toString('base64'), encoding: 'base64' }))
+const decide = (p) => decideDependencyRun(facts({ commits: [{ sha: 'c1', pr: p }] }))
+
+test("readPr reads the direct set from the lockfile at the merge, so astro's transitive moves pass", async (t) => {
+  t.mock.method(globalThis, 'fetch', fakeGitHub(() => base64(lockfile)))
+  const p = await readPr('t', 'CoderizeHQ/coderize-com-web', 'c1')
+  assert.deepEqual([...p.direct].sort(), lockfileDirect)
+  assert.deepEqual(decide(p), { ok: true, nothing: false, reasons: [], prs: [7] })
+})
+
+test('readPr treats every package as direct when the lockfile cannot be read', async (t) => {
+  for (const lock of [
+    () => new Response('{"message":"Server Error"}', { status: 502 }),
+    () => new Response('{"message":"Not Found"}', { status: 404 }),
+    // Over 1 MB, the contents API answers without the content.
+    () => new Response(JSON.stringify({ content: '', encoding: 'none' })),
+    () => base64('not: a lockfile\n'),
+  ]) {
+    t.mock.method(globalThis, 'fetch', fakeGitHub(lock))
+    const p = await readPr('t', 'CoderizeHQ/coderize-com-web', 'c1')
+    assert.equal(p.direct, null)
+    const r = decide(p)
+    assert.equal(r.ok, false)
+    assert.match(r.reasons.join(' '), /#7: @astrojs\/internal-helpers 0\.13\.3 → 0\.14\.0 is not a minor or patch update/)
+  }
 })
