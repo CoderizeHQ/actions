@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.18.4](https://github.com/CoderizeHQ/actions/compare/v1.18.3...v1.18.4) (2026-12-15)
+
+
+### Bug Fixes
+
+* **policy:** make release-pr-pass.yml valid YAML so site-checks can start ([#99](https://github.com/CoderizeHQ/actions/issues/99)) ([3ee0afb](https://github.com/CoderizeHQ/actions/commit/3ee0afb672382c8b6ee6b71b8b1bd58ceb24ea72))
+
 ## [1.18.3](https://github.com/CoderizeHQ/actions/compare/v1.18.2...v1.18.3) (2026-12-15)
 
 
