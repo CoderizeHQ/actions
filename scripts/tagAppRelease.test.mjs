@@ -117,7 +117,7 @@ test('tag-app-release.yml runs in the release environment as coderizehq-app-rele
 test('tag-app-release.yml checks the tag before the credentials, and pins every third-party action by SHA', () => {
   assert.ok(wf.indexOf('- name: Check the app name and the tag') < wf.indexOf('configure-aws-credentials'))
   const uses = wf.match(/^ +(?:- )?uses: [^\n]+/gm)
-  assert.equal(uses.length, 3)
+  assert.equal(uses.length, 4)
   for (const u of uses) assert.match(u, /uses: [a-z-]+\/[a-z-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/)
   // Inputs and the ref reach the shell through env only, never spliced into a script.
   const scripts = [...wf.matchAll(/\n( +)run: \|\n((?:\1 {2}.*\n|\n)+)/g)].map((m) => m[2])
