@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.19.0](https://github.com/CoderizeHQ/actions/compare/v1.18.4...v1.19.0) (2026-12-15)
+
+
+### Features
+
+* **policy:** fleet-wide audit ignores that apply only through a named package ([#101](https://github.com/CoderizeHQ/actions/issues/101)) ([2d6448c](https://github.com/CoderizeHQ/actions/commit/2d6448ca77f57ed965cf90c09c5b83a6e8e67774))
+
 ## [1.18.4](https://github.com/CoderizeHQ/actions/compare/v1.18.3...v1.18.4) (2026-12-15)
 
 
