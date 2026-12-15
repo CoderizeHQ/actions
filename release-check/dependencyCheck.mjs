@@ -22,7 +22,8 @@
 // A PR that isn't Renovate's is allowed too when it cannot change the built site (B241, after the fleet's 2026-12-14
 // make-image cleanup blocked every site's dependency releases): squash-merged into main, every check on its last commit
 // passed, and every file it touches is build-inert (inertPrProblems): Markdown docs or tests outside src/ and public/,
-// scripts/ files it deletes, and a package.json change that only removes scripts no install or build runs. A Renovate
+// scripts/ files it deletes, and a package.json change that only removes scripts no install or build runs, or drops
+// from a script the test globs whose files it deletes (B265: the same cleanup's `test` lost `scripts/*.test.js`). A Renovate
 // PR is judged only by the Renovate rules above, never by these. A gap without a Renovate PR publishes nothing.
 // Anything else in the gap leaves the release for James.
 //
@@ -116,8 +117,47 @@ const TEST = /(?:^|\/)[^/]+\.test\.(?:js|mjs|cjs|jsx|ts|tsx)$|^tests?\//
 // refused too, as pnpm can run it with that script.
 const HOOKS = new Set(['build', 'prebuild', 'postbuild', 'install', 'preinstall', 'postinstall', 'prepare', 'prepack', 'postpack', 'pnpm:devPreinstall'])
 
-/** Why a package.json change is more than removing scripts that neither install nor build runs, or []. */
-function scriptRemovalProblems(before, after) {
+// A test-file glob a script may lose (B265): a plain relative path whose last part ends .test.<ext>, `*` and `?` only.
+const TEST_GLOB = /^(?:[\w.*?-]+\/)*[\w.*?-]*\.test\.(?:js|mjs|cjs|jsx|ts|tsx)$/
+
+/** `*` and `?` within one path part, as node --test and the shell expand them; nothing else is special. */
+function globMatches(glob, path) {
+  const re = glob.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '[^/]*').replaceAll('?', '[^/]')
+  return new RegExp(`^${re}$`).test(path)
+}
+
+/**
+ * Whether script `key` changed from `from` to `to` only by dropping test-file globs whose every file this PR deleted
+ * (B265: the 2026-12-14 make-image cleanup took `scripts/*.test.js` out of `test` with makeImage.test.js). The rest of
+ * the command stays word for word, in order. A glob that still matches a file the PR adds or keeps changing is refused,
+ * and so is a script any install or build hook names, since running it could then change the build.
+ */
+function onlyDropsDeletedTests(key, from, to, files, scripts) {
+  if (typeof from !== 'string' || typeof to !== 'string') return false
+  if (Object.entries(scripts).some(([k, v]) => HOOKS.has(k) && typeof v === 'string' && v.split(/\s+/).includes(key))) return false
+  const a = from.trim().split(/\s+/)
+  const b = to.trim().split(/\s+/)
+  const dropped = []
+  let j = 0
+  for (const word of a) {
+    if (j < b.length && b[j] === word) j++
+    else dropped.push(word)
+  }
+  if (j !== b.length || dropped.length === 0) return false
+  return dropped.every(
+    (glob) =>
+      TEST_GLOB.test(glob) &&
+      !BUILD_DIR.test(glob) &&
+      files.some((f) => f.status === 'removed' && globMatches(glob, f.name)) &&
+      !files.some((f) => f.status !== 'removed' && globMatches(glob, f.name)),
+  )
+}
+
+/**
+ * Why a package.json change is more than removing scripts that neither install nor build runs, or dropping test globs
+ * whose files the PR deleted from one (onlyDropsDeletedTests), or [].
+ */
+function scriptRemovalProblems(before, after, files = []) {
   let a
   let b
   try {
@@ -136,7 +176,10 @@ function scriptRemovalProblems(before, after) {
   if (!isDeepStrictEqual(restA, restB)) problems.push('changes package.json beyond removing scripts')
   for (const [key, value] of Object.entries(to)) {
     if (!Object.hasOwn(from, key)) problems.push(`adds the package.json script ${key}`)
-    else if (!isDeepStrictEqual(from[key], value)) problems.push(`changes the package.json script ${key}`)
+    else if (isDeepStrictEqual(from[key], value)) continue
+    else if (HOOKS.has(key) || /^(?:pre|post)/.test(key) || !onlyDropsDeletedTests(key, from[key], value, files, to)) {
+      problems.push(`changes the package.json script ${key}`)
+    }
   }
   for (const key of Object.keys(from)) {
     if (Object.hasOwn(to, key)) continue
@@ -152,7 +195,8 @@ function scriptRemovalProblems(before, after) {
  * - tests (`*.test.{js,mjs,cjs,jsx,ts,tsx}`, or anything under a top-level test/ or tests/), not under src/ or public/,
  *   where the build could import them;
  * - files under scripts/ that it deletes: a script it adds or changes could run in the build;
- * - package.json, when the only change is removing scripts that neither install nor build runs.
+ * - package.json, when the only change is removing scripts that neither install nor build runs, or dropping from a
+ *   script test globs whose every file the PR deletes (B265).
  * Anything else, every NEVER_EXEMPT path but package.json, and any rename are refused.
  * @param {Pick<Pr, 'files' | 'packageJson'>} pr
  * @returns {string[]}
@@ -168,7 +212,7 @@ export function inertPrProblems(pr) {
     }
     if (f.name === 'package.json') {
       if (f.status !== 'modified' || !pr.packageJson) problems.push('changes package.json, which could change the build')
-      else problems.push(...scriptRemovalProblems(pr.packageJson.before, pr.packageJson.after))
+      else problems.push(...scriptRemovalProblems(pr.packageJson.before, pr.packageJson.after, pr.files))
       continue
     }
     const inert =

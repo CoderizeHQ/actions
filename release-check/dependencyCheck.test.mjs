@@ -329,6 +329,55 @@ test('only docs, tests, deleted scripts and script removals are build-inert', ()
   assert.match(inertPrProblems({ files: [] }).join(' '), /could not be listed/)
 })
 
+// The fleet's 2026-12-14 make-image cleanup (4mcleaners-com-web #25 and eight more): it deleted the script and its test,
+// removed make-image, and took `scripts/*.test.js` out of `test`. Held on 2026-12-15 as "changes the package.json script
+// test"; B265 lets a script lose test globs whose every file the PR deletes.
+const cleanupScripts = { ...scripts, test: 'node --test scripts/*.test.js src/lib/*.test.js' }
+const cleanup = (afterScripts, extraFiles = []) => ({
+  files: [
+    { name: 'CLAUDE.md', status: 'modified' },
+    { name: 'README.md', status: 'modified' },
+    { name: 'package.json', status: 'modified' },
+    { name: 'scripts/makeImage.js', status: 'removed' },
+    { name: 'scripts/makeImage.test.js', status: 'removed' },
+    ...extraFiles,
+  ],
+  packageJson: { before: sitePkg(cleanupScripts), after: sitePkg(afterScripts) },
+})
+const cleanedTest = { ...without(cleanupScripts, 'make-image'), test: 'node --test src/lib/*.test.js' }
+
+test('a script may drop test globs whose every file the PR deletes (B265, the make-image cleanup)', () => {
+  assert.deepEqual(inertPrProblems(cleanup(cleanedTest)), [])
+  assert.deepEqual(decideDependencyRun(withRenovate(inert(cleanup(cleanedTest)))), { ok: true, nothing: false, reasons: [], prs: [33, 7] })
+})
+
+test('dropping a glob is refused when it still matches a kept file, deletes nothing, or is not a test glob', () => {
+  const refused = (afterScripts, extraFiles, why) =>
+    assert.match(inertPrProblems(cleanup(afterScripts, extraFiles)).join(' '), /changes the package\.json script test/, why)
+  refused(cleanedTest, [{ name: 'scripts/other.test.js', status: 'modified' }], 'a test the glob still matches is changed')
+  refused(cleanedTest, [{ name: 'scripts/new.test.js', status: 'added' }], 'a test the glob still matches is added')
+  refused({ ...cleanedTest, test: 'node --test' }, [], 'src/lib/*.test.js matched no deleted file')
+  refused({ ...cleanedTest, test: 'node --test --watch src/lib/*.test.js' }, [], 'a word added')
+  refused({ ...cleanedTest, test: 'node src/lib/*.test.js' }, [], 'a non-glob word dropped')
+  refused({ ...cleanedTest, test: 'node --test src/lib/*.test.js scripts/*.test.js' }, [], 'reordered')
+  // A script that the build runs may never change this way.
+  const built = { ...cleanupScripts, build: 'pnpm test && astro build' }
+  assert.match(
+    inertPrProblems({ ...cleanup(cleanedTest), packageJson: { before: sitePkg(built), after: sitePkg({ ...cleanedTest, build: built.build }) } }).join(' '),
+    /changes the package\.json script test/,
+  )
+  // Hooks and pre/post scripts are never loosened.
+  for (const key of ['build', 'prebuild', 'postinstall', 'pretest']) {
+    const b = { ...cleanupScripts, [key]: 'node --test scripts/*.test.js src/lib/*.test.js' }
+    const a = { ...cleanedTest, [key]: 'node --test src/lib/*.test.js' }
+    assert.match(
+      inertPrProblems({ ...cleanup(cleanedTest), packageJson: { before: sitePkg(b), after: sitePkg(a) } }).join(' '),
+      new RegExp(`changes the package\\.json script ${key}`),
+      key,
+    )
+  }
+})
+
 // Renovate's "update astro monorepo" (coderize-com-web #32, 2026-12-15): astro's minor moved astro's own packages too.
 const astroPatch = [
   '-  astro@7.4.14:',
