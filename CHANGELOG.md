@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.20.0](https://github.com/CoderizeHQ/actions/compare/v1.19.0...v1.20.0) (2026-12-15)
+
+
+### Features
+
+* **policy:** a merged PR that can't change the built site no longer blocks the weekly dependency release ([#103](https://github.com/CoderizeHQ/actions/issues/103)) ([0edebbf](https://github.com/CoderizeHQ/actions/commit/0edebbfc8843718829d4402bdbd36091f0e0fcec))
+
 ## [1.19.0](https://github.com/CoderizeHQ/actions/compare/v1.18.4...v1.19.0) (2026-12-15)
 
 
