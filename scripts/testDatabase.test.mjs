@@ -111,8 +111,10 @@ test('drop forces the drop of a ci_ database and refuses any other name', () => 
 })
 
 // In CI (actions' own ci.yml turns test-database on) this runs against the database ci-node made for this job, on the
-// runner VM's test-db or the GitHub-hosted runner's own PostgreSQL. Elsewhere it is skipped.
-test('the database ci-node made is empty, writable, and Postgres ' + PG_MAJOR, { skip: !process.env.DATABASE_URL && 'no DATABASE_URL (not in CI with test-database)' }, () => {
+// runner VM's test-db or the GitHub-hosted runner's own PostgreSQL. Elsewhere it is skipped, including the GPU box's
+// build gate, which sets its own DATABASE_URL (a database not named ci_*) outside GitHub Actions (W-3264).
+const inCiNode = process.env.GITHUB_ACTIONS === 'true' && process.env.DATABASE_URL
+test('the database ci-node made is empty, writable, and Postgres ' + PG_MAJOR, { skip: !inCiNode && 'not in ci-node with test-database (no DATABASE_URL, or not GitHub Actions)' }, () => {
   const url = process.env.DATABASE_URL
   assert.equal(process.env.DIRECT_URL, url)
   const database = new URL(url).pathname.slice(1)
