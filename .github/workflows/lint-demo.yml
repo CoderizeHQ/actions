@@ -1,0 +1,10 @@
+name: lint-demo
+
+# Demo for W-3268: removed in the next commit.
+on: workflow_dispatch
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "a (b): c"
