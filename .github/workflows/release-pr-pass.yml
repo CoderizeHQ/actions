@@ -20,11 +20,13 @@ jobs:
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-26.04' }}
     timeout-minutes: 2
     steps:
-      - run: echo "Release Please PR (${GITHUB_HEAD_REF}): version and changelog only; ci-site ran on each change's own PR."
+      - run: |
+          echo "Release Please PR (${GITHUB_HEAD_REF}): version and changelog only; ci-site ran on each change's own PR."
 
   axe:
     if: inputs.check == 'axe'
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-26.04' }}
     timeout-minutes: 2
     steps:
-      - run: echo "Release Please PR (${GITHUB_HEAD_REF}): version and changelog only; axe ran on each change's own PR."
+      - run: |
+          echo "Release Please PR (${GITHUB_HEAD_REF}): version and changelog only; axe ran on each change's own PR."
