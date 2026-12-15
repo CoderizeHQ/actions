@@ -81,6 +81,16 @@ jobs:
           persist-credentials: false
 
       - name: Setup pnpm and Node
+        id: setup_node
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        continue-on-error: true
+        with:
+          runtime: node@26
+          install: false
+          working-directory: repo
+
+      - name: Setup pnpm and Node (retry)
+        if: steps.setup_node.outcome == 'failure'
         uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           runtime: node@26

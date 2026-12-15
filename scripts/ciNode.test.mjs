@@ -102,6 +102,7 @@ test('without go-version-file the job and its other steps are what they were', (
     "Find this workflow's commit",
     'actions/checkout',
     'Setup pnpm and Node',
+    'Setup pnpm and Node (retry)',
     'PR title is a Conventional Commit',
     'gitleaks (full history)',
     'Dependency audit',
