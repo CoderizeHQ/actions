@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.21.0](https://github.com/CoderizeHQ/actions/compare/v1.20.0...v1.21.0) (2026-12-15)
+
+
+### Features
+
+* **policy:** a Renovate update's transitive 0.x minor and prerelease moves no longer hold the weekly release ([#105](https://github.com/CoderizeHQ/actions/issues/105)) ([4eceab9](https://github.com/CoderizeHQ/actions/commit/4eceab943c80c026b99b54c823c12728ccea7e44))
+
 ## [1.20.0](https://github.com/CoderizeHQ/actions/compare/v1.19.0...v1.20.0) (2026-12-15)
 
 
