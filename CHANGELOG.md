@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.23.2](https://github.com/CoderizeHQ/actions/compare/v1.23.1...v1.23.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* retry the tool downloads in the shared CI workflows so a GitHub 504 doesn't fail the check ([#113](https://github.com/CoderizeHQ/actions/issues/113)) ([efbaba9](https://github.com/CoderizeHQ/actions/commit/efbaba94210ec67204c308464392adc938498ba3))
+
 ## [1.23.1](https://github.com/CoderizeHQ/actions/compare/v1.23.0...v1.23.1) (2026-12-16)
 
 
