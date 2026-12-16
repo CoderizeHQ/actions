@@ -21,9 +21,9 @@ on:
       # plan in platform's apply.yml does (platform #375). A plan only reads: S3 and IAM don't throttle at 30, and the
       # provider's retries absorb CloudFront's and CloudWatch's bursts. Every other root keeps OpenTofu's default of 10.
       roots:
-        description: JSON list of the OpenTofu roots, each with the account its resources live in, "offline":true for a root planned against its last applied state with no provider credentials, and optionally "parallelism":N for how many resources its plan refreshes at once (default 10, OpenTofu's)
+        description: JSON list of the OpenTofu roots, each with the account its resources live in, "offline":true for a root planned against its last applied state with no provider credentials, optionally "parallelism":N for how many resources its plan refreshes at once (default 10, OpenTofu's), and optionally "refresh":false to plan it against its last applied state without re-reading live settings (drift still shows in apply.yml's plan on every merge)
         type: string
-        default: '[{"root":"tofu","account":"243891826043"},{"root":"aws/live","account":"243891826043","parallelism":30},{"root":"aws/preview","account":"798070830797"}]'
+        default: '[{"root":"tofu","account":"243891826043"},{"root":"aws/live","account":"243891826043","parallelism":30,"refresh":false},{"root":"aws/preview","account":"798070830797"}]'
     # Named like the caller's repository secrets, so a caller can pass them one by one or with `secrets: inherit`.
     # The read App's client id is the caller's PLATFORM_READ_APP_CLIENT_ID variable.
     secrets:
@@ -210,6 +210,7 @@ jobs:
       OFFLINE: ${{ matrix.root.offline == true }}
       # As JSON, so a root without the key ("null") stays apart from one that sets a bad value (0, "30", false).
       PARALLELISM: ${{ toJSON(matrix.root.parallelism) }}
+      REFRESH: ${{ toJSON(matrix.root.refresh) }}
       HAS_READ_APP: ${{ secrets.PLATFORM_READ_APP_KEY != '' && vars.PLATFORM_READ_APP_CLIENT_ID != '' }}
     steps:
       # Written first, so the comment says so if the job dies before planning.
@@ -319,6 +320,20 @@ jobs:
           elif grep -qE '^provider "cloudflare"' ./*.tf && [ -z "$CLOUDFLARE_API_TOKEN" ]; then
             skip "needs the CLOUDFLARE_READ_TOKEN secret"
           fi
+          # A root with "refresh":false (aws/live, about 1,700 resources) is planned against its last applied state, as the
+          # github root is: re-reading every resource took about 4 minutes of each PR's checks (B327, 2026-12-16). Its drift
+          # still shows in apply.yml's plan on every merge, and every apply refreshes before it changes anything.
+          case "${REFRESH:-null}" in
+            null | true) ;;
+            false)
+              refresh=(-refresh=false)
+              note="${note:-against the last applied state; live settings aren't re-read on a PR, and drift shows in apply.yml's plan on every merge}"
+              ;;
+            *)
+              echo "::error::$ROOT: refresh must be true or false, got '$REFRESH'"
+              exit 1
+              ;;
+          esac
           # With -refresh=false and no data sources, the github provider reads nothing but its owner, so without the
           # read App the run's own token plans the root just the same. Only an import block whose resource isn't in
           # the state yet needs more: importing reads it, and the run's token can't see other repos or org settings.
