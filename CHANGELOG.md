@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.23.0](https://github.com/CoderizeHQ/actions/compare/v1.22.0...v1.23.0) (2026-12-16)
+
+
+### Features
+
+* **ci-node:** lint-workflows runs actionlint over the repo's workflows, on for actions' own PRs ([#109](https://github.com/CoderizeHQ/actions/issues/109)) ([61f21f9](https://github.com/CoderizeHQ/actions/commit/61f21f941b59a0d02fa976406e7cda54d439634e))
+
 ## [1.22.0](https://github.com/CoderizeHQ/actions/compare/v1.21.0...v1.22.0) (2026-12-15)
 
 
