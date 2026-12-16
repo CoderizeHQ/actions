@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.23.1](https://github.com/CoderizeHQ/actions/compare/v1.23.0...v1.23.1) (2026-12-16)
+
+
+### Performance Improvements
+
+* **ci-tofu:** plan aws/live on PRs without re-reading its 1,700 resources ([#111](https://github.com/CoderizeHQ/actions/issues/111)) ([a6c5cda](https://github.com/CoderizeHQ/actions/commit/a6c5cdaaf3782066bd16d9c9c553448430403d29))
+
 ## [1.23.0](https://github.com/CoderizeHQ/actions/compare/v1.22.0...v1.23.0) (2026-12-16)
 
 
