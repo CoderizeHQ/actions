@@ -68,3 +68,10 @@ test('the lint runs after the checks on committed files and before the install',
 test("actions' own ci.yml turns it on", () => {
   assert.match(ci, /\n    uses: \.\/\.github\/workflows\/ci-node\.yml\n    with:\n(?: {6}[a-z-]+: .+\n)*? {6}lint-workflows: true\n/)
 })
+
+test('ci.yml runs on every pull request, whatever its base branch', () => {
+  const trigger = between(ci, '\non:\n', '\npermissions:')
+  assert.match(trigger, /\n  pull_request:\n/)
+  // A base-branch filter would let a PR into another branch add a broken workflow unlinted.
+  assert.doesNotMatch(trigger, /branches|paths/)
+})

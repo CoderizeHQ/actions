@@ -6,10 +6,9 @@ name: ci
 # proves the lockfile installs, since deploy-preview, release and axe install from it. test-database is on so every PR
 # runs the test database end to end: scripts/testDatabase.test.mjs checks the database it was given. lint-workflows
 # runs actionlint over every workflow here, since a reusable workflow that doesn't parse fails every caller at startup
-# (site-checks on every site PR, 2026-12-14).
+# (site-checks on every site PR, 2026-12-14). pull_request has no branch filter, so a PR into any branch is checked too.
 on:
   pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
