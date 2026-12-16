@@ -52,7 +52,7 @@ required workflow that isn't there blocks every PR it covers.
 | `site-checks.yml` | the `sites` ruleset, every site PR | none (a ruleset workflow takes none) | (sets its own) | Calls `ci-site` and `axe`; skips itself on this repo's own PRs. Passes the site repo's `SITE_SEARCH` variable (set only by platform's tofu) to `ci-site` as `search`, and its `SITE_URL` variable as `site-url` only when `SITE_SEARCH` is `delisted` |
 | `platform-checks.yml` | the `platform` ruleset, every platform PR | none | (sets its own) | Calls `ci-tofu` with platform's two read-only secrets, by name |
 | `ci-site.yml` | `site-checks.yml`; platform's `app-checks.yml` per package site | `build-dir` (`dist`), `package` (empty), `indexed` (`true`), `search` (empty; `delisted` is the SEO check's delisted mode), `site-url` (empty; the site's https origin, required in delisted mode and ignored in the others) | `contents: read`, `actions: read` | Required by the `sites` ruleset ("ci / ci-site"). Lockfile changes without package.json pass only for Renovate's App on `renovate/**` |
-| `ci-node.yml` | a Node repo's ci.yml (this repo's own `ci.yml`, by path) | `test-database` (`false`), `go-version-file` (empty) | `contents: read`, `actions: read` | None: no AWS, no secrets. `test-database` uses a CI-only Postgres with no password |
+| `ci-node.yml` | a Node repo's ci.yml (this repo's own `ci.yml`, by path) | `test-database` (`false`), `go-version-file` (empty), `lint-workflows` (`false`) | `contents: read`, `actions: read` | None: no AWS, no secrets. `test-database` uses a CI-only Postgres with no password |
 | `axe.yml` | `site-checks.yml`; platform's `app-checks.yml` per package site | `build-dir` (`dist`), `package` (empty), `min-pages` (1), `pages-per-template` (3; 0 scans every page) | `contents: read`, `actions: read` | Required by the `sites` ruleset ("axe / axe"). No AWS, no secrets. Runs the PR's code |
 | `deploy-preview.yml` | site, push to main; a site's rebuild workflow (Content rebuilds); a site's refresh and release workflows (Data refreshes) | `site`, `build-dir` (`dist`), `package` (empty), `max-delete-share` (`0.25`), `rebuild-commit` (empty; the rebuild and refresh workflows only), `refresh-lockfile-sha256` (empty; a data refresh's store only), `account` (`live`; `government` for a government site) | `contents: read`, `actions: read`, `id-token: write` | `coderizehq-preview-deploy-<site>` trusts only this file at `v1`/`v1.*`, from the site repo's main, and (for a refresh site's release storing its refresh) its version tags; `notify` uses `coderizehq-notify-send` (Notifications) |
 | `release.yml` | site, version tag or weekly on main; a site's rebuild and refresh workflows | `site`, `max-delete-share` (`0.25`), `deployment` (`live`), `check-only`, `refresh` (`false`), `refresh-results` (empty), `account` (`live`; `government` for a government site); outputs `publish`, `commit`, `refreshable` | `contents: read`, `pull-requests: read`, `checks: read`, `statuses: read`, `actions: read`, `deployments: write`, `id-token: write` | `coderizehq-live-publish-<site>` trusts only this file at `v1`/`v1.*`, in the `release` environment, from a version tag or main; `notify` uses `coderizehq-notify-send` |
@@ -155,8 +155,8 @@ In this order, so nothing from the site runs before the checks on its committed 
 
 ### ci-node
 
-The PR title, gitleaks, the audit (all as in ci-site), then Go (only with `go-version-file`), install, ESLint (with a
-config) and tests (with a test script). This repo's own `ci.yml` calls it by path, so its PRs run their own version of
+The PR title, gitleaks, the audit (all as in ci-site), actionlint (only with `lint-workflows`), then Go (only with
+`go-version-file`), install, ESLint (with a config) and tests (with a test script). This repo's own `ci.yml` calls it by path, so its PRs run their own version of
 it, and their titles are Conventional Commits too (Release Please reads them).
 
 With `go-version-file` (a repo with Go in it, such as a Go desktop app wrapped by a package.json so turbo runs
@@ -176,6 +176,14 @@ install, so the install, ESLint and tests all have `go` on the PATH:
 - **The cache** is setup-go's own: the module and build caches, keyed on the `go.sum` beside the go.mod, and off when
   there is none. Nothing is skipped on a cache hit; the cache only saves downloads.
 - **Empty** (the default), neither Go step runs, and the job and its check (`ci / ci-node`) are as before.
+
+With `lint-workflows: true`, the job runs [actionlint](https://github.com/rhysd/actionlint) (the release binary,
+checksum-verified) over every file in the repo's `.github/workflows`, so a workflow that isn't valid YAML, or that
+actionlint rejects, fails `ci / ci-node`. shellcheck and pyflakes stay off: it checks the workflow files, not the
+scripts in their `run:` blocks. This repo's own `ci.yml` turns it on: GitHub validates every reusable workflow a
+ruleset workflow calls before any job starts, so on 2026-12-14 one unparseable file (#92, a plain-scalar `run:` with
+`: ` in it) failed `site-checks` on every site PR for about 19 hours until #99. Off (the default), the step doesn't
+run.
 
 With `test-database: true` (an API whose tests need Postgres; STANDARDS.md 6), the job makes an empty database for
 itself just before the tests and drops it after them, whatever happened (`scripts/testDatabase.mjs`):
@@ -600,7 +608,7 @@ says how many pages were built and how many scanned, with a row per sampled fami
 | Path | What |
 | --- | --- |
 | `release-check/` | The `release` check as a composite action (`uses: CoderizeHQ/actions/release-check@v1`), and the code release.yml verifies with |
-| `.github/workflows/ci.yml` | This repo's own PR checks: `ci-node` by path. Its tests are every `*.test.mjs`, including dry runs of deploy-preview and release against an in-memory S3 (`scripts/lib/memoryStore.mjs`) |
+| `.github/workflows/ci.yml` | This repo's own PR checks: `ci-node` by path, with `lint-workflows` on. Its tests are every `*.test.mjs`, including dry runs of deploy-preview and release against an in-memory S3 (`scripts/lib/memoryStore.mjs`) |
 | `config/gitleaks.toml` | The secret-scan rules every check runs gitleaks with |
 
 `v1` is moved only by `platform`'s `release-bootstrap` workflow (James starts it), as the release App, after the canary

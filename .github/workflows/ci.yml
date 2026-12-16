@@ -4,10 +4,11 @@ name: ci
 # every *.test.mjs here (the release and dependency checks, deploy-preview and release against an
 # in-memory S3, the plan comment, axe's page handling and the ci-site, audit and trust-test scripts), and the install
 # proves the lockfile installs, since deploy-preview, release and axe install from it. test-database is on so every PR
-# runs the test database end to end: scripts/testDatabase.test.mjs checks the database it was given.
+# runs the test database end to end: scripts/testDatabase.test.mjs checks the database it was given. lint-workflows
+# runs actionlint over every workflow here, since a reusable workflow that doesn't parse fails every caller at startup
+# (site-checks on every site PR, 2026-12-14). pull_request has no branch filter, so a PR into any branch is checked too.
 on:
   pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -18,6 +19,7 @@ jobs:
     uses: ./.github/workflows/ci-node.yml
     with:
       test-database: true
+      lint-workflows: true
     permissions:
       contents: read
       actions: read

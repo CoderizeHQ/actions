@@ -96,7 +96,10 @@ test('without go-version-file the job and its other steps are what they were', (
     steps.filter((s) => s.if === "inputs.go-version-file != ''").map((s) => s.name),
     ['Check the Go input', 'Setup Go'],
   )
-  const ungated = steps.filter((s) => s.if !== "inputs.go-version-file != ''").map((s) => s.name)
+  // Lint workflows has an opt-in of its own (lint-workflows, scripts/lintWorkflows.test.mjs).
+  const ungated = steps
+    .filter((s) => s.if !== "inputs.go-version-file != ''" && s.if !== 'inputs.lint-workflows')
+    .map((s) => s.name)
   assert.deepEqual(ungated, [
     'actions/checkout',
     "Find this workflow's commit",
