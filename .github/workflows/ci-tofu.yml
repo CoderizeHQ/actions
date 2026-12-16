@@ -61,10 +61,10 @@ jobs:
       - name: Install OpenTofu and gitleaks (checksum-verified)
         working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSL -o tofu.zip "https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}/tofu_${TOFU_VERSION}_linux_amd64.zip"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o tofu.zip "https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}/tofu_${TOFU_VERSION}_linux_amd64.zip"
           echo "${TOFU_SHA256}  tofu.zip" | sha256sum -c -
           unzip -q -o tofu.zip tofu -d "$RUNNER_TEMP/bin"
-          curl -fsSL -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
           tar -xzf gitleaks.tar.gz -C "$RUNNER_TEMP/bin" gitleaks
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
@@ -244,7 +244,7 @@ jobs:
       - name: Install OpenTofu (checksum-verified)
         working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSL -o tofu.zip "https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}/tofu_${TOFU_VERSION}_linux_amd64.zip"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o tofu.zip "https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}/tofu_${TOFU_VERSION}_linux_amd64.zip"
           echo "${TOFU_SHA256}  tofu.zip" | sha256sum -c -
           unzip -q -o tofu.zip tofu -d "$RUNNER_TEMP/bin"
 
