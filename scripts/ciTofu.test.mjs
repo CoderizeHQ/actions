@@ -37,7 +37,8 @@ test('the default roots plan aws/live at 30 and leave every other root at the de
     'aws/preview': undefined,
   })
   // Nothing else about the roots moved.
-  assert.deepEqual(roots.find((r) => r.root === 'aws/live'), { root: 'aws/live', account: '243891826043', parallelism: 30 })
+  assert.deepEqual(roots.find((r) => r.root === 'aws/live'), { root: 'aws/live', account: '243891826043', parallelism: 30, refresh: false })
+  assert.ok(roots.filter((r) => r.root !== 'aws/live').every((r) => r.refresh === undefined), 'only aws/live skips the refresh')
   assert.ok(roots.every((r) => r.offline === undefined), 'no default root is planned offline')
 })
 
@@ -88,7 +89,7 @@ const script = (step) => {
 const needStep = between(plan, "- name: Does the root need the run's token", '- name: tofu plan')
 const planScript = script(planStep)
 
-const planRoot = (tf, { state = [], appToken = '', offline = false } = {}) => {
+const planRoot = (tf, { state = [], appToken = '', offline = false, refresh = 'null' } = {}) => {
   const dir = mkdtempSync(path.join(tmpdir(), 'ci-tofu-'))
   const slash = (p) => p.replaceAll(path.sep, '/')
   try {
@@ -124,6 +125,7 @@ const planRoot = (tf, { state = [], appToken = '', offline = false } = {}) => {
       env: {
         ...env,
         PARALLELISM: 'null',
+        REFRESH: refresh,
         RESULT_DIR: slash(result),
         RUNNER_TEMP: slash(dir),
         CLOUDFLARE_API_TOKEN: '',
@@ -231,4 +233,31 @@ test('platform-checks passes no read App key', () => {
   const checks = readFileSync(new URL('../.github/workflows/platform-checks.yml', import.meta.url), 'utf8')
   assert.doesNotMatch(checks, /PLATFORM_READ_APP_KEY:/)
   assert.doesNotMatch(checks, /^ +secrets: inherit/m)
+})
+
+// B327 (2026-12-16): a root with "refresh":false is planned against its last applied state, so aws/live's PR plan
+// doesn't re-read about 1,700 resources; anything but true, false or a missing key fails the plan.
+const plain = 'terraform {\n}\n'
+test('a root with refresh false plans with -refresh=false and says so; true or a missing key refreshes', () => {
+  const off = planRoot(plain, { refresh: 'false' })
+  assert.equal(off.status, 0, off.out)
+  assert.deepEqual(off.calls, ['init -input=false -no-color token=none', 'plan -input=false -no-color -lock=false -parallelism=10 -refresh=false token=none'])
+  assert.equal(off.result.note, "against the last applied state; live settings aren't re-read on a PR, and drift shows in apply.yml's plan on every merge")
+  for (const rendered of ['true', 'null']) {
+    const on = planRoot(plain, { refresh: rendered })
+    assert.equal(on.status, 0, on.out)
+    assert.deepEqual(on.calls, ['init -input=false -no-color token=none', 'plan -input=false -no-color -lock=false -parallelism=10 token=none'])
+  }
+})
+test('a set but bad refresh fails the plan instead of quietly refreshing', () => {
+  // The step stops before init, so it is run on its own here: no tofu call and no result file.
+  for (const bad of ['"false"', '0', 'no', '[false]']) {
+    const r = spawnSync('bash', ['-c', planScript], {
+      cwd: tmpdir(),
+      env: { ...process.env, ROOT: 'tofu', OFFLINE: 'false', PARALLELISM: 'null', REFRESH: bad, CLOUDFLARE_API_TOKEN: '', GITHUB_TOKEN: '', RUN_TOKEN: '', RESULT_DIR: tmpdir(), RUNNER_TEMP: '/nonexistent' },
+      encoding: 'utf8',
+    })
+    assert.equal(r.status, 1, `${bad} fails`)
+    assert.match(r.stdout, /::error::tofu: refresh must be true or false/)
+  }
 })
