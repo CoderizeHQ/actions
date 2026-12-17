@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.25.0](https://github.com/CoderizeHQ/actions/compare/v1.24.1...v1.25.0) (2026-12-17)
+
+
+### Features
+
+* **release-check:** count the release App's merge as James's ledger approval (B375, fleet policy) ([#122](https://github.com/CoderizeHQ/actions/issues/122)) ([d664fa8](https://github.com/CoderizeHQ/actions/commit/d664fa8649d6324f413c036587ef9d06aa8b4051))
+
 ## [1.24.1](https://github.com/CoderizeHQ/actions/compare/v1.24.0...v1.24.1) (2026-12-17)
 
 
