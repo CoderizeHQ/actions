@@ -201,8 +201,12 @@ jobs:
     needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-26.04' }}
+    # One group per commit, not per app. With a group per app GitHub keeps one push running and one pending, and a third
+    # push to main cancels the pending one: on 2026-12-16 that cancelled the ledger's v0.60.0 release commit, so its tag
+    # step found no image and the release sat undeployed (W-3396). Each image is tagged only with its own commit
+    # (<sha>, <sha>-amd64), so pushes for different commits never touch the same tag and need no ordering.
     concurrency:
-      group: build-app-image-${{ inputs.app }}
+      group: build-app-image-${{ inputs.app }}-${{ github.sha }}
       cancel-in-progress: false
     permissions:
       contents: read
