@@ -61,7 +61,7 @@ required workflow that isn't there blocks every PR it covers.
 | `build-app-image.yml` | an app repo, every PR and push to main | `app`, `package`, `entry`, `platforms` (`linux/arm64`; `linux/arm64,linux/amd64` also builds an amd64 image) | `contents: read`, `actions: read`, `id-token: write` | Builds the app's linux/arm64 image without Docker (crane on a pinned Node base); on main, `coderizehq-app-build-<app>` pushes it to ECR tagged with the commit. With `linux/amd64` the same layer also goes on the base image's amd64 variant (the workspace must install `x64` packages, or `current` on the x64 runner), pushed as `<sha>-amd64`. That role trusts only this file at `v1`/`v1.*`, from the app repo's main (platform `docs/apps.md`) |
 | `deploy-app.yml` | an app repo, version tag or main | `app` | `contents: read`, `actions: read`, `id-token: write` | `coderizehq-app-deploy-<app>` trusts only this file at `v1`/`v1.*`, in the `release` environment, from a version tag or main; it may only run the app's own deploy document on the app server, read and tag its own ECR repository, and find the server |
 | `tag-app-release.yml` | an app on x86-64 (Unraid), version tag | `app` | `contents: read`, `actions: read`, `id-token: write` | Deploys nothing: waits, as deploy-app does, for the tagged commit's `<sha>-amd64` image (build-app-image with `linux/amd64`), then tags it `vX.Y.Z-amd64`; a tag already there is kept. `coderizehq-app-release-<app>` (platform makes it) trusts only this file at `v1`/`v1.*`, in the `release` environment, from a version tag, and may only read and tag images in its own ECR repository (`ecr:DescribeImages`, `ecr:BatchGetImage`, `ecr:PutImage`) |
-| `merge-renovate.yml` | a site repo's `workflow_run` on `site-checks` completing, for `renovate/` branches (Merging Renovate's PRs) | `required-checks` (`ci / ci-site,axe / axe`; `renovate/stability-days` is always added); secrets `MERGE_APP_CLIENT_ID`, `MERGE_APP_KEY` (required) | `contents: read`, `actions: read` | No AWS. The merge App's token, minted for the caller repo alone (`contents: write`, `pull-requests`, `checks`, `statuses` read), squash-merges a Renovate minor or patch lockfile PR pinned to its head SHA once every required check passed; never checks out the PR. Inert until the App exists and is a bypass actor on the `sites` ruleset |
+| `merge-renovate.yml` | a site repo's `workflow_run` on `site-checks` completing, for `renovate/` branches (Merging Renovate's PRs) | `extra-checks` (none; `ci / ci-site`, `axe / axe` and `renovate/stability-days` are always required); secrets `MERGE_APP_CLIENT_ID`, `MERGE_APP_KEY` (required) | `contents: read`, `actions: read`, `pull-requests: read`, `checks: read`, `statuses: read` | No AWS. Decides on the run's own read-only token; only a yes mints the merge App's token, for the caller repo alone with `contents: write` and `pull-requests: write`, which squash-merges the Renovate minor or patch lockfile PR pinned to the decided head SHA. Never checks out the PR. Inert until the App exists and is a bypass actor on the `sites` ruleset |
 | `ci-tofu.yml` | `platform-checks.yml` | `roots` (platform's three, `aws/live` planned at `-parallelism=30`); secrets `CLOUDFLARE_READ_TOKEN`, `PLATFORM_READ_APP_KEY` and the caller's variable `PLATFORM_READ_APP_CLIENT_ID` (all optional; `platform-checks.yml` passes only the Cloudflare token, and the `tofu` root is planned with the run's own token) | `contents: read`, `actions: read`, `id-token: write`, `pull-requests: write` | `coderizehq-infra-plan` in each account trusts only this file at `v1`/`v1.*`, from platform's PRs; it reads state and never writes or locks it |
 
 Role ARNs are always derived from `site` (`arn:aws:iam::798070830797:role/coderizehq-preview-deploy-<site>`,
@@ -539,6 +539,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
+      checks: read
+      statuses: read
     secrets:
       MERGE_APP_CLIENT_ID: ${{ secrets.MERGE_APP_CLIENT_ID }}
       MERGE_APP_KEY: ${{ secrets.MERGE_APP_KEY }}
@@ -546,24 +549,32 @@ jobs:
 
 A `workflow_run` run uses the caller's workflow from the default branch, never the PR's, and the job never checks out
 the PR: it loads `scripts/mergeRenovate.mjs` from this repo at the workflow's own commit and decides from GitHub's API
-alone. It merges only when all of these hold, and logs why not otherwise (a "no" is a normal, green run):
+alone, on the run's own read-only token. It merges only when all of these hold, and logs why not otherwise (a "no" is a
+normal, green run):
 
 - the PR is Renovate's App's (`coderizehq-renovate[bot]`, by login and user ID), from a `renovate/` branch in the same
-  repository (no fork), into the default branch, open and not a draft;
+  repository (no fork), into `main`, open and not a draft;
 - it changes exactly `pnpm-lock.yaml`, and every commit on it is Renovate's own verified commit;
 - its title and update table say minor or patch: "update [dependency] X to vA.B.C" or "update all non-major
-  dependencies", every Change `a.b.c → x.y.z` within its major (and, for 0.x, its minor, as the weekly release reads
-  it). A major, a range, a digest, lock-file maintenance or a truncated body is left for Renovate and James;
-- on the PR's current head commit, every required check (`required-checks` plus `renovate/stability-days`) succeeded
-  and nothing else is failing or still running.
+  dependencies", every Change `a.b.c → x.y.z` strictly newer and within its major (and, for 0.x, its minor, as the
+  weekly release reads it). A major, a downgrade, a range, a digest, lock-file maintenance or a truncated body is left
+  for Renovate and James;
+- on the PR's current head commit, `ci / ci-site`, `axe / axe` and any `extra-checks` succeeded as GitHub Actions
+  check runs, the latest `renovate/stability-days` status is a success set by Renovate's App, and nothing else is
+  failing or still running. A same-named status, a run from another App, or a check run named like Renovate's status
+  counts for none of them.
 
-The merge is a squash with the head SHA (`PUT …/pulls/<n>/merge` with `sha`), so a push after the decision makes GitHub
-refuse it. A merge GitHub refuses (a 4xx) is a warning, and Renovate's next run merges the PR as before.
+Only then is the merge App's token minted (the caller's repository alone, `contents: write` and `pull-requests: write` only, the pair GitHub's REST merge
+needs from an App token), and its one use is
+the merge: a squash with the decided head SHA (`PUT …/pulls/<n>/merge` with `sha`), so a push after the decision makes
+GitHub refuse it. A merge GitHub refuses (405, 409, 422) is a warning, and Renovate's next run merges the PR as before; a
+401 or 403 means the token lacks a permission, and fails the run.
 
 It is inert until James creates the merge App (client ID and private key, as the caller's `MERGE_APP_CLIENT_ID` and
-`MERGE_APP_KEY` secrets; the App needs Contents read and write, and Pull requests, Checks and Commit statuses read) and
-platform adds it as a pull_request-mode bypass actor on the `sites` ruleset, then writes the caller into the site files.
+`MERGE_APP_KEY` secrets; the App needs Contents and Pull requests read and write) and platform adds it as a pull_request-mode bypass actor
+on the `sites` ruleset, then writes the caller into the site files.
 
+## Versions: releases, the canary and `v1`
 
 Each merge to main is released by Release Please (`release-please-config.json`, `.release-please-manifest.json`),
 which platform's `release-bootstrap` workflow runs for this repo as the release App: it keeps a `chore(main): release
