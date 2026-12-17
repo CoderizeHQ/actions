@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.24.1](https://github.com/CoderizeHQ/actions/compare/v1.24.0...v1.24.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* decide Renovate merges on the run token and mint the merge App only for a yes (fleet policy, W-3413) ([#119](https://github.com/CoderizeHQ/actions/issues/119)) ([c30ed20](https://github.com/CoderizeHQ/actions/commit/c30ed207a8424b3e7d29fd56885d36c914d6c167))
+
 ## [1.24.0](https://github.com/CoderizeHQ/actions/compare/v1.23.3...v1.24.0) (2026-12-17)
 
 
