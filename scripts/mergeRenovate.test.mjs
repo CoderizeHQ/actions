@@ -9,9 +9,13 @@ import {
   bodyUpdates,
   checkProblems,
   decide,
+  decideRenovate,
   githubApi,
+  isNewer,
+  latestStatuses,
   mergeRenovate,
-  parseRequired,
+  prFacts,
+  requiredChecks,
   titleKind,
   updateProblem,
 } from './mergeRenovate.mjs'
@@ -44,7 +48,6 @@ const pr = (over = {}) => ({
   headRepo: REPO,
   baseRepo: REPO,
   baseRef: 'main',
-  defaultBranch: 'main',
   files: ['pnpm-lock.yaml'],
   commits: [{ authorId: RENOVATE_ID, verified: true }],
   ...over,
@@ -53,17 +56,17 @@ const pr = (over = {}) => ({
 const green = (over = {}) => ({
   sha: HEAD,
   runs: [
-    { name: 'ci / ci-site', status: 'completed', conclusion: 'success' },
-    { name: 'axe / axe', status: 'completed', conclusion: 'success' },
-    { name: 'ci', status: 'completed', conclusion: 'skipped' },
-    { name: 'axe', status: 'completed', conclusion: 'skipped' },
+    { name: 'ci / ci-site', status: 'completed', conclusion: 'success', app: 'github-actions' },
+    { name: 'axe / axe', status: 'completed', conclusion: 'success', app: 'github-actions' },
+    { name: 'ci', status: 'completed', conclusion: 'skipped', app: 'github-actions' },
+    { name: 'axe', status: 'completed', conclusion: 'skipped', app: 'github-actions' },
   ],
-  statuses: [{ context: STABILITY, state: 'success' }],
+  statuses: [{ context: STABILITY, state: 'success', creatorId: RENOVATE_ID }],
   ...over,
 })
 
-const refuse = (p, c, re) => {
-  const v = decide(p, c, DEFAULT_REQUIRED)
+const refuse = (p, c, re, required = DEFAULT_REQUIRED) => {
+  const v = decide(p, c, required)
   assert.equal(v.merge, false, v.reason)
   assert.equal(v.reasons.length, 1, `exactly one reason: ${v.reason}`)
   assert.match(v.reason, re)
@@ -88,13 +91,45 @@ test('each rule failing on its own refuses, with its reason', () => {
   refuse(pr({ state: 'closed' }), green(), /it is closed, not open/)
   refuse(pr({ draft: true }), green(), /it is a draft/)
   refuse(pr({ headRef: 'feature/prettier' }), green(), /branch feature\/prettier is not a renovate\/ branch/)
-  refuse(pr({ baseRef: 'release' }), green(), /targets release, not the default branch main/)
+  refuse(pr({ baseRef: 'release' }), green(), /targets release, not main/)
   refuse(pr({ files: ['package.json', 'pnpm-lock.yaml'] }), green(), /changes package\.json, pnpm-lock\.yaml, not pnpm-lock\.yaml alone/)
   refuse(pr({ files: ['src/index.astro'] }), green(), /not pnpm-lock\.yaml alone/)
   refuse(pr({ files: [] }), green(), /changes no files/)
   refuse(pr({ commits: [{ authorId: RENOVATE_ID, verified: true }, { authorId: 7, verified: true }] }), green(), /not Renovate's verified commits/)
   refuse(pr({ commits: [{ authorId: RENOVATE_ID, verified: false }] }), green(), /not Renovate's verified commits/)
   refuse(pr({ commits: [] }), green(), /not Renovate's verified commits/)
+})
+
+test('main is the only base, even where the default branch is another', () => {
+  const raw = {
+    number: 32,
+    state: 'open',
+    title: TITLE,
+    body: BODY,
+    user: { login: 'coderizehq-renovate[bot]', id: RENOVATE_ID },
+    head: { ref: BRANCH, sha: HEAD, repo: { full_name: REPO } },
+    base: { ref: 'release', repo: { full_name: REPO, default_branch: 'release' } },
+  }
+  const facts = prFacts(raw, [{ filename: 'pnpm-lock.yaml' }], [{ author: { id: RENOVATE_ID }, commit: { verification: { verified: true } } }])
+  refuse(facts, green(), /targets release, not main/)
+  // A PR into main merges whatever the default branch is.
+  const intoMain = prFacts({ ...raw, base: { ref: 'main', repo: { full_name: REPO, default_branch: 'release' } } }, [{ filename: 'pnpm-lock.yaml' }], [{ author: { id: RENOVATE_ID }, commit: { verification: { verified: true } } }])
+  assert.equal(decide(intoMain, green(), DEFAULT_REQUIRED).merge, true)
+})
+
+test('a downgrade or an unchanged version is refused', () => {
+  refuse(pr({ title: 'chore(deps): update dependency prettier to v3.10.2', body: body(row('prettier', '3.10.3', '3.10.2')) }), green(), /prettier 3\.10\.3 → 3\.10\.2 is not an upgrade/)
+  refuse(pr({ title: 'chore(deps): update dependency prettier to v3.10.3', body: body(row('prettier', '3.10.3', '3.10.3')) }), green(), /3\.10\.3 → 3\.10\.3 is not an upgrade/)
+  refuse(pr({ title: 'chore(deps): update dependency prettier to v3.9.9', body: body(row('prettier', '3.10.0', '3.9.9')) }), green(), /is not an upgrade/)
+  refuse(
+    pr({ title: 'chore(deps): update all non-major dependencies', body: body(row('eslint', '10.16.0', '10.17.0'), row('turbo', '2.11.14', '2.11.13')) }),
+    green(),
+    /turbo 2\.11\.14 → 2\.11\.13 is not an upgrade/,
+  )
+  assert.equal(isNewer('3.10.2', '3.10.3'), true)
+  assert.equal(isNewer('3.9.9', '3.10.0'), true)
+  assert.equal(isNewer('3.10.3', '3.10.3'), false)
+  assert.equal(isNewer('3.10.0', '3.9.9'), false)
 })
 
 test('a fork is refused, and so is a head repository that is gone', () => {
@@ -143,28 +178,84 @@ test('a stale head (checks green on an older commit) is refused', () => {
 test('a missing, pending or failing required check is refused, and so is any other failing check', () => {
   const without = (name) => green({ runs: green().runs.filter((r) => r.name !== name) })
   refuse(pr(), without('axe / axe'), /required check axe \/ axe hasn't reported on 65cf44f/)
-  refuse(pr(), green({ statuses: [] }), /required check renovate\/stability-days hasn't reported/)
-  refuse(pr(), green({ statuses: [{ context: STABILITY, state: 'pending' }] }), /required status renovate\/stability-days is pending/)
   const set = (name, fields) => green({ runs: green().runs.map((r) => (r.name === name ? { ...r, ...fields } : r)) })
   refuse(pr(), set('ci / ci-site', { status: 'in_progress', conclusion: null }), /required check ci \/ ci-site is in_progress/)
   refuse(pr(), set('ci / ci-site', { conclusion: 'failure' }), /required check ci \/ ci-site is failure/)
-  // A same-named check from another App is not the ruleset's.
-  refuse(pr(), set('ci / ci-site', { app: 'some-app' }), /required check ci \/ ci-site comes from some-app, not GitHub Actions/)
-  assert.equal(decide(pr(), set('ci / ci-site', { app: 'github-actions' }), DEFAULT_REQUIRED).merge, true)
   // A skipped required check never passed.
   refuse(pr(), set('axe / axe', { conclusion: 'skipped' }), /required check axe \/ axe is skipped/)
   // Anything else on the commit failing or still running holds it too.
   const extra = (r) => green({ runs: [...green().runs, r] })
-  refuse(pr(), extra({ name: 'lint', status: 'completed', conclusion: 'failure' }), /check lint is failure/)
-  refuse(pr(), extra({ name: 'lint', status: 'queued', conclusion: null }), /check lint is queued/)
-  refuse(pr(), green({ statuses: [...green().statuses, { context: 'other', state: 'error' }] }), /status other is error/)
-  // The caller's list decides what's required.
-  assert.equal(decide(pr(), without('axe / axe'), ['ci / ci-site']).merge, true)
+  refuse(pr(), extra({ name: 'lint', status: 'completed', conclusion: 'failure', app: 'github-actions' }), /check lint is failure/)
+  refuse(pr(), extra({ name: 'lint', status: 'queued', conclusion: null, app: 'github-actions' }), /check lint is queued/)
+  refuse(pr(), green({ statuses: [...green().statuses, { context: 'other', state: 'error', creatorId: 5 }] }), /status other is error/)
 })
 
-test('checkProblems always requires renovate/stability-days', () => {
-  assert.deepEqual(checkProblems(HEAD, green({ runs: [] }), []), [])
-  assert.match(checkProblems(HEAD, green({ runs: [], statuses: [] }), [])[0], /stability-days/)
+test('the ruleset checks must be GitHub Actions runs: no status, other App or missing App stands in', () => {
+  const set = (name, fields) => green({ runs: green().runs.map((r) => (r.name === name ? { ...r, ...fields } : r)) })
+  refuse(pr(), set('ci / ci-site', { app: 'some-app' }), /required check ci \/ ci-site comes from some-app, not GitHub Actions/)
+  refuse(pr(), set('ci / ci-site', { app: null }), /required check ci \/ ci-site comes from no App, not GitHub Actions/)
+  refuse(pr(), set('axe / axe', { app: undefined }), /required check axe \/ axe comes from no App/)
+  // A successful status named like a ruleset job, with the job missing: refused twice over.
+  const statusOnly = green({
+    runs: green().runs.filter((r) => r.name !== 'axe / axe'),
+    statuses: [...green().statuses, { context: 'axe / axe', state: 'success', creatorId: RENOVATE_ID }],
+  })
+  const v = decide(pr(), statusOnly, DEFAULT_REQUIRED)
+  assert.equal(v.merge, false)
+  assert.match(v.reason, /required check axe \/ axe is also a commit status/)
+  assert.match(v.reason, /required check axe \/ axe hasn't reported/)
+  // Even beside a passing run, a same-named status is refused.
+  refuse(pr(), green({ statuses: [...green().statuses, { context: 'ci / ci-site', state: 'success', creatorId: 1 }] }), /ci \/ ci-site is also a commit status/)
+})
+
+test("renovate/stability-days must be Renovate's own successful status", () => {
+  refuse(pr(), green({ statuses: [] }), /required status renovate\/stability-days hasn't reported/)
+  refuse(pr(), green({ statuses: [{ context: STABILITY, state: 'pending', creatorId: RENOVATE_ID }] }), /required status renovate\/stability-days is pending/)
+  refuse(pr(), green({ statuses: [{ context: STABILITY, state: 'success', creatorId: 41898282 }] }), /set by 41898282, not Renovate's App/)
+  refuse(pr(), green({ statuses: [{ context: STABILITY, state: 'success' }] }), /set by an unknown creator, not Renovate's App/)
+  // A GitHub Actions check run named like the status is not it, with or without the status.
+  const run = { name: STABILITY, status: 'completed', conclusion: 'success', app: 'github-actions' }
+  refuse(pr(), green({ runs: [...green().runs, run] }), /renovate\/stability-days is a check run, not only Renovate's status/)
+  const v = decide(pr(), green({ runs: [...green().runs, run], statuses: [] }), DEFAULT_REQUIRED)
+  assert.equal(v.merge, false)
+  assert.match(v.reason, /stability-days hasn't reported/)
+})
+
+test('latestStatuses keeps the newest status of each context, with its creator', () => {
+  const list = [
+    { context: STABILITY, state: 'success', creator: { id: 41898282 } },
+    { context: STABILITY, state: 'success', creator: { id: RENOVATE_ID } },
+    { context: STABILITY, state: 'pending', creator: { id: RENOVATE_ID } },
+    { context: 'other', state: 'success', creator: null },
+  ]
+  assert.deepEqual(latestStatuses(list), [
+    { context: STABILITY, state: 'success', creatorId: 41898282 },
+    { context: 'other', state: 'success', creatorId: null },
+  ])
+  // Someone else's later success over Renovate's own is refused.
+  refuse(pr(), green({ statuses: latestStatuses(list) }), /not Renovate's App/)
+  // Renovate's later success over its earlier pending passes.
+  assert.equal(decide(pr(), green({ statuses: latestStatuses(list.slice(1)) }), DEFAULT_REQUIRED).merge, true)
+})
+
+test('a caller can only add required checks, never drop the ruleset ones', () => {
+  const without = (name) => green({ runs: green().runs.filter((r) => r.name !== name) })
+  refuse(pr(), without('axe / axe'), /axe \/ axe hasn't reported/)
+  const v = decide(pr(), without('axe / axe'), ['ci / ci-site'])
+  assert.equal(v.merge, false)
+  assert.match(v.reason, /axe \/ axe hasn't reported/)
+  assert.match(checkProblems(HEAD, without('ci / ci-site'), [])[0], /ci \/ ci-site hasn't reported/)
+  // An added check is required too.
+  refuse(pr(), green(), /unit hasn't reported/, ['unit'])
+  assert.equal(decide(pr(), green({ runs: [...green().runs, { name: 'unit', status: 'completed', conclusion: 'success', app: 'github-actions' }] }), ['unit']).merge, true)
+})
+
+test('requiredChecks always holds the ruleset checks and adds the input', () => {
+  assert.deepEqual(requiredChecks(''), DEFAULT_REQUIRED)
+  assert.deepEqual(requiredChecks(undefined), DEFAULT_REQUIRED)
+  assert.deepEqual(requiredChecks(' unit , , axe / axe,unit '), [...DEFAULT_REQUIRED, 'unit'])
+  // Renovate's status is required as a status, never as a check run.
+  assert.deepEqual(requiredChecks(STABILITY), DEFAULT_REQUIRED)
 })
 
 test('titleKind and bodyUpdates read Renovate titles and tables', () => {
@@ -178,13 +269,6 @@ test('titleKind and bodyUpdates read Renovate titles and tables', () => {
   const group = body(row('@coderizehq/astro-kit', '1.0.0', '1.1.0'), row('eslint', '10.16.0', '10.17.0'), row('turbo', '2.11.13', '2.11.14'))
   assert.equal(updateProblem('chore(deps): update all non-major dependencies', group), null)
   assert.equal(bodyUpdates(group).rows.length, 3)
-})
-
-test('parseRequired reads the comma-separated input', () => {
-  assert.deepEqual(parseRequired('ci / ci-site,axe / axe'), DEFAULT_REQUIRED)
-  assert.deepEqual(parseRequired(' ci / ci-site , , axe / axe,ci / ci-site '), DEFAULT_REQUIRED)
-  assert.throws(() => parseRequired(''), /names no check/)
-  assert.throws(() => parseRequired(' , '), /names no check/)
 })
 
 // A fake GitHub REST API over fetch: the PR #32 shape, its files, commits, check runs and status, and the merge call.
@@ -207,8 +291,11 @@ function fakeGitHub({ mergeStatus = 200, mergeBody = { merged: true, sha: 'b2'.r
     [`/repos/${REPO}/pulls/32`]: raw,
     [`/repos/${REPO}/pulls/32/files`]: files,
     [`/repos/${REPO}/pulls/32/commits`]: [{ author: { id: RENOVATE_ID }, commit: { verification: { verified: true } } }],
-    [`/repos/${REPO}/commits/${HEAD}/check-runs`]: { check_runs: green().runs },
-    [`/repos/${REPO}/commits/${HEAD}/status`]: { state: 'success', statuses: [{ context: STABILITY, state: 'success' }] },
+    [`/repos/${REPO}/commits/${HEAD}/check-runs`]: { check_runs: green().runs.map(({ app, ...r }) => ({ ...r, app: { slug: app } })) },
+    [`/repos/${REPO}/commits/${HEAD}/statuses`]: [
+      { context: STABILITY, state: 'success', creator: { id: RENOVATE_ID } },
+      { context: STABILITY, state: 'pending', creator: { id: RENOVATE_ID } },
+    ],
   }
   const respond = (status, value) => ({ status, text: async () => (value === undefined ? '' : JSON.stringify(value)) })
   const fetchImpl = async (url, init) => {
@@ -223,10 +310,10 @@ function fakeGitHub({ mergeStatus = 200, mergeBody = { merged: true, sha: 'b2'.r
   return { fetchImpl, calls, merges }
 }
 
-const runMain = async (gh, extra = {}) => {
+const runDecide = async (gh, extra = {}) => {
   const lines = []
-  const result = await mergeRenovate({
-    api: githubApi('app-token', gh.fetchImpl),
+  const result = await decideRenovate({
+    api: githubApi('run-token', gh.fetchImpl),
     repo: REPO,
     sha: HEAD,
     branch: BRANCH,
@@ -237,57 +324,86 @@ const runMain = async (gh, extra = {}) => {
   return { result, lines }
 }
 
-test('main merges once, as a squash pinned to the head SHA, with the merge App token', async () => {
+const runMerge = async (gh, extra = {}) => {
+  const lines = []
+  const result = await mergeRenovate({
+    api: githubApi('app-token', gh.fetchImpl),
+    repo: REPO,
+    pr: 32,
+    sha: HEAD,
+    title: TITLE,
+    log: (l) => lines.push(l),
+    ...extra,
+  })
+  return { result, lines }
+}
+
+test('decide says yes for the #32 shape, reads only, and never merges', async () => {
   const gh = fakeGitHub()
-  const { result, lines } = await runMain(gh)
-  assert.deepEqual(result, { merged: true, pr: 32, reason: result.reason })
+  const { result, lines } = await runDecide(gh)
+  assert.equal(result.merge, true, result.reason)
+  assert.equal(result.pr, 32)
+  assert.equal(result.title, TITLE)
+  assert.equal(gh.merges.length, 0)
+  assert.ok(gh.calls.every((c) => c.method === 'GET' && c.auth === 'Bearer run-token'))
+  assert.ok(gh.calls.some((c) => c.path === `/repos/${REPO}/commits/${HEAD}/statuses`))
+  assert.ok(lines.some((l) => /^Merge #32 at 65cf44f: /.test(l)))
+})
+
+test('merge squash-merges once, pinned to the decided head SHA, with the merge App token', async () => {
+  const gh = fakeGitHub()
+  const { result, lines } = await runMerge(gh)
+  assert.equal(result.merged, true)
   assert.equal(gh.merges.length, 1)
   assert.deepEqual(gh.merges[0], {
     path: `/repos/${REPO}/pulls/32/merge`,
     body: { merge_method: 'squash', sha: HEAD, commit_title: `${TITLE} (#32)` },
   })
-  assert.ok(gh.calls.every((c) => c.auth === 'Bearer app-token'))
-  assert.ok(lines.some((l) => /^Merging #32 at 65cf44f: /.test(l)))
-  assert.ok(lines.some((l) => /^Merged #32/.test(l)))
+  assert.deepEqual(gh.calls.map((c) => [c.method, c.auth]), [['PUT', 'Bearer app-token']])
+  assert.ok(lines.some((l) => /^Merged #32 at 65cf44f/.test(l)))
+  // A title can't carry a newline into the commit.
+  const gh2 = fakeGitHub()
+  await runMerge(gh2, { title: 'a\nb' })
+  assert.equal(gh2.merges[0].body.commit_title, 'a b (#32)')
 })
 
-test('main turns a refused merge (405, no bypass yet) into a warning, not a crash', async () => {
+test('merge turns a refused merge (405, no bypass yet, or the head moved) into a warning, not a crash', async () => {
   const gh = fakeGitHub({ mergeStatus: 405, mergeBody: { message: 'Repository rule violations found' } })
-  const { result, lines } = await runMain(gh)
+  const { result, lines } = await runMerge(gh)
   assert.equal(result.merged, false)
   assert.equal(result.refused, true)
   assert.equal(gh.merges.length, 1)
   assert.ok(lines.some((l) => l.startsWith('::warning::GitHub refused the merge of #32 (405: Repository rule violations found)')))
 })
 
-test('main crashes on a server error from the merge, so the run shows red', async () => {
-  await assert.rejects(runMain(fakeGitHub({ mergeStatus: 502, mergeBody: { message: 'Bad Gateway' } })), /merging #32: 502/)
+test('merge crashes on a server error, so the run shows red, and checks its inputs', async () => {
+  await assert.rejects(runMerge(fakeGitHub({ mergeStatus: 502, mergeBody: { message: 'Bad Gateway' } })), /merging #32: 502/)
+  await assert.rejects(runMerge(fakeGitHub(), { pr: Number('') }), /isn't a PR number/)
+  await assert.rejects(runMerge(fakeGitHub(), { sha: 'abc' }), /isn't a 40-character commit SHA/)
 })
 
-test('main logs a "no" and never merges', async () => {
+test('decide logs a "no"', async () => {
   const gh = fakeGitHub({ files: [{ filename: 'package.json' }, { filename: 'pnpm-lock.yaml' }] })
-  const { result, lines } = await runMain(gh)
-  assert.equal(result.merged, false)
+  const { result, lines } = await runDecide(gh)
+  assert.equal(result.merge, false)
   assert.equal(gh.merges.length, 0)
   assert.match(lines[0], /^Not merging #32: it changes package\.json, pnpm-lock\.yaml/)
 })
 
-test('main refuses when the PR has moved past the event commit', async () => {
+test('decide refuses when the PR has moved past the event commit', async () => {
   const gh = fakeGitHub({ prOver: { head: { ref: BRANCH, sha: 'c3'.repeat(20), repo: { full_name: REPO } } } })
-  const { result } = await runMain(gh)
-  assert.equal(result.merged, false)
+  const { result } = await runDecide(gh)
+  assert.equal(result.merge, false)
   assert.match(result.reason, /checks were read for 65cf44f, not its head c3c3c3c/)
-  assert.equal(gh.merges.length, 0)
 })
 
-test('main finds no PR for another branch or commit, and checks its inputs', async () => {
+test('decide finds no PR for another branch or commit, and checks its inputs', async () => {
   const gh = fakeGitHub()
-  assert.match((await runMain(gh, { branch: 'renovate/other' })).result.reason, /no open PR from renovate\/other/)
-  assert.match((await runMain(gh, { sha: OLD })).result.reason, /no open PR/)
-  assert.match((await runMain(gh, { branch: 'main' })).result.reason, /main is not a renovate\/ branch/)
-  assert.equal(gh.merges.length, 0)
-  await assert.rejects(runMain(gh, { sha: 'abc' }), /isn't a 40-character commit SHA/)
-  await assert.rejects(runMain(gh, { repo: 'not a repo' }), /isn't owner\/name/)
+  assert.match((await runDecide(gh, { branch: 'renovate/other' })).result.reason, /no open PR from renovate\/other/)
+  assert.match((await runDecide(gh, { sha: OLD })).result.reason, /no open PR/)
+  assert.match((await runDecide(gh, { branch: 'main' })).result.reason, /main is not a renovate\/ branch/)
+  await assert.rejects(runDecide(gh, { sha: 'abc' }), /isn't a 40-character commit SHA/)
+  await assert.rejects(runDecide(gh, { repo: 'not a repo' }), /isn't owner\/name/)
 })
 
 // The workflow: never the PR's code, the App token for this repo alone, and nothing from the event spliced into a shell.
@@ -297,7 +413,9 @@ test('merge-renovate.yml is a reusable workflow taking the merge App as two secr
   assert.match(wf, /\non:\n  workflow_call:\n/)
   assert.match(wf, /\n    secrets:\n      MERGE_APP_CLIENT_ID:\n[^]*?required: true\n      MERGE_APP_KEY:\n[^]*?required: true\n/)
   assert.match(wf, /\npermissions: \{\}\n/)
-  assert.match(wf, /\n    permissions:\n      contents: read\n      actions: read\n    steps:\n/)
+  assert.match(wf, /\n    permissions:\n      contents: read\n      actions: read\n      pull-requests: read\n      checks: read\n      statuses: read\n    steps:\n/)
+  assert.match(wf, /\n      extra-checks:\n[^]*?default: ''\n/)
+  assert.doesNotMatch(wf, /required-checks:/)
   assert.doesNotMatch(wf, /write-all|id-token|pull_request_target/)
 })
 
@@ -308,30 +426,43 @@ test('merge-renovate.yml checks out only CoderizeHQ/actions at its own commit, n
   assert.match(checkouts[0], /ref: \$\{\{ steps\.self\.outputs\.sha \}\}\n/)
   assert.match(checkouts[0], /persist-credentials: false\n/)
   assert.doesNotMatch(wf, /head_sha \}\}\n\s+path|ref: \$\{\{ github\.event\.workflow_run/)
-  assert.match(wf, /\n        run: node actions\/scripts\/mergeRenovate\.mjs\n/)
+  assert.equal(wf.match(/\n        run: node actions\/scripts\/mergeRenovate\.mjs\n/g).length, 2)
 })
 
-test('merge-renovate.yml mints the App token for the caller repo alone, with the least it needs', () => {
+test('merge-renovate.yml decides on the run token, and mints the App token only for a yes, for the merge alone', () => {
+  const step = (name) => new RegExp(`- name: ${name}\\n((?: {8}.+\\n)+)`).exec(wf)?.[1] ?? ''
+  const decideStep = step('Decide')
+  assert.match(decideStep, /id: decide\n/)
+  assert.match(decideStep, /MODE: decide\n/)
+  assert.match(decideStep, /GH_TOKEN: \$\{\{ github\.token \}\}\n/)
+  assert.doesNotMatch(decideStep, /secrets\.|steps\.app/)
+
   const app = /uses: actions\/create-github-app-token@[0-9a-f]{40} # v\d+\.\d+\.\d+\n((?: {8}.+\n)+)/.exec(wf)
   assert.ok(app, 'create-github-app-token is pinned by SHA')
   assert.deepEqual(
     app[1].trim().split('\n').map((l) => l.trim()),
     [
       'id: app',
+      "if: steps.decide.outputs.merge == 'true'",
       'with:',
       'client-id: ${{ secrets.MERGE_APP_CLIENT_ID }}',
       'private-key: ${{ secrets.MERGE_APP_KEY }}',
       'owner: ${{ github.repository_owner }}',
       'repositories: ${{ github.event.repository.name }}',
       'permission-contents: write',
-      'permission-pull-requests: read',
-      'permission-checks: read',
-      'permission-statuses: read',
     ],
   )
-  // The token is minted after the checkout and the Node setup, and only the merge step gets it.
-  assert.ok(wf.indexOf('create-github-app-token') > wf.indexOf('actions/checkout'))
+  const mergeStep = step('Merge')
+  assert.match(mergeStep, /if: steps\.decide\.outputs\.merge == 'true'\n/)
+  assert.match(mergeStep, /MODE: merge\n/)
+  assert.match(mergeStep, /GH_TOKEN: \$\{\{ steps\.app\.outputs\.token \}\}\n/)
+  assert.match(mergeStep, /HEAD_SHA: \$\{\{ github\.event\.workflow_run\.head_sha \}\}\n/)
+  // In order: decide, then the token, then the merge; only the merge step gets the token.
+  assert.ok(wf.indexOf('- name: Decide') < wf.indexOf('create-github-app-token'))
+  assert.ok(wf.indexOf('create-github-app-token') < wf.indexOf('- name: Merge'))
   assert.equal(wf.match(/steps\.app\.outputs\.token/g).length, 1)
+  // Outside the header's caller example, the App's secrets appear only in the token step.
+  assert.equal(wf.split('\n').filter((l) => !l.startsWith('#') && l.includes('secrets.MERGE_APP_')).length, 2)
 })
 
 test('merge-renovate.yml runs only for a successful pull_request run of a renovate/ branch in this repo', () => {

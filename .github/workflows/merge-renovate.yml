@@ -15,11 +15,14 @@ name: merge-renovate
 #       permissions:
 #         contents: read
 #         actions: read
+#         pull-requests: read
+#         checks: read
+#         statuses: read
 #       secrets:
 #         MERGE_APP_CLIENT_ID: ${{ secrets.MERGE_APP_CLIENT_ID }}
 #         MERGE_APP_KEY: ${{ secrets.MERGE_APP_KEY }}
-# `required-checks` (comma-separated) defaults to the `sites` ruleset's two, "ci / ci-site" and "axe / axe";
-# renovate/stability-days is always required as well.
+# The `sites` ruleset's two checks, "ci / ci-site" and "axe / axe", and Renovate's renovate/stability-days status are
+# always required; `extra-checks` (comma-separated) can only add GitHub Actions checks to them.
 #
 # Inert until James creates the merge App (its client ID and private key, as the two secrets) and platform adds it as a
 # pull_request-mode bypass actor on the `sites` ruleset: without the secrets the token step fails and nothing merges;
@@ -28,17 +31,17 @@ name: merge-renovate
 # A workflow_run run is trusted: it runs the caller's workflow from the default branch, with its secrets, never the
 # PR's. So this never checks out or runs the PR's code. It loads only this repo's scripts, at the commit of this file the
 # run uses, and decides from GitHub's API alone (scripts/mergeRenovate.mjs: Renovate's App, a renovate/ branch in the
-# same repo into the default branch, pnpm-lock.yaml alone, Renovate's own verified commits, a minor or patch update by
-# title and body, every required check green on the PR's current head). The merge is a squash pinned to that head SHA.
-# The merge App's token is minted for the caller's repository alone, with contents: write (the merge) and read access to
-# pull requests, checks and statuses; the run's own token only reads which commit of this file the run uses.
+# same repo into main, pnpm-lock.yaml alone, Renovate's own verified commits, a minor or patch upgrade by title and body,
+# every required check green on the PR's current head). The decision runs on the run's own read-only token. Only a "yes"
+# mints the merge App's token, for the caller's repository alone with contents: write and nothing else, and its one use
+# is the merge: a squash pinned to the decided head SHA.
 on:
   workflow_call:
     inputs:
-      required-checks:
-        description: The checks the PR's head commit must have passed, comma-separated (renovate/stability-days is always added)
+      extra-checks:
+        description: GitHub Actions checks to require besides "ci / ci-site", "axe / axe" and renovate/stability-days, comma-separated
         type: string
-        default: ci / ci-site,axe / axe
+        default: ''
     # Named like the caller's repository or organization secrets, so a caller can pass them one by one or with
     # `secrets: inherit`.
     secrets:
@@ -68,6 +71,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
+      checks: read
+      statuses: read
     steps:
       # A reusable workflow can't see its own ref, so ask GitHub which commit of this file the run uses, and load the
       # script from that same commit.
@@ -98,26 +104,39 @@ jobs:
           install: false
           working-directory: actions
 
-      # Minted last, for the caller's repository alone, with only what the decision and the merge need.
+      # The decision, on the run's own read-only token. The event's head SHA and branch reach the script as environment only.
+      # A "no" exits 0 with merge=false.
+      - name: Decide
+        id: decide
+        env:
+          MODE: decide
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EXTRA_CHECKS: ${{ inputs.extra-checks }}
+        run: node actions/scripts/mergeRenovate.mjs
+
+      # Minted only for a "yes", for the caller's repository alone, with only what the merge needs.
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app
+        if: steps.decide.outputs.merge == 'true'
         with:
           client-id: ${{ secrets.MERGE_APP_CLIENT_ID }}
           private-key: ${{ secrets.MERGE_APP_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
-          permission-pull-requests: read
-          permission-checks: read
-          permission-statuses: read
 
-      # The event's head SHA and branch reach the script as environment only. A "no" exits 0, and so does a merge GitHub
-      # refuses (a warning).
-      - name: Merge if it passes
+      # The merge alone, pinned to the head SHA the decision passed: a push since then makes GitHub refuse it. A refusal
+      # (a 4xx) exits 0 with a warning.
+      - name: Merge
+        if: steps.decide.outputs.merge == 'true'
         env:
+          MODE: merge
           GH_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          REQUIRED_CHECKS: ${{ inputs.required-checks }}
+          PR: ${{ steps.decide.outputs.pr }}
+          TITLE: ${{ steps.decide.outputs.title }}
         run: node actions/scripts/mergeRenovate.mjs

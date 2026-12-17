@@ -1,25 +1,28 @@
-// merge-renovate's step (W-3413, fleet policy): merges a site's Renovate PR for a minor or patch update as soon as its
-// CI has passed, instead of waiting for Renovate's next run to merge it. It runs as the merge App, whose token the
-// workflow mints for the site repo alone, on the commit a site-checks run just passed (the workflow_run event's head
-// SHA and branch). It reads only GitHub's API and never the PR's code.
+// merge-renovate's two steps (W-3413, fleet policy): merge a site's Renovate PR for a minor or patch update as soon as
+// its CI has passed, instead of waiting for Renovate's next run to merge it. MODE=decide runs on the run's own read-only
+// token, on the commit a site-checks run just passed (the workflow_run event's head SHA and branch), and only says
+// whether to merge (step outputs merge, pr, title). Only then does the workflow mint the merge App's token, and
+// MODE=merge uses it for the one merge call. Neither reads anything but GitHub's API; neither touches the PR's code.
 //
 // decide() merges only when every one of these holds, and says why not otherwise:
 // - the PR was opened by Renovate's App (coderizehq-renovate[bot], checked by login and, where the API gives it, user ID)
-//   from a renovate/ branch in the same repository (no fork), into the default branch, and is open and not a draft;
+//   from a renovate/ branch in the same repository (no fork), into main, and is open and not a draft;
 // - it changes exactly one file, pnpm-lock.yaml, and every commit on it is Renovate's own verified commit (a push by
 //   anyone else onto Renovate's branch takes it out of this path, as it takes it out of Renovate's own automerge);
 // - its title and body say a minor or patch update: a title "update [dependency] X to vA.B.C" or "update all non-major
-//   dependencies", and an update table whose every Change is `a.b.c` → `x.y.z` within the same major (and, for 0.x, the
-//   same minor, as release-check's isMinorOrPatch reads it). Anything it can't read that way (a major, a range, a
-//   digest, lock-file maintenance, a truncated body) is left for Renovate and James;
-// - on the PR's current head commit, every required check (the caller's list plus renovate/stability-days) succeeded,
-//   and no other check or status is failing or still running (a required check run must be GitHub Actions').
-// The merge is a squash pinned to that head commit (the REST merge's `sha`), so a push after the decision makes GitHub
+//   dependencies", and an update table whose every Change is `a.b.c` → `x.y.z`, strictly newer and within the same
+//   major (and, for 0.x, the same minor, as release-check's isMinorOrPatch reads it). Anything it can't read that way (a
+//   major, a downgrade, a range, a digest, lock-file maintenance, a truncated body) is left for Renovate and James;
+// - on the PR's current head commit, the `sites` ruleset's checks (ci / ci-site, axe / axe) and any the caller adds
+//   succeeded as GitHub Actions check runs, renovate/stability-days' latest status is a success that Renovate's App set,
+//   and no other check or status is failing or still running. A same-named status, a run from another App or with no
+//   App, or a check run named like Renovate's status stands in for none of them.
+// The merge is a squash pinned to the decided head commit (the REST merge's `sha`), so a push after the decision makes GitHub
 // refuse it. A "no" is a normal outcome (exit 0). So is a merge GitHub refuses (a 4xx, e.g. 405 until the merge App is a
 // bypass actor on the `sites` ruleset): a warning, and Renovate's next run merges the PR as before.
 
 import { RENOVATE_ID, isMinorOrPatch } from '../release-check/dependencyCheck.mjs'
-import { runIfMain, summary } from './lib/report.mjs'
+import { output, runIfMain, summary } from './lib/report.mjs'
 
 /** Renovate's App as the REST API (`[bot]`) and gh (`app/`) name it. */
 export const RENOVATE_LOGINS = new Set(['coderizehq-renovate[bot]', 'app/coderizehq-renovate'])
@@ -27,8 +30,14 @@ export const RENOVATE_LOGINS = new Set(['coderizehq-renovate[bot]', 'app/coderiz
 /** Renovate's own status: the update's release is older than minimumReleaseAge. Always required. */
 export const STABILITY = 'renovate/stability-days'
 
-/** What the `sites` ruleset requires of every site PR (site-checks.yml). */
+/** What the `sites` ruleset requires of every site PR (site-checks.yml). Always required; a caller may only add. */
 export const DEFAULT_REQUIRED = ['ci / ci-site', 'axe / axe']
+
+/** The base branch a merged PR must target, whatever the repository's default branch is. */
+export const BASE = 'main'
+
+/** GitHub Actions' App, which runs the required checks. */
+const ACTIONS_APP = 'github-actions'
 
 const OK_CONCLUSIONS = new Set(['success', 'skipped', 'neutral'])
 const SEMVER = /^\d+\.\d+\.\d+$/
@@ -37,17 +46,26 @@ const SHA = /^[0-9a-f]{40}$/
 const short = (sha) => String(sha ?? '').slice(0, 7)
 
 /**
- * The required check names from the workflow's `required-checks` input: comma-separated, blanks dropped.
+ * The GitHub Actions checks a PR's head must have passed: the `sites` ruleset's two, plus the workflow's `extra-checks`
+ * input (comma-separated, blanks dropped). The input can only add: it never removes a ruleset check. Renovate's
+ * stability status is required separately, as a status (checkProblems), so it is never one of these.
  * @param {string | undefined} text
  * @returns {string[]}
  */
-export function parseRequired(text) {
-  const names = String(text ?? '')
+export function requiredChecks(text) {
+  const extra = String(text ?? '')
     .split(',')
     .map((s) => s.trim())
-    .filter(Boolean)
-  if (names.length === 0) throw new Error('required-checks names no check')
-  return [...new Set(names)]
+    .filter((s) => s && s !== STABILITY)
+  return [...new Set([...DEFAULT_REQUIRED, ...extra])]
+}
+
+/** Whether plain version `to` (a.b.c) is strictly newer than `from`. */
+export function isNewer(from, to) {
+  const a = String(from).split('.').map(Number)
+  const b = String(to).split('.').map(Number)
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return b[i] > a[i]
+  return false
 }
 
 // Renovate's titles (base.json: semantic commits, type chore). A major names only the new major ("to v3") or says
@@ -128,6 +146,7 @@ export function updateProblem(title, body) {
     if (r.type && r.type !== 'minor' && r.type !== 'patch') return `${r.name} is a ${r.type} update`
     if (!SEMVER.test(r.from) || !SEMVER.test(r.to)) return `${r.name} ${r.from} → ${r.to} isn't between two plain versions`
     if (r.from.split('.')[0] !== r.to.split('.')[0]) return `${r.name} ${r.from} → ${r.to} is a major update`
+    if (!isNewer(r.from, r.to)) return `${r.name} ${r.from} → ${r.to} is not an upgrade`
     if (!isMinorOrPatch(r.from, r.to)) return `${r.name} ${r.from} → ${r.to} is not a minor or patch update`
   }
   if (t.kind === 'single' && !parsed.rows.every((r) => r.to === t.version)) {
@@ -138,49 +157,71 @@ export function updateProblem(title, body) {
 
 /**
  * @typedef {{ name: string, status: string, conclusion: string | null, app?: string | null }} CheckRun the app is its App's slug
- * @typedef {{ context: string, state: string }} Status
+ * @typedef {{ context: string, state: string, creatorId?: number | null }} Status the latest status of each context
  * @typedef {{ sha: string, runs: CheckRun[], statuses: Status[] }} Checks the check runs and statuses read for `sha`
  */
+
+/**
+ * The latest status of each context, from GitHub's list of a commit's statuses (newest first).
+ * @param {{ context: string, state: string, creator?: { id?: number } | null }[]} list
+ * @returns {Status[]}
+ */
+export function latestStatuses(list) {
+  const seen = new Map()
+  for (const s of list ?? []) {
+    if (!seen.has(s.context)) seen.set(s.context, { context: s.context, state: s.state, creatorId: s.creator?.id ?? null })
+  }
+  return [...seen.values()]
+}
 
 /**
  * Why a head commit's checks don't allow the merge, or [] when they do.
  * @param {string} headSha the PR's current head
  * @param {Checks} checks
- * @param {string[]} required the caller's required checks; renovate/stability-days is added
+ * @param {string[]} required GitHub Actions checks to require; the `sites` ruleset's two are always added
  * @returns {string[]}
  */
 export function checkProblems(headSha, checks, required) {
   if (checks?.sha !== headSha) return [`its checks were read for ${short(checks?.sha)}, not its head ${short(headSha)}`]
   const problems = []
-  const names = [...new Set([...required, STABILITY])]
+  const names = [...new Set([...DEFAULT_REQUIRED, ...required])].filter((n) => n !== STABILITY)
   for (const name of names) {
+    // The ruleset's checks are GitHub Actions jobs: a same-named status, or a run from another App or none, proves nothing.
+    if (checks.statuses.some((s) => s.context === name)) problems.push(`required check ${name} is also a commit status, not only a GitHub Actions run`)
     const runs = checks.runs.filter((r) => r.name === name)
-    const statuses = checks.statuses.filter((s) => s.context === name)
-    if (runs.length === 0 && statuses.length === 0) {
+    if (runs.length === 0) {
       problems.push(`required check ${name} hasn't reported on ${short(headSha)}`)
       continue
     }
     for (const r of runs) {
-      // The ruleset's checks are GitHub Actions jobs; a same-named check from another App proves nothing.
-      if (r.app && r.app !== 'github-actions') problems.push(`required check ${name} comes from ${r.app}, not GitHub Actions`)
+      if (r.app !== ACTIONS_APP) problems.push(`required check ${name} comes from ${r.app ?? 'no App'}, not GitHub Actions`)
       else if (r.status !== 'completed') problems.push(`required check ${name} is ${r.status}`)
       else if (r.conclusion !== 'success') problems.push(`required check ${name} is ${r.conclusion}`)
     }
-    for (const s of statuses) if (s.state !== 'success') problems.push(`required status ${name} is ${s.state}`)
+  }
+  // Renovate's own status, set by Renovate's App: a check run of that name, or a status anyone else set, is not it.
+  if (checks.runs.some((r) => r.name === STABILITY)) problems.push(`${STABILITY} is a check run, not only Renovate's status`)
+  const stability = checks.statuses.filter((s) => s.context === STABILITY)
+  if (stability.length === 0) problems.push(`required status ${STABILITY} hasn't reported on ${short(headSha)}`)
+  for (const s of stability) {
+    if (s.creatorId !== RENOVATE_ID) problems.push(`required status ${STABILITY} was set by ${s.creatorId ?? 'an unknown creator'}, not Renovate's App`)
+    else if (s.state !== 'success') problems.push(`required status ${STABILITY} is ${s.state}`)
   }
   for (const r of checks.runs) {
-    if (names.includes(r.name)) continue
+    if (names.includes(r.name) || r.name === STABILITY) continue
     if (r.status !== 'completed') problems.push(`check ${r.name} is ${r.status}`)
     else if (!OK_CONCLUSIONS.has(r.conclusion)) problems.push(`check ${r.name} is ${r.conclusion}`)
   }
-  for (const s of checks.statuses) if (!names.includes(s.context) && s.state !== 'success') problems.push(`status ${s.context} is ${s.state}`)
+  for (const s of checks.statuses) {
+    if (!names.includes(s.context) && s.context !== STABILITY && s.state !== 'success') problems.push(`status ${s.context} is ${s.state}`)
+  }
   return problems
 }
 
 /**
  * @typedef {{ number: number, state: string, draft: boolean, title: string, body: string | null,
  *   author: { login: string, id?: number | null }, headRef: string, headSha: string, headRepo: string | null,
- *   baseRepo: string, baseRef: string, defaultBranch: string, files: string[],
+ *   baseRepo: string, baseRef: string, files: string[],
  *   commits: { authorId: number | null, verified: boolean }[] }} Pr
  */
 
@@ -199,7 +240,7 @@ export function decide(pr, checks, required) {
   if (pr.draft) reasons.push('it is a draft')
   if (!String(pr.headRef ?? '').startsWith('renovate/')) reasons.push(`its branch ${pr.headRef} is not a renovate/ branch`)
   if (!pr.headRepo || pr.headRepo !== pr.baseRepo) reasons.push(`it comes from another repository (${pr.headRepo ?? 'a deleted one'})`)
-  if (!pr.defaultBranch || pr.baseRef !== pr.defaultBranch) reasons.push(`it targets ${pr.baseRef}, not the default branch ${pr.defaultBranch}`)
+  if (pr.baseRef !== BASE) reasons.push(`it targets ${pr.baseRef || 'no branch'}, not ${BASE}`)
   if (pr.files.length !== 1 || pr.files[0] !== 'pnpm-lock.yaml') {
     reasons.push(`it changes ${pr.files.join(', ') || 'no files'}, not pnpm-lock.yaml alone`)
   }
@@ -277,24 +318,23 @@ export function prFacts(raw, files, commits) {
     headRepo: raw.head?.repo?.full_name ?? null,
     baseRepo: raw.base?.repo?.full_name ?? '',
     baseRef: raw.base?.ref ?? '',
-    defaultBranch: raw.base?.repo?.default_branch ?? '',
     files: files.map((f) => f.filename),
     commits: commits.map((c) => ({ authorId: c.author?.id ?? null, verified: Boolean(c.commit?.verification?.verified) })),
   }
 }
 
 /**
- * Finds the open PR whose head is `sha` on `branch`, decides, and merges it when it passes.
+ * Finds the open PR whose head is `sha` on `branch` and decides whether to merge it. Never merges: it runs on a
+ * read-only token, and the workflow mints the merge App's token only when this says yes.
  * @param {{ api: ReturnType<typeof githubApi>, repo: string, sha: string, branch: string, required: string[],
  *   log?: (line: string) => void }} opts
- * @returns {Promise<{ merged: boolean, pr: number | null, reason: string, refused?: boolean }>}
+ * @returns {Promise<{ merge: boolean, pr: number | null, title?: string, reason: string }>}
  */
-export async function mergeRenovate({ api, repo, sha, branch, required, log = console.log }) {
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo ?? '')) throw new Error(`${repo || 'the repository'} isn't owner/name`)
-  if (!SHA.test(sha ?? '')) throw new Error(`${sha || 'the head SHA'} isn't a 40-character commit SHA`)
+export async function decideRenovate({ api, repo, sha, branch, required, log = console.log }) {
+  checkTarget(repo, sha)
   const no = (reason, pr = null) => {
     log(`Not merging${pr ? ` #${pr}` : ''}: ${reason}`)
-    return { merged: false, pr, reason }
+    return { merge: false, pr, reason }
   }
   if (!String(branch ?? '').startsWith('renovate/')) return no(`${branch || 'the branch'} is not a renovate/ branch`)
 
@@ -305,39 +345,67 @@ export async function mergeRenovate({ api, repo, sha, branch, required, log = co
 
   const raw = await api.get(`/repos/${repo}/pulls/${number}`)
   if (!raw) return no('the PR could not be read', number)
-  const [files, commits, runs, status] = await Promise.all([
+  const [files, commits, runs, statuses] = await Promise.all([
     api.all(`/repos/${repo}/pulls/${number}/files`),
     api.all(`/repos/${repo}/pulls/${number}/commits`),
     api.all(`/repos/${repo}/commits/${sha}/check-runs`, (p) => p?.check_runs ?? []),
-    api.get(`/repos/${repo}/commits/${sha}/status?per_page=100`),
+    api.all(`/repos/${repo}/commits/${sha}/statuses`),
   ])
   const pr = prFacts(raw, files, commits)
   const checks = {
     sha,
     runs: runs.map((r) => ({ name: r.name, status: r.status, conclusion: r.conclusion ?? null, app: r.app?.slug ?? null })),
-    statuses: (status?.statuses ?? []).map((s) => ({ context: s.context, state: s.state })),
+    statuses: latestStatuses(statuses),
   }
   const verdict = decide(pr, checks, required)
   if (!verdict.merge) return no(verdict.reason, number)
+  log(`Merge #${number} at ${short(pr.headSha)}: ${verdict.reason}`)
+  return { merge: true, pr: number, title: pr.title, reason: verdict.reason }
+}
 
-  log(`Merging #${number} at ${short(pr.headSha)}: ${verdict.reason}`)
-  const res = await api.merge(repo, number, pr.headSha, pr.title)
+/** Throws unless `repo` is owner/name and `sha` a full commit SHA. */
+function checkTarget(repo, sha) {
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo ?? '')) throw new Error(`${repo || 'the repository'} isn't owner/name`)
+  if (!SHA.test(sha ?? '')) throw new Error(`${sha || 'the head SHA'} isn't a 40-character commit SHA`)
+}
+
+/**
+ * Squash-merges PR `pr` pinned to `sha`, the head decideRenovate passed, as the merge App. A merge GitHub refuses (a
+ * 4xx: the head moved, or no bypass yet) is a warning; a server error throws.
+ * @param {{ api: ReturnType<typeof githubApi>, repo: string, pr: number, sha: string, title: string,
+ *   log?: (line: string) => void }} opts
+ * @returns {Promise<{ merged: boolean, pr: number, reason: string, refused?: boolean }>}
+ */
+export async function mergeRenovate({ api, repo, pr, sha, title, log = console.log }) {
+  checkTarget(repo, sha)
+  if (!Number.isInteger(pr) || pr <= 0) throw new Error(`${pr} isn't a PR number`)
+  const res = await api.merge(repo, pr, sha, String(title ?? '').replace(/[\r\n]+/g, ' ').trim() || `Merge #${pr}`)
   if (res.status >= 200 && res.status < 300 && res.body?.merged !== false) {
-    log(`Merged #${number} (${res.body?.sha ?? 'squash'})`)
-    return { merged: true, pr: number, reason: verdict.reason }
+    log(`Merged #${pr} at ${short(sha)} (${res.body?.sha ?? 'squash'})`)
+    return { merged: true, pr, reason: `squash-merged at ${short(sha)}` }
   }
   if (res.status >= 400 && res.status < 500) {
-    const why = `GitHub refused the merge of #${number} (${res.status}${res.body?.message ? `: ${res.body.message}` : ''}); Renovate's next run will merge it`
+    const why = `GitHub refused the merge of #${pr} (${res.status}${res.body?.message ? `: ${res.body.message}` : ''}); Renovate's next run will merge it`
     log(`::warning::${why}`)
-    return { merged: false, pr: number, reason: why, refused: true }
+    return { merged: false, pr, reason: why, refused: true }
   }
-  throw new Error(`merging #${number}: ${res.status}${res.body?.message ? ` ${res.body.message}` : ''}`)
+  throw new Error(`merging #${pr}: ${res.status}${res.body?.message ? ` ${res.body.message}` : ''}`)
 }
 
 runIfMain(import.meta.url, async () => {
-  const { GH_TOKEN: token, REPO: repo, HEAD_SHA: sha, HEAD_BRANCH: branch, REQUIRED_CHECKS: requiredText } = process.env
-  if (!token) throw new Error('GH_TOKEN (the merge App token) is not set')
-  const result = await mergeRenovate({ api: githubApi(token), repo, sha, branch, required: parseRequired(requiredText) })
-  const pr = result.pr ? `#${result.pr}` : 'No PR'
-  summary(result.merged ? `Merged ${pr}: ${result.reason}` : `${pr} not merged: ${result.reason}`)
+  const { MODE: mode, GH_TOKEN: token, REPO: repo, HEAD_SHA: sha, HEAD_BRANCH: branch } = process.env
+  if (!token) throw new Error('GH_TOKEN is not set')
+  const api = githubApi(token)
+  if (mode === 'decide') {
+    const result = await decideRenovate({ api, repo, sha, branch, required: requiredChecks(process.env.EXTRA_CHECKS) })
+    output('merge', String(result.merge))
+    output('pr', result.merge ? String(result.pr) : '')
+    output('title', result.merge ? result.title.replace(/[\r\n]+/g, ' ') : '')
+    if (!result.merge) summary(`${result.pr ? `#${result.pr}` : 'No PR'} not merged: ${result.reason}`)
+  } else if (mode === 'merge') {
+    const result = await mergeRenovate({ api, repo, pr: Number(process.env.PR), sha, title: process.env.TITLE })
+    summary(result.merged ? `Merged #${result.pr}: ${result.reason}` : `#${result.pr} not merged: ${result.reason}`)
+  } else {
+    throw new Error(`MODE is ${mode || 'not set'}, not decide or merge`)
+  }
 })
