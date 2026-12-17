@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.24.0](https://github.com/CoderizeHQ/actions/compare/v1.23.3...v1.24.0) (2026-12-17)
+
+
+### Features
+
+* merge Renovate's green minor and patch site PRs as soon as CI passes (fleet policy, W-3413) ([#117](https://github.com/CoderizeHQ/actions/issues/117)) ([ccf4fc7](https://github.com/CoderizeHQ/actions/commit/ccf4fc7509ed829b503e4a658bc0286c6c9c5a02))
+
 ## [1.23.3](https://github.com/CoderizeHQ/actions/compare/v1.23.2...v1.23.3) (2026-12-17)
 
 
