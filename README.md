@@ -284,7 +284,10 @@ still names the run's own commit, which the deploy role trusts as before.
 1. `verify` (no AWS), through GitHub's API:
    - a version tag `vX.Y.Z`: `release-check` (the release App's merged `release-please--` PR whose merge commit is the
      tagged commit, opened by the release App, release files only, James's approval at its final commit, and the
-     GitHub release made by the release App);
+     GitHub release made by the release App). James's approval is his GitHub review at the head, or (B375) his Approve
+     on the work ledger's Releases page, which shows as the release App's own merge of the PR: the App merges only in
+     platform's release-approvals job, on the ledger's message, at the head he approved. A request for changes at the
+     head still refuses it;
    - `refs/heads/main` (the weekly dependency run): `release-check/dependencyCheck.mjs`. Every commit since the last
      version release up to the run's commit must be the squash of a Renovate App PR from `renovate/**` with only
      Renovate's verified commits, changing only `pnpm-lock.yaml` (and for a pnpm update package.json's
