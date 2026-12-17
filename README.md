@@ -61,6 +61,7 @@ required workflow that isn't there blocks every PR it covers.
 | `build-app-image.yml` | an app repo, every PR and push to main | `app`, `package`, `entry`, `platforms` (`linux/arm64`; `linux/arm64,linux/amd64` also builds an amd64 image) | `contents: read`, `actions: read`, `id-token: write` | Builds the app's linux/arm64 image without Docker (crane on a pinned Node base); on main, `coderizehq-app-build-<app>` pushes it to ECR tagged with the commit. With `linux/amd64` the same layer also goes on the base image's amd64 variant (the workspace must install `x64` packages, or `current` on the x64 runner), pushed as `<sha>-amd64`. That role trusts only this file at `v1`/`v1.*`, from the app repo's main (platform `docs/apps.md`) |
 | `deploy-app.yml` | an app repo, version tag or main | `app` | `contents: read`, `actions: read`, `id-token: write` | `coderizehq-app-deploy-<app>` trusts only this file at `v1`/`v1.*`, in the `release` environment, from a version tag or main; it may only run the app's own deploy document on the app server, read and tag its own ECR repository, and find the server |
 | `tag-app-release.yml` | an app on x86-64 (Unraid), version tag | `app` | `contents: read`, `actions: read`, `id-token: write` | Deploys nothing: waits, as deploy-app does, for the tagged commit's `<sha>-amd64` image (build-app-image with `linux/amd64`), then tags it `vX.Y.Z-amd64`; a tag already there is kept. `coderizehq-app-release-<app>` (platform makes it) trusts only this file at `v1`/`v1.*`, in the `release` environment, from a version tag, and may only read and tag images in its own ECR repository (`ecr:DescribeImages`, `ecr:BatchGetImage`, `ecr:PutImage`) |
+| `merge-renovate.yml` | a site repo's `workflow_run` on `site-checks` completing, for `renovate/` branches (Merging Renovate's PRs) | `required-checks` (`ci / ci-site,axe / axe`; `renovate/stability-days` is always added); secrets `MERGE_APP_CLIENT_ID`, `MERGE_APP_KEY` (required) | `contents: read`, `actions: read` | No AWS. The merge App's token, minted for the caller repo alone (`contents: write`, `pull-requests`, `checks`, `statuses` read), squash-merges a Renovate minor or patch lockfile PR pinned to its head SHA once every required check passed; never checks out the PR. Inert until the App exists and is a bypass actor on the `sites` ruleset |
 | `ci-tofu.yml` | `platform-checks.yml` | `roots` (platform's three, `aws/live` planned at `-parallelism=30`); secrets `CLOUDFLARE_READ_TOKEN`, `PLATFORM_READ_APP_KEY` and the caller's variable `PLATFORM_READ_APP_CLIENT_ID` (all optional; `platform-checks.yml` passes only the Cloudflare token, and the `tofu` root is planned with the run's own token) | `contents: read`, `actions: read`, `id-token: write`, `pull-requests: write` | `coderizehq-infra-plan` in each account trusts only this file at `v1`/`v1.*`, from platform's PRs; it reads state and never writes or locks it |
 
 Role ARNs are always derived from `site` (`arn:aws:iam::798070830797:role/coderizehq-preview-deploy-<site>`,
@@ -519,7 +520,50 @@ Release's `notify` sends nothing in two cases (James, C2719 c), decided by `noti
 Every other failure emails as before: a publish error, any refusal that isn't a hold, and a job that fails outright.
 If the decide step can't read the runs, it emails.
 
-## Versions: releases, the canary and `v1`
+### Merging Renovate's PRs
+
+Fleet policy (W-3413). Renovate merges a site's minor and patch PRs itself (platform's `renovate/site.json`; its App
+may bypass the `sites` ruleset's review for its own PRs, B145), but only on its next run. `merge-renovate.yml` merges
+them as soon as their checks pass, as a dedicated merge App. A site repo calls it when `site-checks` finishes:
+
+```yaml
+on:
+  workflow_run:
+    workflows: [site-checks]
+    types: [completed]
+permissions: {}
+jobs:
+  merge:
+    if: github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_branch, 'renovate/')
+    uses: CoderizeHQ/actions/.github/workflows/merge-renovate.yml@v1
+    permissions:
+      contents: read
+      actions: read
+    secrets:
+      MERGE_APP_CLIENT_ID: ${{ secrets.MERGE_APP_CLIENT_ID }}
+      MERGE_APP_KEY: ${{ secrets.MERGE_APP_KEY }}
+```
+
+A `workflow_run` run uses the caller's workflow from the default branch, never the PR's, and the job never checks out
+the PR: it loads `scripts/mergeRenovate.mjs` from this repo at the workflow's own commit and decides from GitHub's API
+alone. It merges only when all of these hold, and logs why not otherwise (a "no" is a normal, green run):
+
+- the PR is Renovate's App's (`coderizehq-renovate[bot]`, by login and user ID), from a `renovate/` branch in the same
+  repository (no fork), into the default branch, open and not a draft;
+- it changes exactly `pnpm-lock.yaml`, and every commit on it is Renovate's own verified commit;
+- its title and update table say minor or patch: "update [dependency] X to vA.B.C" or "update all non-major
+  dependencies", every Change `a.b.c → x.y.z` within its major (and, for 0.x, its minor, as the weekly release reads
+  it). A major, a range, a digest, lock-file maintenance or a truncated body is left for Renovate and James;
+- on the PR's current head commit, every required check (`required-checks` plus `renovate/stability-days`) succeeded
+  and nothing else is failing or still running.
+
+The merge is a squash with the head SHA (`PUT …/pulls/<n>/merge` with `sha`), so a push after the decision makes GitHub
+refuse it. A merge GitHub refuses (a 4xx) is a warning, and Renovate's next run merges the PR as before.
+
+It is inert until James creates the merge App (client ID and private key, as the caller's `MERGE_APP_CLIENT_ID` and
+`MERGE_APP_KEY` secrets; the App needs Contents read and write, and Pull requests, Checks and Commit statuses read) and
+platform adds it as a pull_request-mode bypass actor on the `sites` ruleset, then writes the caller into the site files.
+
 
 Each merge to main is released by Release Please (`release-please-config.json`, `.release-please-manifest.json`),
 which platform's `release-bootstrap` workflow runs for this repo as the release App: it keeps a `chore(main): release
