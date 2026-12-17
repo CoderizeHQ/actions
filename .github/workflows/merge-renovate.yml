@@ -117,7 +117,8 @@ jobs:
           EXTRA_CHECKS: ${{ inputs.extra-checks }}
         run: node actions/scripts/mergeRenovate.mjs
 
-      # Minted only for a "yes", for the caller's repository alone, with only what the merge needs.
+      # Minted only for a "yes", for the caller's repository alone, with only what the merge needs: GitHub's REST merge
+      # takes an App token only with both Contents and Pull requests write.
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app
         if: steps.decide.outputs.merge == 'true'
@@ -127,9 +128,10 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
+          permission-pull-requests: write
 
       # The merge alone, pinned to the head SHA the decision passed: a push since then makes GitHub refuse it. A refusal
-      # (a 4xx) exits 0 with a warning.
+      # (405, 409, 422) exits 0 with a warning; a token GitHub won't accept (401, 403) fails the run.
       - name: Merge
         if: steps.decide.outputs.merge == 'true'
         env:

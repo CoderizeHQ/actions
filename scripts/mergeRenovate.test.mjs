@@ -376,6 +376,14 @@ test('merge turns a refused merge (405, no bypass yet, or the head moved) into a
   assert.ok(lines.some((l) => l.startsWith('::warning::GitHub refused the merge of #32 (405: Repository rule violations found)')))
 })
 
+test('merge crashes when GitHub won\'t take the token (401, 403), so a missing permission shows red', async () => {
+  await assert.rejects(
+    runMerge(fakeGitHub({ mergeStatus: 403, mergeBody: { message: 'Resource not accessible by integration' } })),
+    /merging #32: 403 Resource not accessible by integration \(the merge token needs Contents and Pull requests write\)/,
+  )
+  await assert.rejects(runMerge(fakeGitHub({ mergeStatus: 401, mergeBody: { message: 'Bad credentials' } })), /merging #32: 401/)
+})
+
 test('merge crashes on a server error, so the run shows red, and checks its inputs', async () => {
   await assert.rejects(runMerge(fakeGitHub({ mergeStatus: 502, mergeBody: { message: 'Bad Gateway' } })), /merging #32: 502/)
   await assert.rejects(runMerge(fakeGitHub(), { pr: Number('') }), /isn't a PR number/)
@@ -450,6 +458,7 @@ test('merge-renovate.yml decides on the run token, and mints the App token only 
       'owner: ${{ github.repository_owner }}',
       'repositories: ${{ github.event.repository.name }}',
       'permission-contents: write',
+      'permission-pull-requests: write',
     ],
   )
   const mergeStep = step('Merge')

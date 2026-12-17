@@ -19,7 +19,8 @@
 //   App, or a check run named like Renovate's status stands in for none of them.
 // The merge is a squash pinned to the decided head commit (the REST merge's `sha`), so a push after the decision makes GitHub
 // refuse it. A "no" is a normal outcome (exit 0). So is a merge GitHub refuses (a 4xx, e.g. 405 until the merge App is a
-// bypass actor on the `sites` ruleset): a warning, and Renovate's next run merges the PR as before.
+// bypass actor on the `sites` ruleset): a warning, and Renovate's next run merges the PR as before. A 401 or 403 is not:
+// the merge token lacks a permission (it needs Contents and Pull requests write), so the run fails where James sees it.
 
 import { RENOVATE_ID, isMinorOrPatch } from '../release-check/dependencyCheck.mjs'
 import { output, runIfMain, summary } from './lib/report.mjs'
@@ -371,7 +372,7 @@ function checkTarget(repo, sha) {
 
 /**
  * Squash-merges PR `pr` pinned to `sha`, the head decideRenovate passed, as the merge App. A merge GitHub refuses (a
- * 4xx: the head moved, or no bypass yet) is a warning; a server error throws.
+ * 4xx: the head moved, or no bypass yet) is a warning; a token GitHub won't accept (401, 403) or a server error throws.
  * @param {{ api: ReturnType<typeof githubApi>, repo: string, pr: number, sha: string, title: string,
  *   log?: (line: string) => void }} opts
  * @returns {Promise<{ merged: boolean, pr: number, reason: string, refused?: boolean }>}
@@ -383,6 +384,9 @@ export async function mergeRenovate({ api, repo, pr, sha, title, log = console.l
   if (res.status >= 200 && res.status < 300 && res.body?.merged !== false) {
     log(`Merged #${pr} at ${short(sha)} (${res.body?.sha ?? 'squash'})`)
     return { merged: true, pr, reason: `squash-merged at ${short(sha)}` }
+  }
+  if (res.status === 401 || res.status === 403) {
+    throw new Error(`merging #${pr}: ${res.status}${res.body?.message ? ` ${res.body.message}` : ''} (the merge token needs Contents and Pull requests write)`)
   }
   if (res.status >= 400 && res.status < 500) {
     const why = `GitHub refused the merge of #${pr} (${res.status}${res.body?.message ? `: ${res.body.message}` : ''}); Renovate's next run will merge it`
