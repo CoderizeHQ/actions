@@ -1,5 +1,5 @@
 name: release-check
-description: Refuses a release unless the release App made it from a merged Release Please PR James approved at its head, changing only the release files.
+description: Refuses a release unless the release App made it from a merged Release Please PR James approved at its head (his review, or his work-ledger approval, which the release App's own merge stands for), changing only the release files.
 
 inputs:
   ref:
