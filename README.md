@@ -62,6 +62,7 @@ required workflow that isn't there blocks every PR it covers.
 | `deploy-app.yml` | an app repo, version tag or main | `app` | `contents: read`, `actions: read`, `id-token: write` | `coderizehq-app-deploy-<app>` trusts only this file at `v1`/`v1.*`, in the `release` environment, from a version tag or main; it may only run the app's own deploy document on the app server, read and tag its own ECR repository, and find the server |
 | `tag-app-release.yml` | an app on x86-64 (Unraid), version tag | `app` | `contents: read`, `actions: read`, `id-token: write` | Deploys nothing: waits, as deploy-app does, for the tagged commit's `<sha>-amd64` image (build-app-image with `linux/amd64`), then tags it `vX.Y.Z-amd64`; a tag already there is kept. `coderizehq-app-release-<app>` (platform makes it) trusts only this file at `v1`/`v1.*`, in the `release` environment, from a version tag, and may only read and tag images in its own ECR repository (`ecr:DescribeImages`, `ecr:BatchGetImage`, `ecr:PutImage`) |
 | `merge-renovate.yml` | a site repo's `workflow_run` on `site-checks` completing, for `renovate/` branches (Merging Renovate's PRs) | `extra-checks` (none; `ci / ci-site`, `axe / axe` and `renovate/stability-days` are always required); secrets `MERGE_APP_CLIENT_ID`, `MERGE_APP_KEY` (required) | `contents: read`, `actions: read`, `pull-requests: read`, `checks: read`, `statuses: read` | No AWS. Decides on the run's own read-only token; only a yes mints the merge App's token, for the caller repo alone with `contents: write` and `pull-requests: write`, which squash-merges the Renovate minor or patch lockfile PR pinned to the decided head SHA. Never checks out the PR. Inert until the App exists and is a bypass actor on the `sites` ruleset |
+| `merge-release.yml` | a site's or app's `workflow_run` on its checks workflow completing, for `release-please--` branches (Merging release PRs) | none; secrets `MERGE_APP_CLIENT_ID`, `MERGE_APP_KEY` (required) | `contents: read`, `actions: read`, `pull-requests: read`, `checks: read`, `statuses: read` | No AWS. Fleet policy (W-3414). Decides on the run's own read-only token; only a yes mints the merge App's token (caller repo alone, `contents: write` and `pull-requests: write`), which squash-merges a `-web` or `-mono` repo's release PR pinned to the decided head SHA when James approved every change in it. Never checks out the PR. Inert until the App exists and is a bypass actor on the repo's ruleset |
 | `ci-tofu.yml` | `platform-checks.yml` | `roots` (platform's three, `aws/live` planned at `-parallelism=30`); secrets `CLOUDFLARE_READ_TOKEN`, `PLATFORM_READ_APP_KEY` and the caller's variable `PLATFORM_READ_APP_CLIENT_ID` (all optional; `platform-checks.yml` passes only the Cloudflare token, and the `tofu` root is planned with the run's own token) | `contents: read`, `actions: read`, `id-token: write`, `pull-requests: write` | `coderizehq-infra-plan` in each account trusts only this file at `v1`/`v1.*`, from platform's PRs; it reads state and never writes or locks it |
 
 Role ARNs are always derived from `site` (`arn:aws:iam::798070830797:role/coderizehq-preview-deploy-<site>`,
@@ -573,6 +574,59 @@ GitHub refuse it. A merge GitHub refuses (405, 409, 422) is a warning, and Renov
 It is inert until James creates the merge App (client ID and private key, as the caller's `MERGE_APP_CLIENT_ID` and
 `MERGE_APP_KEY` secrets; the App needs Contents and Pull requests read and write) and platform adds it as a pull_request-mode bypass actor
 on the `sites` ruleset, then writes the caller into the site files.
+
+### Merging release PRs
+
+Fleet policy (W-3414). James approves each code PR, and used to approve again the Release Please PR that ships it.
+`merge-release.yml` merges that release PR, as the merge App, when he already approved every change in it and its CI is
+green. A site or app repo calls it when the workflow running its required checks finishes (`site-checks` on a site):
+
+```yaml
+on:
+  workflow_run:
+    workflows: [site-checks]
+    types: [completed]
+permissions: {}
+jobs:
+  merge:
+    if: github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_branch, 'release-please--')
+    uses: CoderizeHQ/actions/.github/workflows/merge-release.yml@v1
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      checks: read
+      statuses: read
+    secrets:
+      MERGE_APP_CLIENT_ID: ${{ secrets.MERGE_APP_CLIENT_ID }}
+      MERGE_APP_KEY: ${{ secrets.MERGE_APP_KEY }}
+```
+
+Like `merge-renovate.yml`, it never checks out the PR: it loads `scripts/mergeRelease.mjs` at the workflow's own commit
+and decides from GitHub's API alone, on the run's own read-only token. It merges only when all of these hold, and logs
+why not otherwise:
+
+1. the repository is `CoderizeHQ/<name>-web` or `CoderizeHQ/<name>-mono`; never `actions`, `platform` or anything else;
+2. the PR is the release App's `chore(main): release X.Y.Z`, labelled `autorelease: pending`, from Release Please's
+   own branch for main in the same repository, into `main`, open and not a draft, its one commit the App's verified
+   commit on a commit of main;
+3. it changes only `CHANGELOG.md` (additions), `.release-please-manifest.json` (one version, from the last release's to
+   X.Y.Z) and `package.json` files whose diff is the `"version"` line alone, read from the patches, failing closed;
+4. every commit on main since the last release tag (`v<old version>`, the latest release, made by the release App) up
+   to main's head is the squash merge of a PR into main that `GilbertJames` approved at its merged head, or of
+   Renovate's PR that both no-James paths take (merge-renovate's minor or patch lockfile-only classifier and the
+   weekly release's lockfile rules), each with every check passed. A platform sync of a workflow, any other direct
+   push, an unapproved PR or a Renovate major James didn't approve refuses;
+5. every check main's rulesets require passed on the release PR's head, from the App the ruleset names, and nothing
+   else there is failing or running; a ruleset requiring no check refuses;
+6. no weekly release run (a `release*.yml` run on main from a schedule, hand start or repository_dispatch) since the
+   last release is running or failed. A failed one is how a held release starts (platform's `siteReleases.mjs` reads
+   the hold from its log; James approves it in the ledger, and platform's `releaseApprovals.mjs` merges the same PR
+   with `--match-head-commit`), so while a hold may exist this leaves the PR to that path, and the two never race.
+
+The merge is a squash pinned to the decided head SHA, and only while main is still the commit the decision checked up
+to: a squash lands on main as it is at the merge. A refusal leaves the PR for James as before. It is inert until the
+merge App's secrets are in the repo and platform makes the App a pull_request-mode bypass actor on its ruleset.
 
 ## Versions: releases, the canary and `v1`
 

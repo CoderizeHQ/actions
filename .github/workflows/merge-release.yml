@@ -1,0 +1,146 @@
+name: merge-release
+
+# Fleet policy (W-3414): merges a site's (-web) or app's (-mono) Release Please PR without James's second approval when
+# he already approved every change it ships and its CI is green. Today he approves each code PR, then the release PR
+# that ships it; with this, his approval of the code PR counts for its release. A site or app repo calls it when the
+# workflow that runs its required checks finishes on the release-please branch (site-checks on a site; the app's CI
+# workflow on an app):
+#   on:
+#     workflow_run:
+#       workflows: [site-checks]
+#       types: [completed]
+#   permissions: {}
+#   jobs:
+#     merge:
+#       if: github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_branch, 'release-please--')
+#       uses: CoderizeHQ/actions/.github/workflows/merge-release.yml@v1
+#       permissions:
+#         contents: read
+#         actions: read
+#         pull-requests: read
+#         checks: read
+#         statuses: read
+#       secrets:
+#         MERGE_APP_CLIENT_ID: ${{ secrets.MERGE_APP_CLIENT_ID }}
+#         MERGE_APP_KEY: ${{ secrets.MERGE_APP_KEY }}
+# The checks it requires are the ones main's rulesets require (read from GitHub), so a caller passes none.
+#
+# Inert until James creates the merge App (its client ID and private key, as the two secrets) and platform adds it as a
+# pull_request-mode bypass actor on the repo's ruleset (`sites` or `apps`): without the secrets the token step fails and
+# nothing merges; without the bypass GitHub refuses the merge, which is logged as a warning, and the PR waits for James.
+#
+# A workflow_run run is trusted: it runs the caller's workflow from the default branch, with its secrets, never the
+# PR's. So this never checks out or runs the PR's code. It loads only this repo's scripts, at the commit of this file the
+# run uses, and decides from GitHub's API alone (scripts/mergeRelease.mjs: a -web or -mono repo, never actions or
+# platform; the release App's `chore(main): release X.Y.Z` PR labelled `autorelease: pending` from Release Please's own
+# branch into main; CHANGELOG.md, the manifest and version-only package.json diffs; every commit on main since the last
+# release tag a squash-merged PR James approved at its head, or a Renovate minor or patch lockfile PR both no-James
+# paths take, a platform workflow sync or anything else refusing; every required check green on the PR's head; and no
+# weekly release run since the last release running or failed, which is how a release held for James in the ledger
+# starts, so this never races platform's releaseApprovals). The decision runs on the run's own read-only token. Only a
+# "yes" mints the merge App's token, for the caller's repository alone with contents and pull-requests write and
+# nothing else, and its one use is the merge: a squash pinned to the decided head SHA, after checking main hasn't moved.
+on:
+  workflow_call:
+    # Named like the caller's repository or organization secrets, so a caller can pass them one by one or with
+    # `secrets: inherit`.
+    secrets:
+      MERGE_APP_CLIENT_ID:
+        description: The merge App's client ID
+        required: true
+      MERGE_APP_KEY:
+        description: The merge App's private key
+        required: true
+
+permissions: {}
+
+jobs:
+  merge:
+    # Repeats the caller's guard: a completed, successful pull_request run of Release Please's branch for main in this
+    # same repository.
+    if: >-
+      github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      startsWith(github.event.workflow_run.head_branch, 'release-please--branches--main') &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-26.04' }}
+    timeout-minutes: 10
+    # One decision at a time per repository; a queued run decides on the PR as it is then.
+    concurrency:
+      group: merge-release-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      checks: read
+      statuses: read
+    steps:
+      # A reusable workflow can't see its own ref, so ask GitHub which commit of this file the run uses, and load the
+      # script from that same commit.
+      - name: Find this workflow's commit
+        id: self
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: CoderizeHQ/actions/.github/workflows/merge-release.yml
+        run: |
+          shas=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --jq '[.referenced_workflows[] | select(.path | startswith(env.WORKFLOW + "@")) | .sha] | unique | .[]')
+          [ "$(wc -w <<<"$shas")" = 1 ] || { echo "::error::can't tell which commit of merge-release.yml this run uses"; exit 1; }
+          echo "sha=$shas" >> "$GITHUB_OUTPUT"
+
+      # This repo only, never the PR's: the script reads the PR through the API.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CoderizeHQ/actions
+          ref: ${{ steps.self.outputs.sha }}
+          path: actions
+          persist-credentials: false
+
+      # The script needs no packages: it uses Node's own fetch.
+      - name: Setup Node
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          runtime: node@26
+          install: false
+          working-directory: actions
+
+      # The decision, on the run's own read-only token. The event's head SHA and branch reach the script as environment only.
+      # A "no" exits 0 with merge=false.
+      - name: Decide
+        id: decide
+        env:
+          MODE: decide
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: node actions/scripts/mergeRelease.mjs
+
+      # Minted only for a "yes", for the caller's repository alone, with only what the merge needs: GitHub's REST merge
+      # takes an App token only with both Contents and Pull requests write.
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        if: steps.decide.outputs.merge == 'true'
+        with:
+          client-id: ${{ secrets.MERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      # The merge alone, pinned to the head SHA the decision passed, and only while main is still the commit the decision
+      # checked up to. A refusal (main moved, or GitHub's 405, 409, 422) exits 0 with a warning; a token GitHub won't
+      # accept (401, 403) fails the run.
+      - name: Merge
+        if: steps.decide.outputs.merge == 'true'
+        env:
+          MODE: merge
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          MAIN_SHA: ${{ steps.decide.outputs.main }}
+          PR: ${{ steps.decide.outputs.pr }}
+          TITLE: ${{ steps.decide.outputs.title }}
+        run: node actions/scripts/mergeRelease.mjs
