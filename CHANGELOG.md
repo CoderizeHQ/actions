@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.23.3](https://github.com/CoderizeHQ/actions/compare/v1.23.2...v1.23.3) (2026-12-17)
+
+
+### Bug Fixes
+
+* queue an app's image pushes per commit so a release commit's push is never cancelled ([#115](https://github.com/CoderizeHQ/actions/issues/115)) ([c9741a4](https://github.com/CoderizeHQ/actions/commit/c9741a4d6638d69f548f3eeacfb5a1c9bc13007c))
+
 ## [1.23.2](https://github.com/CoderizeHQ/actions/compare/v1.23.1...v1.23.2) (2026-12-16)
 
 
