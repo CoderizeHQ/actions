@@ -24,6 +24,10 @@ on:
         description: The site's name (its domain with dots as hyphens, as in platform/sites/<site>.json)
         type: string
         required: true
+      artifact-name:
+        description: The artifact name for upload (site-build for site builds, preview-feed-build for preview feed)
+        type: string
+        default: site-build
       package:
         description: The site's pnpm package as a path (./apps/web), for a site in an app repo; empty for the repo root
         type: string
@@ -44,6 +48,10 @@ on:
         description: The record's refresh.secrets, comma-separated; only these reach the build step
         type: string
         required: true
+      artifact-name:
+        description: The artifact name for upload (site-build for site builds, preview-feed-build for preview feed)
+        type: string
+        default: site-build
     outputs:
       lockfile-sha256:
         description: The SHA-256 of the commit's pnpm-lock.yaml, for deploy-preview's manifest
@@ -76,6 +84,7 @@ jobs:
           DISPATCH: ${{ github.event.action }}
           SENDER: ${{ github.event.sender.login }}
           PAYLOAD_SITE: ${{ github.event.client_payload.site }}
+          ARTIFACT: ${{ inputs.artifact-name }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
           [[ "$SITE" =~ ^[a-z0-9-]{1,38}$ ]] || fail "site must be 1 to 38 of a-z, 0-9 and -"
@@ -100,6 +109,7 @@ jobs:
             [[ "$n" =~ ^(GITHUB_|ACTIONS_|RUNNER_|AWS_|NODE_|NPM_|PNPM_|COREPACK_|PUBLIC_|VITE_|NEXT_PUBLIC_|BASH_FUNC_) ]] && fail "$n is a name the runner, the build's tools or the pages read"
             case "$n" in CI | PATH | HOME | SHELL | ENV | BASH_ENV | LD_PRELOAD | LD_LIBRARY_PATH | TMPDIR | IFS | PS4 | PROMPT_COMMAND | SHELLOPTS | BASHOPTS) fail "$n is a name the runner or the build's tools read" ;; esac
           done
+          [[ "$ARTIFACT" =~ ^^(site-build|preview-feed-build)$ ]] || fail "artifact-name must be site-build or preview-feed-build"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -162,6 +172,7 @@ jobs:
             [ -n "$v" ] || { echo "::error::$n isn't set in the $ENVIRONMENT environment (James types it in)"; rm -f "$file"; exit 1; }
             printf '%s=%s\0' "$n" "$v" >> "$file"
           done
+          [[ "$ARTIFACT" =~ ^^(site-build|preview-feed-build)$ ]] || fail "artifact-name must be site-build or preview-feed-build"
           unset ALL
 
       - name: Build with the feed's data

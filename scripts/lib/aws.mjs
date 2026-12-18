@@ -122,6 +122,34 @@ export function awsStore({ s3 = s3Client(), cloudfront = new CloudFrontClient({ 
       }
     },
 
+    /**
+     * An overwrite write for preview folder only with SHA-256 checksum validation.
+     * @returns {Promise<'created' | 'updated'>}
+     */
+    async put(bucket, key, body, { contentType, cacheControl, sha256 }) {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await s3.send(
+            new PutObjectCommand({
+              Bucket: bucket,
+              Key: key,
+              Body: body,
+              ContentType: contentType,
+              CacheControl: cacheControl,
+              ChecksumSHA256: sha256HexToBase64(sha256),
+              Metadata: { sha256 },
+            }),
+          )
+          return 'updated'
+        } catch (err) {
+          const status = err?.$metadata?.httpStatusCode
+          // 409: another write to the same key was in flight; S3 asks for a retry.
+          if (status === 409 && attempt < 3) continue
+          throw err
+        }
+      }
+    },
+
     // Server-side copy, keeping the source's Content-Type, Cache-Control and metadata. One CopyObject per file: a
     // multipart copy (what the CLI's s3 cp/sync does over 8 MB) starts with a write that carries no copy source, which
     // the live role's IAM refuses. A single CopyObject takes up to 5 GB. With `checksum` (a copy into a government

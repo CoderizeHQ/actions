@@ -60,6 +60,16 @@ export function memoryStore() {
       bucket(b).set(key, { body, etag: `"${hashes(body).md5}"`, sha256, contentType, cacheControl })
       return 'created'
     },
+    async put(b, key, body, { contentType, cacheControl, sha256 }) {
+      calls.push(['put', b, key])
+      if (!BUILD_BUCKETS.includes(b)) throw denied(`no direct writes to ${b}`)
+      if (locked.has(b) && !/^[0-9a-f]{64}$/.test(sha256 ?? '')) throw invalidRequest(`${b} is Object-Locked: an upload needs a checksum`)
+      if (hashes(body).sha256 !== sha256) throw new Error(`checksum mismatch for ${key} (${sha256HexToBase64(sha256)})`)
+      if (key.startsWith('_builds/')) throw denied('_builds are write-once')
+      if (!bucket(b).has(key)) return 'created'
+      bucket(b).set(key, { body, etag: `"${hashes(body).md5}"`, sha256, contentType, cacheControl })
+      return 'updated'
+    },
     async copy(srcBucket, srcKey, b, key, opts = {}) {
       calls.push(['copy', `${srcBucket}/${srcKey}`, b, key, opts])
       const src = bucket(srcBucket).get(srcKey)
