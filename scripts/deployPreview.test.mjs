@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 
-import { publishPreview, storeBuild } from './deployPreview.mjs'
+import { publishFeedPreview, publishPreview, storeBuild } from './deployPreview.mjs'
 import { manifestKey, PREVIEW_BUCKET, PREVIEW_DISTRIBUTION, refreshRef, storedKey } from './lib/build.mjs'
-import { CACHE_IMMUTABLE } from './lib/files.mjs'
+import { CACHE_IMMUTABLE, hashes } from './lib/files.mjs'
 import { memoryStore } from './lib/memoryStore.mjs'
 
 const site = 'sbmcdn-com'
@@ -326,4 +326,37 @@ test("the S3 store's folders(): one delimiter list per page, names without the p
     { Bucket: PREVIEW_BUCKET, Prefix: prefix, Delimiter: '/', ContinuationToken: undefined },
     { Bucket: PREVIEW_BUCKET, Prefix: prefix, Delimiter: '/', ContinuationToken: 't2' },
   ])
+})
+
+test('a preview feed publishes its build to the preview from the runner and stores nothing', async () => {
+  const store = memoryStore()
+  const dir = await build(site1)
+  const result = await publishFeedPreview({ store, site, commit, buildDir: dir, log: () => {} })
+  assert.equal(result.copies, 4)
+  const page = await store.get(PREVIEW_BUCKET, `sites/${site}/index.html`)
+  assert.equal(page.body.toString(), '<h1>home</h1>')
+  assert.equal(store.buckets.get(PREVIEW_BUCKET).get(`sites/${site}/index.html`).contentType, 'text/html; charset=utf-8')
+  assert.equal(store.buckets.get(PREVIEW_BUCKET).get(`sites/${site}/_astro/app.DQ3k2zL8.js`).cacheControl, CACHE_IMMUTABLE)
+  assert.deepEqual([...store.buckets.get(PREVIEW_BUCKET).keys()].filter((k) => k.startsWith('_builds/')), [])
+  assert.equal(store.calls.filter((c) => c[0] === 'put' || c[0] === 'copy').length, 0, 'no write-once store and no copy')
+  assert.ok(store.calls.some((c) => c[0] === 'waitInvalidation'))
+
+  const before = store.calls.length
+  const again = await publishFeedPreview({ store, site, commit, buildDir: dir, log: () => {} })
+  assert.deepEqual([again.copies, again.deletes, again.invalidation], [0, 0, null])
+  assert.equal(store.calls.slice(before).filter((c) => c[0] === 'overwrite' || c[0] === 'invalidate').length, 0)
+  await rm(dir, { recursive: true })
+})
+
+test('a preview feed refuses a mass delete, and its store never overwrites a stored build', async () => {
+  const store = memoryStore()
+  const many = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`page-${i}/index.html`, `<p>${i}</p>`]))
+  const full = await build(many)
+  await publishFeedPreview({ store, site, commit, buildDir: full, log: () => {} })
+  const small = await build({ 'index.html': '<h1>home</h1>' })
+  await assert.rejects(publishFeedPreview({ store, site, commit, buildDir: small, log: () => {} }), /delete/i)
+  const body = Buffer.from('x')
+  await assert.rejects(store.put(PREVIEW_BUCKET, storedKey(site, commit, 'index.html'), body, { sha256: hashes(body).sha256 }), { name: 'AccessDenied' })
+  await rm(full, { recursive: true })
+  await rm(small, { recursive: true })
 })

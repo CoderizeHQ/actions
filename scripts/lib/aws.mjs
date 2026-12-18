@@ -96,6 +96,20 @@ export function awsStore({ s3 = s3Client(), cloudfront = new CloudFrontClient({ 
      * A create-only write (If-None-Match: *), with the SHA-256 S3 checks the body against.
      * @returns {Promise<'created' | 'exists'>}
      */
+    /** An overwriting write, for a preview's own folder only (sites/<site>/; _builds/ is write-once by bucket policy), with the SHA-256 S3 checks the body against. A preview feed's publish (deployPreview.mjs publishFeedPreview) uses it. */
+    async put(bucket, key, body, { contentType, cacheControl, sha256 }) {
+      await s3.send(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: key,
+          Body: body,
+          ContentType: contentType,
+          CacheControl: cacheControl,
+          ChecksumSHA256: sha256HexToBase64(sha256),
+          Metadata: { sha256 },
+        }),
+      )
+    },
     async putIfAbsent(bucket, key, body, { contentType, cacheControl, sha256 }) {
       for (let attempt = 1; ; attempt++) {
         try {

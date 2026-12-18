@@ -51,6 +51,12 @@ export function memoryStore() {
       const o = bucket(b).get(key)
       return o ? { etag: o.etag, size: o.body.length, sha256: o.sha256 } : null
     },
+    async put(b, key, body, { contentType, cacheControl, sha256 }) {
+      calls.push(['overwrite', b, key])
+      if (b !== PREVIEW_BUCKET || !key.startsWith('sites/')) throw denied(`no overwriting writes to ${b}/${key}`)
+      if (hashes(body).sha256 !== sha256) throw new Error(`checksum mismatch for ${key}`)
+      bucket(b).set(key, { body, etag: `"${hashes(body).md5}"`, sha256, contentType, cacheControl })
+    },
     async putIfAbsent(b, key, body, { contentType, cacheControl, sha256 }) {
       calls.push(['put', b, key])
       if (!BUILD_BUCKETS.includes(b)) throw denied(`no direct writes to ${b}`)

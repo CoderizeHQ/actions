@@ -127,7 +127,7 @@ test("deploy-preview.yml: rebuild-commit only for the content-rebuild dispatch o
   // The check runs before the checkout, and the checkout (before anything from the site) takes the rebuild commit.
   assert.ok(check.indexOf('Check the content rebuild') < check.indexOf('actions/checkout'))
   assert.match(check, /ref: \$\{\{ inputs\.rebuild-commit \|\| github\.sha \}\}/)
-  assert.match(wf, /group: deploy-preview-\$\{\{ inputs\.site \}\}\$\{\{ inputs\.refresh-lockfile-sha256 != '' && '-refresh' \|\| inputs\.rebuild-commit != '' && '-rebuild' \|\| '' \}\}/)
+  assert.match(wf, /group: deploy-preview-\$\{\{ inputs\.site \}\}\$\{\{ inputs\.refresh-lockfile-sha256 != '' && '-refresh' \|\| inputs\.rebuild-commit != '' && '-rebuild' \|\| inputs\.preview-feed-lockfile-sha256 != '' && '-feed' \|\| '' \}\}/)
   const store = wf.slice(wf.indexOf('- name: Store the build and publish the preview'))
   assert.match(store, /COMMIT: \$\{\{ inputs\.rebuild-commit \|\| github\.sha \}\}/)
   assert.match(store, /RUN_SHA: \$\{\{ github\.sha \}\}/)
