@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.26.0](https://github.com/CoderizeHQ/actions/compare/v1.25.0...v1.26.0) (2026-12-18)
+
+
+### Features
+
+* publish a preview built with its feed's secrets (fleet policy) ([#125](https://github.com/CoderizeHQ/actions/issues/125)) ([fdc818e](https://github.com/CoderizeHQ/actions/commit/fdc818e5c05bd2cc1f13be0767619bbf7be485e8))
+
 ## [1.25.0](https://github.com/CoderizeHQ/actions/compare/v1.24.1...v1.25.0) (2026-12-17)
 
 
