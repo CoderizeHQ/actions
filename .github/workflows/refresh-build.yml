@@ -17,6 +17,9 @@ name: refresh-build
 # AWS role can trust it, and it stores nothing; deploy-preview's store job, which gets no secrets, stores what it built.
 # It emails nobody itself: the caller's release job runs whatever this ended as, and refuses (and emails ops@) when it
 # failed.
+#
+# A preview feed (platform's `preview_feed`, James 2026-12-18) calls it on main's head with `artifact-name:
+# preview-feed-build`; deploy-preview.yml then publishes that build to the preview only and stores none of it.
 on:
   workflow_call:
     inputs:
@@ -44,6 +47,10 @@ on:
         description: The record's refresh.secrets, comma-separated; only these reach the build step
         type: string
         required: true
+      artifact-name:
+        description: The artifact the build is uploaded as, site-build (a data refresh, which deploy-preview stores) or preview-feed-build (a preview feed, which deploy-preview publishes to the preview and never stores)
+        type: string
+        default: site-build
     outputs:
       lockfile-sha256:
         description: The SHA-256 of the commit's pnpm-lock.yaml, for deploy-preview's manifest
@@ -76,10 +83,12 @@ jobs:
           DISPATCH: ${{ github.event.action }}
           SENDER: ${{ github.event.sender.login }}
           PAYLOAD_SITE: ${{ github.event.client_payload.site }}
+          ARTIFACT: ${{ inputs.artifact-name }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
           [[ "$SITE" =~ ^[a-z0-9-]{1,38}$ ]] || fail "site must be 1 to 38 of a-z, 0-9 and -"
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "commit must be a 40-character commit SHA"
+          [[ "$ARTIFACT" = site-build || "$ARTIFACT" = preview-feed-build ]] || fail "artifact-name is site-build or preview-feed-build"
           # The upload takes this folder whole, hidden files included: never the runner's own files.
           [[ "$BUILD_DIR" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ && "$BUILD_DIR" != *..* && "$BUILD_DIR" != */ ]] || fail "build-dir is a folder inside the package (dist)"
           if [ -z "$PACKAGE" ]; then want=refresh; else want="refresh-$SITE"; fi
@@ -186,10 +195,11 @@ jobs:
           pnpm --filter "$PACKAGE" run build
           echo "dir=${PACKAGE#./}/$BUILD_DIR" >> "$GITHUB_OUTPUT"
 
-      # The same artifact name deploy-preview's own build uploads, which its store job takes.
+      # site-build, the name deploy-preview's own build uploads, which its store job takes; or preview-feed-build, which
+      # its preview-feed publish takes and never stores.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: site-build
+          name: ${{ inputs.artifact-name }}
           path: ${{ steps.build.outputs.dir }}
           include-hidden-files: true
           if-no-files-found: error

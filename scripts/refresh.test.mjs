@@ -230,7 +230,9 @@ test('refresh-build.yml: Contents: read only, the environment it is given, secre
   // build-dir is a plain folder, so the upload never takes the runner's own files.
   assert.match(wf, /BUILD_DIR: \$\{\{ inputs\.build-dir \}\}[\s\S]*build-dir is a folder inside the package/)
   for (const l of wf.split('\n')) if (/^\s*run: /.test(l)) assert.doesNotMatch(l, /\$\{\{/, l)
-  assert.match(wf, /name: site-build\n/)
+  assert.match(wf, /name: \$\{\{ inputs\.artifact-name \}\}\n/)
+  assert.match(wf, /artifact-name:\n\s+description: .+\n\s+type: string\n\s+default: site-build\n/)
+  assert.match(wf, /\[\[ "\$ARTIFACT" = site-build \|\| "\$ARTIFACT" = preview-feed-build \]\] \|\| fail/)
 })
 
 test('deploy-preview.yml: a refresh store skips the build, takes the caller\'s artifact on main or a version tag, and emails on a tag too', async () => {
@@ -246,10 +248,29 @@ test('deploy-preview.yml: a refresh store skips the build, takes the caller\'s a
   assert.match(check, /if: inputs\.refresh-lockfile-sha256 != ''/)
   assert.match(check, /refs\/heads\/main \|\| "\$GITHUB_REF" =~ \^refs\/tags\/v/)
   assert.match(deploy, /REFRESH_RUN: \$\{\{ inputs\.refresh-lockfile-sha256 != '' && github\.run_id \|\| '' \}\}/)
-  assert.match(deploy, /LOCKFILE_SHA256: \$\{\{ inputs\.refresh-lockfile-sha256 \|\| needs\.build\.outputs\.lockfile-sha256 \}\}/)
+  assert.match(deploy, /LOCKFILE_SHA256: \$\{\{ inputs\.preview-feed-lockfile-sha256 \|\| inputs\.refresh-lockfile-sha256 \|\| needs\.build\.outputs\.lockfile-sha256 \}\}/)
   assert.doesNotMatch(wf, /secrets\./)
   const notify = wf.slice(wf.indexOf('\n  notify:'))
   assert.match(notify, /startsWith\(github\.ref, 'refs\/tags\/v'\)/)
+})
+
+test('deploy-preview.yml: a preview feed skips the build, takes preview-feed-build, stores nothing, main only', async () => {
+  const wf = await workflow('deploy-preview.yml')
+  assert.match(wf, /leave-preview:\n\s+description: .+\n\s+type: boolean\n\s+default: false/)
+  assert.match(wf, /preview-feed-lockfile-sha256:\n\s+description: .+\n\s+type: string\n\s+default: ''/)
+  const build = wf.slice(wf.indexOf('\n  build:'), wf.indexOf('\n  deploy:'))
+  assert.match(build, /if: inputs\.refresh-lockfile-sha256 == '' && inputs\.preview-feed-lockfile-sha256 == ''/)
+  const deploy = wf.slice(wf.indexOf('\n  deploy:'), wf.indexOf('\n  notify:'))
+  assert.match(deploy, /needs\.build\.result == 'skipped' && inputs\.preview-feed-lockfile-sha256 != ''/)
+  const check = deploy.slice(deploy.indexOf('- name: Check the preview feed'), deploy.indexOf('- name: Find this workflow'))
+  assert.ok(check.length > 0 && deploy.indexOf('- name: Check the preview feed') < deploy.indexOf('configure-aws-credentials'))
+  assert.match(check, /if: inputs\.preview-feed-lockfile-sha256 != ''/)
+  assert.match(check, /\[ "\$ACCOUNT" = live \]/)
+  assert.match(check, /\[ "\$GITHUB_REF" = refs\/heads\/main \]/)
+  assert.match(deploy, /name: \$\{\{ inputs\.preview-feed-lockfile-sha256 != '' && 'preview-feed-build' \|\| 'site-build' \}\}/)
+  assert.match(deploy, /PREVIEW_FEED: \$\{\{ inputs\.preview-feed-lockfile-sha256 != '' && 'true' \|\| '' \}\}/)
+  assert.match(deploy, /LEAVE_PREVIEW: \$\{\{ inputs\.leave-preview \}\}/)
+  assert.doesNotMatch(wf, /secrets\./)
 })
 
 test('release.yml: check-only, refresh and refresh-results, its outputs, and the refresh run for publish', async () => {

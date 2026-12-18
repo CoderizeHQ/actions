@@ -26,6 +26,13 @@ name: deploy-preview
 # alone. It runs on main (the data-refresh dispatch, a weekly or go-live release) or on a version tag (a release), and
 # its queue is its own too.
 #
+# A preview with its feed's data (platform's `preview_feed` record field, James 2026-12-18): the site's platform-written
+# deploy workflow calls this twice. Once with `leave-preview: true`, which builds and stores the commit with no secrets
+# as always but leaves the preview alone; and once with `preview-feed-lockfile-sha256` (refresh-build.yml's output, after
+# it built the same commit with the feed's secrets and uploaded `preview-feed-build`), which skips `build` and publishes
+# that artifact straight into sites/<site>/, storing none of it. Release copies only from _builds/, so it can never
+# publish the feed's build. Main only, live account only.
+#
 # A government site (platform's `"government": true` record, in the Government account): platform writes
 #   with: { site: emcog-org, account: government }
 # into every call of it (deploy, rebuild and refresh workflows alike). Its builds are then stored, the same way and
@@ -60,6 +67,14 @@ on:
         description: A data refresh's lockfile hash (refresh-build.yml's output); with it, store that run's refresh build instead of building
         type: string
         default: ''
+      leave-preview:
+        description: Store the build for release but leave the preview alone (a site whose record has preview_feed; a second call with preview-feed-lockfile-sha256 publishes its preview)
+        type: boolean
+        default: false
+      preview-feed-lockfile-sha256:
+        description: A preview feed's lockfile hash (refresh-build.yml's output, uploaded as preview-feed-build); with it, publish that build to the preview and store nothing
+        type: string
+        default: ''
       account:
         description: The account the site is published in, live or government (platform writes government for a government record); government stores the build in that account's locked bucket
         type: string
@@ -70,8 +85,9 @@ permissions:
 
 jobs:
   build:
-    # A data refresh is built by refresh-build.yml, with its secrets; this workflow only stores it.
-    if: inputs.refresh-lockfile-sha256 == ''
+    # A data refresh and a preview feed are built by refresh-build.yml, with their secrets; this workflow only stores or
+    # publishes them.
+    if: inputs.refresh-lockfile-sha256 == '' && inputs.preview-feed-lockfile-sha256 == ''
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-26.04' }}
     outputs:
       lockfile-sha256: ${{ steps.lockfile.outputs.sha256 }}
@@ -179,12 +195,13 @@ jobs:
     needs: build
     if: >-
       !cancelled() && (needs.build.result == 'success' ||
-      (needs.build.result == 'skipped' && inputs.refresh-lockfile-sha256 != ''))
+      (needs.build.result == 'skipped' && inputs.refresh-lockfile-sha256 != '') ||
+      (needs.build.result == 'skipped' && inputs.preview-feed-lockfile-sha256 != ''))
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-26.04' }}
     # One queue per site: a running deploy is never cancelled, and of the waiting ones the newest wins. Content rebuilds
     # queue apart: they write only their own rebuild folder, and must never replace a push's waiting deploy.
     concurrency:
-      group: deploy-preview-${{ inputs.site }}${{ inputs.refresh-lockfile-sha256 != '' && '-refresh' || inputs.rebuild-commit != '' && '-rebuild' || '' }}
+      group: deploy-preview-${{ inputs.site }}${{ inputs.refresh-lockfile-sha256 != '' && '-refresh' || inputs.rebuild-commit != '' && '-rebuild' || inputs.preview-feed-lockfile-sha256 != '' && '-feed' || '' }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -213,6 +230,24 @@ jobs:
           [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
             echo "::error::a refresh is stored only on main or a version tag (got $GITHUB_REF)"; exit 1;
           }
+
+      # A preview feed's publish: on main, the run's own commit, in the live account, with refresh-build's hash. When the
+      # feed's build failed the caller passes a non-hash, so this fails, the preview is left as it was, and ops@ hears.
+      - name: Check the preview feed
+        if: inputs.preview-feed-lockfile-sha256 != ''
+        env:
+          LOCKFILE: ${{ inputs.preview-feed-lockfile-sha256 }}
+          REBUILD: ${{ inputs.rebuild-commit }}
+          REFRESH: ${{ inputs.refresh-lockfile-sha256 }}
+          LEAVE: ${{ inputs.leave-preview }}
+          ACCOUNT: ${{ inputs.account }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$LOCKFILE" =~ ^[0-9a-f]{64}$ ]] || fail "the preview feed's build didn't succeed; the preview is left as it was"
+          [ -z "$REBUILD" ] && [ -z "$REFRESH" ] || fail "a preview feed publish is neither a content rebuild nor a data refresh"
+          [ "$LEAVE" != true ] || fail "a preview feed publish can't leave the preview alone"
+          [ "$ACCOUNT" = live ] || fail "a preview feed is only for a site in the live account"
+          [ "$GITHUB_REF" = refs/heads/main ] || fail "a preview feed publishes only on main (got $GITHUB_REF)"
 
       # A reusable workflow can't see its own ref, so ask GitHub which commit of this file the run uses, and load the
       # scripts from that same commit. deployPreview.mjs checks it against the OIDC token's job_workflow_sha.
@@ -256,7 +291,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: site-build
+          name: ${{ inputs.preview-feed-lockfile-sha256 != '' && 'preview-feed-build' || 'site-build' }}
           path: ${{ runner.temp }}/site-build
 
       # A slower run of an older commit stores its build (release may want it) but leaves the preview to the newer one.
@@ -283,9 +318,11 @@ jobs:
           CONTENT_SHA256: ${{ inputs.rebuild-commit != '' && inputs.refresh-lockfile-sha256 == '' && github.event.client_payload.content_sha256 || '' }}
           REFRESH_RUN: ${{ inputs.refresh-lockfile-sha256 != '' && github.run_id || '' }}
           BUILD_DIR: ${{ runner.temp }}/site-build
-          LOCKFILE_SHA256: ${{ inputs.refresh-lockfile-sha256 || needs.build.outputs.lockfile-sha256 }}
+          LOCKFILE_SHA256: ${{ inputs.preview-feed-lockfile-sha256 || inputs.refresh-lockfile-sha256 || needs.build.outputs.lockfile-sha256 }}
           WORKFLOW_SHA: ${{ steps.self.outputs.sha }}
           PUBLISH: ${{ steps.head.outputs.publish }}
+          PREVIEW_FEED: ${{ inputs.preview-feed-lockfile-sha256 != '' && 'true' || '' }}
+          LEAVE_PREVIEW: ${{ inputs.leave-preview }}
           MAX_DELETE_SHARE: ${{ inputs.max-delete-share }}
           ACCOUNT: ${{ inputs.account }}
         run: node actions/scripts/deployPreview.mjs

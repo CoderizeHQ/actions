@@ -20,6 +20,12 @@
 // it instead. Since a refresh's manifest is a later refresh's base, every object it names, reused or new, is checked
 // (size, SHA-256 and, with an MD5, the ETag) before the manifest is written, so a failed check leaves no manifest.
 //
+// A preview feed (platform's `preview_feed`, James 2026-12-18; PREVIEW_FEED=true): refresh-build.yml built main's head
+// with the feed's secrets, and this publishes that build straight from the runner into sites/<site>/, and stores none
+// of it. Release copies only from _builds/, and the live publish role reads only _builds/<site>/, so it can never be
+// released. The same run's other call (LEAVE_PREVIEW=true) stores the secret-free build for release and leaves the
+// preview to this one.
+//
 // A government site (ACCOUNT=government, the workflow's `account` input, which platform writes for a government record)
 // stores its builds the same way in the Government account's Object-Locked bucket, coderizehq-gov-builds-<account>,
 // instead of the preview account's. Its preview is still published to sites/<site>/ in the preview account, copied
@@ -205,6 +211,43 @@ export async function publishPreview({ store, site, commit, files, builds = PREV
   return { copies: plan.copies.length, deletes: plan.deletes.length, unchanged: plan.unchanged, invalidation }
 }
 
+/**
+ * A preview feed's publish: makes sites/<site>/ match the build on the runner (refresh-build.yml's preview-feed-build,
+ * built with the feed's secrets), uploading what changed and deleting what's gone. Stores nothing under _builds/.
+ * @returns {Promise<{ copies: number, deletes: number, unchanged: number, invalidation: string | null }>}
+ */
+export async function publishFeedPreview({ store, site, commit, buildDir, maxShare = DEFAULT_MAX_DELETE_SHARE, log = console.log }) {
+  const prefix = previewPrefix(site)
+  const local = await walkBuild(buildDir)
+  const current = (await store.list(PREVIEW_BUCKET, prefix)).map((c) => ({ key: c.key, etag: plainEtag(c.etag) }))
+  const plan = planSync(
+    local.map((f) => ({ ...f, etag: f.md5 })),
+    current,
+  )
+  const guard = deleteGuard({ current: current.map((c) => c.key), deletes: plan.deletes, maxShare })
+  if (guard.refusal) throw new Error(guard.refusal)
+  if (plan.deletes.length) log(guard.summary)
+  const byPath = new Map(local.map((f) => [f.path, f]))
+
+  // New files first and deletes last, so the preview never links to something already gone.
+  await pool(plan.copies, PARALLEL, async (file) => {
+    const body = await readFile(path.join(buildDir, file))
+    const { sha256 } = byPath.get(file)
+    if (hashes(body).sha256 !== sha256) throw new Error(`${file} changed while deploying`)
+    await store.put(PREVIEW_BUCKET, `${prefix}${file}`, body, { contentType: contentTypeFor(file), cacheControl: cacheControlFor(file), sha256 })
+  })
+  if (plan.deletes.length) await store.deleteMany(PREVIEW_BUCKET, plan.deletes.map((k) => `${prefix}${k}`))
+  log(`preview (with the feed): ${plan.copies.length} uploaded, ${plan.deletes.length} deleted, ${plan.unchanged} unchanged`)
+
+  let invalidation = null
+  if (plan.copies.length || plan.deletes.length) {
+    invalidation = await store.invalidate(PREVIEW_DISTRIBUTION, [previewInvalidationPath(site)], `${site}-${commit}-feed-${Date.now()}`)
+    await store.waitInvalidation(PREVIEW_DISTRIBUTION, invalidation)
+    log(`preview cache cleared (${invalidation})`)
+  } else log('nothing changed; preview cache left alone')
+  return { copies: plan.copies.length, deletes: plan.deletes.length, unchanged: plan.unchanged, invalidation }
+}
+
 async function main() {
   const env = process.env
   const site = checkSite(env.SITE)
@@ -213,6 +256,9 @@ async function main() {
   const runSha = checkSha(env.RUN_SHA || env.COMMIT, 'run')
   const rebuild = env.REBUILD_RUN ? { run: checkRun(env.REBUILD_RUN), contentSha256: CONTENT_SHA256.test(env.CONTENT_SHA256 ?? '') ? env.CONTENT_SHA256 : null } : null
   const refresh = env.REFRESH_RUN ? { run: checkRun(env.REFRESH_RUN) } : null
+  const feed = env.PREVIEW_FEED === 'true'
+  if (feed && (rebuild || refresh)) throw new Error('a preview feed publish is neither a content rebuild nor a data refresh')
+  if (feed && env.LEAVE_PREVIEW === 'true') throw new Error("a preview feed publish can't leave the preview alone")
   if (!rebuild && !refresh && commit !== runSha) throw new Error(`deploy-preview builds the run's own commit ${runSha}, not ${commit}, except in a content rebuild or a data refresh`)
   const workflowSha = checkSha(env.WORKFLOW_SHA, 'workflow')
   // Before any AWS call: live or government, nothing else.
@@ -226,6 +272,20 @@ async function main() {
 
   const { awsStore } = await import('./lib/aws.mjs')
   const store = awsStore()
+  if (feed) {
+    if (env.PUBLISH !== 'true') {
+      console.log(`::notice::${commit} is no longer main's head; left the preview to the newer run`)
+      summary('Preview not updated: a newer commit is on main and its own run publishes it.')
+      return
+    }
+    const result = await publishFeedPreview({ store, site, commit, buildDir: env.BUILD_DIR, maxShare })
+    const cache = result.invalidation ? `cache cleared (${result.invalidation})` : 'cache left alone'
+    summary(
+      `### Preview (with the feed's data)\n\nhttps://${site}.preview.coderize.dev: ${result.copies} uploaded, ${result.deletes} deleted, ` +
+        `${result.unchanged} unchanged, ${cache}. Not stored: no release can publish this build.`,
+    )
+    return
+  }
   const stored = await storeBuild({
     store,
     site,
@@ -256,6 +316,11 @@ async function main() {
     return
   }
 
+  if (env.LEAVE_PREVIEW === 'true') {
+    console.log(`::notice::${commit} stored for release; the preview is published by this run's preview feed`)
+    summary("Preview not updated here: this site's preview shows its feed's data, published by the same run's preview feed.")
+    return
+  }
   if (env.PUBLISH !== 'true') {
     console.log(`::notice::${commit} is no longer main's head; stored its build but left the preview to the newer run`)
     summary('Preview not updated: a newer commit is on main and its own run publishes it.')
