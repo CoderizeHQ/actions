@@ -14,6 +14,7 @@ const EXPECTED = {
   'ci-site.yml': 1,
   'deploy-app.yml': 1,
   'deploy-preview.yml': 3,
+  'publish-downloads.yml': 1,
   'refresh-build.yml': 1,
   'release.yml': 2,
   'tag-app-release.yml': 1,
@@ -95,5 +96,5 @@ for (const [file, count] of Object.entries(EXPECTED)) {
 
 test(`there are ${Object.values(EXPECTED).reduce((a, b) => a + b)} "${NAME}" steps in all, every one retried`, () => {
   const total = Object.keys(EXPECTED).reduce((sum, file) => sum + stepsNamed(read(file), NAME).length, 0)
-  assert.equal(total, 14)
+  assert.equal(total, 15)
 })
