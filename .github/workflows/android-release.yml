@@ -1,0 +1,226 @@
+name: android-release
+
+# Signs a mobile game's release bundle and uploads it to Google Play's internal testing track (STANDARDS.md 6,
+# "Android apps"). The game's android.yml calls it after android-build.yml, from a version tag or a manual branch run:
+#   release:
+#     needs: build
+#     uses: CoderizeHQ/actions/.github/workflows/android-release.yml@v1
+#     with: { package-name: dev.coderize.sandystreets }
+#     permissions: { id-token: write }
+#
+# It runs in the game repo's `play` environment, where James taps approve on each upload, and runs none of the repo's
+# code: no checkout, only the unsigned AAB that android-build uploaded in the same run (`android-release-aab`). As
+# coderizehq-play-upload-<repo> (platform aws/live/play-upload.tf), which trusts only this file at v1 or v1.*, in the
+# `play` environment, from a version tag or a branch, and may read only that game's two parameters, it fetches the
+# upload key from SSM into a RAM-backed folder (tmpfs), signs with jarsigner (the password in a file there, never in
+# argv or the environment), checks the signer's SHA-256 against the repo variable PLAY_UPLOAD_CERT_SHA256 and fails on a
+# mismatch, then deletes the key whatever happened. The AWS credentials reach the fetch step alone. Only then does it
+# sign in to Google through Workload Identity Federation (no JSON key) as the Play service account, which may release
+# to testing tracks and nothing else, and upload to the internal track. The track is fixed here: there's no input for
+# it, and production stays James's own click in the Play Console.
+#
+# The role's ARN comes from the repo's name, never from an input. The Google provider and service account come from
+# the inputs, or else the variables PLAY_WIF_PROVIDER and PLAY_SERVICE_ACCOUNT.
+on:
+  workflow_call:
+    inputs:
+      package-name:
+        description: The app's applicationId in Play (dev.coderize.sandystreets)
+        type: string
+        required: true
+      artifact-name:
+        description: The artifact holding the unsigned AAB, made earlier in the same run by android-build.yml
+        type: string
+        default: android-release-aab
+      workload-identity-provider:
+        description: The Google WIF provider (projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>); empty uses vars.PLAY_WIF_PROVIDER
+        type: string
+        default: ''
+      service-account:
+        description: The Play service account's email; empty uses vars.PLAY_SERVICE_ACCOUNT
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  upload:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    environment: play
+    concurrency:
+      group: android-release-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+    steps:
+      # Before any credentials: the run (a version tag or a branch, never a pull request), the repo, and the settings.
+      - name: Check the run and the settings
+        id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          PACKAGE: ${{ inputs.package-name }}
+          ARTIFACT: ${{ inputs.artifact-name }}
+          CERT_SHA256: ${{ vars.PLAY_UPLOAD_CERT_SHA256 }}
+          WIF_PROVIDER: ${{ inputs.workload-identity-provider || vars.PLAY_WIF_PROVIDER }}
+          SERVICE_ACCOUNT: ${{ inputs.service-account || vars.PLAY_SERVICE_ACCOUNT }}
+        run: |
+          case "$EVENT" in
+            push | workflow_dispatch) ;;
+            *) echo "::error::android-release runs from a version tag push or a manual run, not $EVENT"; exit 1 ;;
+          esac
+          if [ "$REF_TYPE" = tag ]; then
+            [[ "$REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "::error::a release tag is vX.Y.Z, not $REF_NAME"; exit 1; }
+          elif [ "$REF_TYPE" != branch ]; then
+            echo "::error::android-release runs from a version tag or a branch"; exit 1
+          fi
+          [[ "$REPO" =~ ^CoderizeHQ/([a-z][a-z0-9-]{0,37})$ ]] || { echo "::error::android-release runs in a CoderizeHQ game repo"; exit 1; }
+          game=${BASH_REMATCH[1]}
+          [[ "$PACKAGE" =~ ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$ ]] || { echo "::error::package-name is an applicationId (dev.coderize.sandystreets)"; exit 1; }
+          [[ "$ARTIFACT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]] || { echo "::error::artifact-name is an artifact's name (android-release-aab)"; exit 1; }
+          cert=$(tr -d ':' <<<"$CERT_SHA256" | tr 'a-f' 'A-F')
+          [[ "$cert" =~ ^[0-9A-F]{64}$ ]] || { echo "::error::set the repo variable PLAY_UPLOAD_CERT_SHA256 to the upload certificate's SHA-256 (64 hex digits, colons allowed)"; exit 1; }
+          [[ "$WIF_PROVIDER" =~ ^projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]{4,32}/providers/[a-z0-9-]{4,32}$ ]] || {
+            echo "::error::set workload-identity-provider or the variable PLAY_WIF_PROVIDER (projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>)"; exit 1;
+          }
+          [[ "$SERVICE_ACCOUNT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$ ]] || {
+            echo "::error::set service-account or the variable PLAY_SERVICE_ACCOUNT (<name>@<project>.iam.gserviceaccount.com)"; exit 1;
+          }
+          {
+            echo "game=$game"
+            echo "cert=$cert"
+            echo "wif-provider=$WIF_PROVIDER"
+            echo "service-account=$SERVICE_ACCOUNT"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ${{ runner.temp }}/bundle
+
+      # jarsigner and keytool from JDK 21, as the build uses. No cache: nothing is built here.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Check the bundle
+        id: bundle
+        run: |
+          shopt -s nullglob
+          aabs=("$RUNNER_TEMP"/bundle/*.aab)
+          [ "${#aabs[@]}" = 1 ] || { echo "::error::expected one .aab in the artifact, found ${#aabs[@]}"; exit 1; }
+          verify=$(jarsigner -J-Duser.language=en -J-Duser.country=US -verify "${aabs[0]}")
+          grep -q 'jar is unsigned' <<<"$verify" || {
+            echo "::error::the bundle is already signed; sign only android-build's unsigned bundleRelease output"; exit 1;
+          }
+          echo "unsigned=${aabs[0]}" >> "$GITHUB_OUTPUT"
+
+      # The credentials come back as this step's outputs only, not the job's environment, so they reach the fetch step
+      # alone. Fifteen minutes is plenty for two reads.
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        id: aws
+        with:
+          role-to-assume: arn:aws:iam::243891826043:role/coderizehq-play-upload-${{ steps.check.outputs.game }}
+          aws-region: us-east-1
+          role-duration-seconds: 900
+          role-session-name: android-release
+          output-credentials: true
+          output-env-credentials: false
+
+      # Into a tmpfs, so the key is never written to the runner's disk. Both values are masked before anything else.
+      - name: Fetch the upload key
+        env:
+          GAME: ${{ steps.check.outputs.game }}
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        run: |
+          key_dir="$RUNNER_TEMP/play-key"
+          mkdir -m 700 "$key_dir"
+          sudo mount -t tmpfs -o "size=4m,mode=0700,uid=$(id -u),gid=$(id -g),noexec,nosuid,nodev" tmpfs "$key_dir"
+          umask 077
+          read_param() { aws ssm get-parameter --name "/coderizehq/play/$GAME/$1" --with-decryption --query Parameter.Value --output text; }
+          password=$(read_param upload-password)
+          [ -n "$password" ] || { echo "::error::the upload password is empty"; exit 1; }
+          echo "::add-mask::$password"
+          keystore=$(read_param upload-keystore)
+          [ -n "$keystore" ] || { echo "::error::the upload keystore is empty"; exit 1; }
+          echo "::add-mask::$keystore"
+          printf '%s' "$password" > "$key_dir/password"
+          printf '%s' "$keystore" | base64 -d > "$key_dir/upload.p12"
+          unset password keystore
+
+      # signBundle.mjs (the hub's signing script) moved into CI: a PKCS12 keystore with exactly one private key, whose
+      # password is the store's too, read from the file. keytool and jarsigner run in English, since their output is
+      # parsed.
+      - name: Sign the bundle and check the signer
+        id: sign
+        env:
+          UNSIGNED: ${{ steps.bundle.outputs.unsigned }}
+          EXPECTED: ${{ steps.check.outputs.cert }}
+        run: |
+          set -euo pipefail
+          key_dir="$RUNNER_TEMP/play-key"
+          en=(-J-Duser.language=en -J-Duser.country=US)
+          store=(-storetype PKCS12 -keystore "$key_dir/upload.p12" -storepass:file "$key_dir/password")
+          aliases=$(keytool "${en[@]}" -list -v "${store[@]}" | awk '/^Alias name: /{a=substr($0,13)} /^Entry type: PrivateKeyEntry$/{print a}')
+          [ "$(grep -c . <<<"$aliases" || true)" = 1 ] || { echo "::error::expected one private key in the upload keystore"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/signed"
+          signed="$RUNNER_TEMP/signed/$(basename "$UNSIGNED" .aab)-signed.aab"
+          jarsigner "${en[@]}" "${store[@]}" -keypass:file "$key_dir/password" -sigalg SHA256withRSA -digestalg SHA-256 \
+            -signedjar "$signed" "$UNSIGNED" "$aliases" >/dev/null
+          verify=$(jarsigner "${en[@]}" -verify "$signed")
+          grep -q '^jar verified\.' <<<"$verify" || { echo "::error::jarsigner -verify didn't verify the signed bundle"; exit 1; }
+          signers=$(keytool "${en[@]}" -printcert -jarfile "$signed" | sed -n 's/^[[:space:]]*SHA256: \([0-9A-F:]*\)[[:space:]]*$/\1/p')
+          [ "$(grep -c . <<<"$signers" || true)" = 1 ] || { echo "::error::expected one signer certificate on the signed bundle"; exit 1; }
+          actual=$(tr -d ':' <<<"$signers")
+          [ "$actual" = "$EXPECTED" ] || {
+            echo "::error::the bundle was signed by certificate SHA-256 $actual, not PLAY_UPLOAD_CERT_SHA256 $EXPECTED; nothing is uploaded"; exit 1;
+          }
+          echo "signed=$signed" >> "$GITHUB_OUTPUT"
+          echo "Signed $(basename "$signed"); signer SHA-256 $actual matches PLAY_UPLOAD_CERT_SHA256"
+
+      # Whatever happened, before anything talks to Google.
+      - name: Delete the upload key
+        if: always()
+        run: |
+          key_dir="$RUNNER_TEMP/play-key"
+          [ -e "$key_dir" ] || exit 0
+          rm -f "$key_dir/upload.p12" "$key_dir/password"
+          if mountpoint -q "$key_dir"; then sudo umount "$key_dir"; fi
+          rmdir "$key_dir"
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        id: google
+        with:
+          workload_identity_provider: ${{ steps.check.outputs.wif-provider }}
+          service_account: ${{ steps.check.outputs.service-account }}
+          create_credentials_file: true
+          export_environment_variables: false
+
+      # The internal testing track only, released at once to its testers. The service account can't release to
+      # production in any case.
+      - uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1.1.5
+        with:
+          serviceAccountJson: ${{ steps.google.outputs.credentials_file_path }}
+          packageName: ${{ inputs.package-name }}
+          releaseFiles: ${{ steps.sign.outputs.signed }}
+          tracks: internal
+          status: completed
+
+      - name: Summary
+        env:
+          GAME: ${{ steps.check.outputs.game }}
+          PACKAGE: ${{ inputs.package-name }}
+          CERT: ${{ steps.check.outputs.cert }}
+        run: |
+          {
+            echo "### Play upload"
+            echo "\`$PACKAGE\` ($GAME), signed with the upload certificate SHA-256 \`$CERT\`, uploaded to the **internal** testing track."
+            echo "Promoting it to production stays a Play Console click."
+          } >> "$GITHUB_STEP_SUMMARY"
