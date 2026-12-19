@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.28.0](https://github.com/CoderizeHQ/actions/compare/v1.27.0...v1.28.0) (2026-12-19)
+
+
+### Features
+
+* shared publish-downloads workflow for app release files (fleet policy) ([#129](https://github.com/CoderizeHQ/actions/issues/129)) ([6091e30](https://github.com/CoderizeHQ/actions/commit/6091e3089a00989f6c670bcae028f80d3d3f7ea4))
+
 ## [1.27.0](https://github.com/CoderizeHQ/actions/compare/v1.26.0...v1.27.0) (2026-12-19)
 
 
