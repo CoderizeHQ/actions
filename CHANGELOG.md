@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.27.0](https://github.com/CoderizeHQ/actions/compare/v1.26.0...v1.27.0) (2026-12-19)
+
+
+### Features
+
+* shared android build and release workflows (fleet policy) ([#127](https://github.com/CoderizeHQ/actions/issues/127)) ([2df72fd](https://github.com/CoderizeHQ/actions/commit/2df72fd2bd863f3f9dfb2531c76f6ac31ad4a213))
+
 ## [1.26.0](https://github.com/CoderizeHQ/actions/compare/v1.25.0...v1.26.0) (2026-12-18)
 
 
