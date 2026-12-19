@@ -2,7 +2,8 @@
 
 Shared GitHub Actions workflows for CoderizeHQ repos: the checks every repo runs (`ci-site`, `ci-node`, `ci-tofu`,
 `axe`), `deploy-preview` and `release` for sites, `build-app-image` and `deploy-app` for apps on the app
-server, and `tag-app-release` for an app that pulls its release from ECR on x86-64 (Unraid). Repos call them at the moving `v1` tag, which moves only after canary sites
+server, `tag-app-release` for an app that pulls its release from ECR on x86-64 (Unraid), and `publish-downloads` for
+an app's release downloads. Repos call them at the moving `v1` tag, which moves only after canary sites
 pass. Plan: https://claude.ai/artifact/6E29RvZEoYpcNBBEDRc4gP (fresh start plan v2.0, Phase 3). Site facts, role names,
 the storage layout and the manifest format come from platform's site contract.
 
@@ -34,7 +35,8 @@ caller's token.
 ## Workflows
 
 Each runs on `vars.RUNNER_LABEL` (the org variable that moves every repo between the runner VM and GitHub-hosted
-runners), falling back to `ubuntu-26.04`. Scripts live in `scripts/` and `release-check/`; a workflow asks GitHub which
+runners), falling back to `ubuntu-26.04`, except `publish-downloads`, which names GitHub-hosted `ubuntu-26.04`
+literally (Release downloads, below). Scripts live in `scripts/` and `release-check/`; a workflow asks GitHub which
 commit of itself the run uses (the run's `referenced_workflows`) and loads its scripts from that same commit, so a site
 pinned to `v1.2.3` runs `v1.2.3`'s scripts. Jobs that do that need `actions: read` from the caller. Jobs run Node 26
 (`runtime: node@26`), the LTS line STANDARDS.md 3 names.
@@ -61,6 +63,7 @@ required workflow that isn't there blocks every PR it covers.
 | `build-app-image.yml` | an app repo, every PR and push to main | `app`, `package`, `entry`, `platforms` (`linux/arm64`; `linux/arm64,linux/amd64` also builds an amd64 image) | `contents: read`, `actions: read`, `id-token: write` | Builds the app's linux/arm64 image without Docker (crane on a pinned Node base); on main, `coderizehq-app-build-<app>` pushes it to ECR tagged with the commit. With `linux/amd64` the same layer also goes on the base image's amd64 variant (the workspace must install `x64` packages, or `current` on the x64 runner), pushed as `<sha>-amd64`. That role trusts only this file at `v1`/`v1.*`, from the app repo's main (platform `docs/apps.md`) |
 | `deploy-app.yml` | an app repo, version tag or main | `app` | `contents: read`, `actions: read`, `id-token: write` | `coderizehq-app-deploy-<app>` trusts only this file at `v1`/`v1.*`, in the `release` environment, from a version tag or main; it may only run the app's own deploy document on the app server, read and tag its own ECR repository, and find the server |
 | `tag-app-release.yml` | an app on x86-64 (Unraid), version tag | `app` | `contents: read`, `actions: read`, `id-token: write` | Deploys nothing: waits, as deploy-app does, for the tagged commit's `<sha>-amd64` image (build-app-image with `linux/amd64`), then tags it `vX.Y.Z-amd64`; a tag already there is kept. `coderizehq-app-release-<app>` (platform makes it) trusts only this file at `v1`/`v1.*`, in the `release` environment, from a version tag, and may only read and tag images in its own ECR repository (`ecr:DescribeImages`, `ecr:BatchGetImage`, `ecr:PutImage`) |
+| `publish-downloads.yml` | an app with release downloads (platform's `downloads.yml` for `aws.media.downloads`), version tag | `app`, `scripts` (both required), `working-directory` (`.`), `go-version-file` (empty), `apt-packages` (empty), `version-env` (`RELEASE_VERSION`), `dist-directory` (`dist`); output `version` | `contents: read`, `id-token: write` | Two jobs on GitHub-hosted `ubuntu-26.04`, from a `vX.Y.Z` tag only. `build` runs the repo's code with no credentials and uploads the files `SHA256SUMS.txt` names. `upload` runs none of it: in the `release` environment it checks them against `SHA256SUMS.txt`, then `coderizehq-app-downloads-<app>`, which trusts only this file at `v1`/`v1.*`, in that environment, from a `v*` tag, puts them under `releases/<version>/` and `latest/` of `coderizehq-app-<app>-media` and clears `/latest/*` on its distribution; no read, list or delete (platform `aws/live/app-downloads.tf`) |
 | `merge-renovate.yml` | a site repo's `workflow_run` on `site-checks` completing, for `renovate/` branches (Merging Renovate's PRs) | `extra-checks` (none; `ci / ci-site`, `axe / axe` and `renovate/stability-days` are always required); secrets `MERGE_APP_CLIENT_ID`, `MERGE_APP_KEY` (required) | `contents: read`, `actions: read`, `pull-requests: read`, `checks: read`, `statuses: read` | No AWS. Decides on the run's own read-only token; only a yes mints the merge App's token, for the caller repo alone with `contents: write` and `pull-requests: write`, which squash-merges the Renovate minor or patch lockfile PR pinned to the decided head SHA. Never checks out the PR. Inert until the App exists and is a bypass actor on the `sites` ruleset |
 | `ci-tofu.yml` | `platform-checks.yml` | `roots` (platform's three, `aws/live` planned at `-parallelism=30`); secrets `CLOUDFLARE_READ_TOKEN`, `PLATFORM_READ_APP_KEY` and the caller's variable `PLATFORM_READ_APP_CLIENT_ID` (all optional; `platform-checks.yml` passes only the Cloudflare token, and the `tofu` root is planned with the run's own token) | `contents: read`, `actions: read`, `id-token: write`, `pull-requests: write` | `coderizehq-infra-plan` in each account trusts only this file at `v1`/`v1.*`, from platform's PRs; it reads state and never writes or locks it |
 
@@ -587,6 +590,65 @@ It is inert until James creates the merge App (client ID and private key, as the
 `MERGE_APP_KEY` secrets; the App needs Contents and Pull requests read and write) and platform adds it as a pull_request-mode bypass actor
 on the `sites` ruleset, then writes the caller into the site files.
 
+### Release downloads
+
+An app that ships files for people to download with each release keeps them in its own media store (platform's
+`docs/apps.md`, "Release downloads"): LocalDocCheck's Windows MSI, its x64 and arm64 portable zips and
+`SHA256SUMS.txt` at `downloads.localdoccheck.com`. Platform writes the app's `downloads.yml` for a record with
+`aws.media.downloads`, calling this on each version tag:
+
+```yaml
+on:
+  push:
+    tags: ['v*']
+jobs:
+  downloads:
+    uses: CoderizeHQ/actions/.github/workflows/publish-downloads.yml@v1
+    with:
+      app: localdoccheck-api
+      working-directory: apps/desktop
+      go-version-file: apps/desktop/go.mod
+      apt-packages: msitools zip
+      scripts: scripts/build.mjs scripts/package.mjs
+      version-env: LOCALDOCCHECK_VERSION
+    permissions:
+      contents: read
+      id-token: write
+```
+
+Both jobs run only from a `vX.Y.Z` tag (a push, or a manual run on the tag; never a pull request), on GitHub-hosted
+`ubuntu-26.04` written literally, never `RUNNER_LABEL`: a release is built on a fresh VM, never on a runner a PR's job
+used, and the image has sudo for apt and the AWS CLI.
+
+**`build`** runs the repo's code with no credentials: `contents: read`, no `id-token`, no secrets, no environment.
+It checks the inputs before the checkout (no `..`, no absolute paths, Ubuntu package names, `.mjs`/`.js` scripts, a
+`version-env` ending in `_VERSION`), then sets up Go from `go-version-file` (no cache), installs `apt-packages` from
+Ubuntu's archive (`msitools` carries `wixl`, which builds LocalDocCheck's MSI on Linux) and Node 26, and runs each of
+`scripts` with `node` from `working-directory`, with the version (the tag without its `v`) in `version-env`. It
+then takes exactly the files `<dist-directory>/SHA256SUMS.txt` names (`<sha256>  <name>`, plain names, never a link),
+checks each against its sum, and uploads them with `SHA256SUMS.txt` as the artifact `release-downloads` (7 days). The
+job summary lists each file's size and sum.
+
+**`upload`** runs none of the repo's code: no checkout, no Node, only that artifact. In the app repo's `release`
+environment, one release at a time:
+
+1. Before any credentials it checks the run again, the app name, and that the build published this tag's version.
+2. It downloads `release-downloads` and checks it holds exactly `SHA256SUMS.txt` and the files it names, plain files,
+   each matching its sum (`sha256sum --check --strict`).
+3. It assumes `arn:aws:iam::243891826043:role/coderizehq-app-downloads-<app>` (30 minutes). The credentials are that
+   step's outputs only, so they reach the upload step alone.
+4. Every file goes to `releases/<version>/` with `Cache-Control: public, max-age=31536000, immutable`, then to
+   `latest/` with `public, max-age=300`, `SHA256SUMS.txt` last in each, so `latest/`'s sums never name a file that
+   isn't there yet. Content types come from the extension (`.msi` `application/x-msi`, `.zip` `application/zip`,
+   `.txt` `text/plain; charset=utf-8`, else `application/octet-stream`).
+5. It finds the distribution whose comment is `coderizehq-app-<app>-media` (exactly one, or it fails), invalidates
+   `/latest/*` and waits for it.
+
+The role (platform `aws/live/app-downloads.tf`) trusts only this file at `v1` or `v1.*`, in the app repo's `release`
+environment, from a `v*` tag, by repo id, and may only put files under `latest/` and `releases/` of the app's media
+bucket and find and clear its own distribution: no read, list, delete or tags. A re-run overwrites the same keys; the
+bucket keeps the old copies as noncurrent versions for 90 days.
+
 ## Versions: releases, the canary and `v1`
 
 Each merge to main is released by Release Please (`release-please-config.json`, `.release-please-manifest.json`),
@@ -678,6 +740,7 @@ says how many pages were built and how many scanned, with a row per sampled fami
 | `release-check/` | The `release` check as a composite action (`uses: CoderizeHQ/actions/release-check@v1`), and the code release.yml verifies with |
 | `.github/workflows/ci.yml` | This repo's own PR checks: `ci-node` by path, with `lint-workflows` on. Its tests are every `*.test.mjs`, including dry runs of deploy-preview and release against an in-memory S3 (`scripts/lib/memoryStore.mjs`) |
 | `config/gitleaks.toml` | The secret-scan rules every check runs gitleaks with |
+| `.github/actionlint.yaml` | Tells actionlint 1.7.12, which doesn't know it yet, that `ubuntu-26.04` is a runner label (`publish-downloads` names it literally) |
 
 `v1` is moved only by `platform`'s `release-bootstrap` workflow (James starts it), as the release App, after the canary
 (see Versions); the `tags` ruleset refuses everyone else.
@@ -696,6 +759,9 @@ says how many pages were built and how many scanned, with a row per sampled fami
   environments; a PR that imports a resource not yet in its state has that plan skipped, and apply.yml's plan on main
   shows it.
 - ci-site's workflow standards check (each repo's files against the template) comes with the template in Phase 4.
+- `publish-downloads` has no caller yet: platform writes `downloads.yml` only after it is in a `v1` release, since a
+  repo file calling a workflow `v1` doesn't have fails on every tag. Its first real run is LocalDocCheck's next tag;
+  `scripts/publishDownloads.test.mjs` runs its scripts with stand-ins for `node` and `aws` until then.
 - ci-node's Go steps (`go-version-file`) don't run in this repo's own CI, which has no Go: `scripts/ciNode.test.mjs`
   checks their shape, their gate and the input check, and the first Go repo's PR is their first real run.
 - The runner VM (Phase 3): jobs need `gh`, `jq`, `curl`, `unzip` and, for axe, Playwright's system packages

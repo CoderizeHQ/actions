@@ -1,0 +1,6 @@
+# actionlint 1.7.12's list of GitHub-hosted labels stops at ubuntu-24.04. publish-downloads.yml names ubuntu-26.04
+# literally (a release is built and uploaded on a fresh GitHub-hosted VM, never RUNNER_LABEL), so it's listed here.
+# Remove it once actionlint knows the label.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
