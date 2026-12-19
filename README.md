@@ -2,7 +2,8 @@
 
 Shared GitHub Actions workflows for CoderizeHQ repos: the checks every repo runs (`ci-site`, `ci-node`, `ci-tofu`,
 `axe`), `deploy-preview` and `release` for sites, `build-app-image` and `deploy-app` for apps on the app
-server, and `tag-app-release` for an app that pulls its release from ECR on x86-64 (Unraid). Repos call them at the moving `v1` tag, which moves only after canary sites
+server, `tag-app-release` for an app that pulls its release from ECR on x86-64 (Unraid), and `android-build` and
+`android-release` for the mobile games. Repos call them at the moving `v1` tag, which moves only after canary sites
 pass. Plan: https://claude.ai/artifact/6E29RvZEoYpcNBBEDRc4gP (fresh start plan v2.0, Phase 3). Site facts, role names,
 the storage layout and the manifest format come from platform's site contract.
 
@@ -34,7 +35,8 @@ caller's token.
 ## Workflows
 
 Each runs on `vars.RUNNER_LABEL` (the org variable that moves every repo between the runner VM and GitHub-hosted
-runners), falling back to `ubuntu-26.04`. Scripts live in `scripts/` and `release-check/`; a workflow asks GitHub which
+runners), falling back to `ubuntu-26.04`, except the Android workflows, which name GitHub-hosted `ubuntu-26.04`
+literally (STANDARDS.md 6; Android builds and releases, below). Scripts live in `scripts/` and `release-check/`; a workflow asks GitHub which
 commit of itself the run uses (the run's `referenced_workflows`) and loads its scripts from that same commit, so a site
 pinned to `v1.2.3` runs `v1.2.3`'s scripts. Jobs that do that need `actions: read` from the caller. Jobs run Node 26
 (`runtime: node@26`), the LTS line STANDARDS.md 3 names.
@@ -61,6 +63,8 @@ required workflow that isn't there blocks every PR it covers.
 | `build-app-image.yml` | an app repo, every PR and push to main | `app`, `package`, `entry`, `platforms` (`linux/arm64`; `linux/arm64,linux/amd64` also builds an amd64 image) | `contents: read`, `actions: read`, `id-token: write` | Builds the app's linux/arm64 image without Docker (crane on a pinned Node base); on main, `coderizehq-app-build-<app>` pushes it to ECR tagged with the commit. With `linux/amd64` the same layer also goes on the base image's amd64 variant (the workspace must install `x64` packages, or `current` on the x64 runner), pushed as `<sha>-amd64`. That role trusts only this file at `v1`/`v1.*`, from the app repo's main (platform `docs/apps.md`) |
 | `deploy-app.yml` | an app repo, version tag or main | `app` | `contents: read`, `actions: read`, `id-token: write` | `coderizehq-app-deploy-<app>` trusts only this file at `v1`/`v1.*`, in the `release` environment, from a version tag or main; it may only run the app's own deploy document on the app server, read and tag its own ECR repository, and find the server |
 | `tag-app-release.yml` | an app on x86-64 (Unraid), version tag | `app` | `contents: read`, `actions: read`, `id-token: write` | Deploys nothing: waits, as deploy-app does, for the tagged commit's `<sha>-amd64` image (build-app-image with `linux/amd64`), then tags it `vX.Y.Z-amd64`; a tag already there is kept. `coderizehq-app-release-<app>` (platform makes it) trusts only this file at `v1`/`v1.*`, in the `release` environment, from a version tag, and may only read and tag images in its own ECR repository (`ecr:DescribeImages`, `ecr:BatchGetImage`, `ecr:PutImage`) |
+| `android-build.yml` | a mobile game's `android.yml`: pull requests, pushes that touch the native files, version tags, manual runs | `app-directory` (`.`), `build-script` (`build`), `build-number` (`0`; 1 to 99 for a branch test upload), `emulator` (`false`), `emulator-api-level` (`36`); outputs `version-name`, `version-code`, `aab-artifact` | `contents: read` | None: no AWS, no secrets, no `id-token`. Runs the repo's code on GitHub-hosted `ubuntu-26.04` with JDK 21: the web build, `cap sync android`, Gradle lint, unit tests, a debug APK and the unsigned AAB, uploaded as `android-debug-apk` and `android-release-aab` |
+| `android-release.yml` | a mobile game's `android.yml`, after `android-build`, from a version tag or a manual branch run | `package-name` (required), `artifact-name` (`android-release-aab`), `workload-identity-provider` and `service-account` (empty: the variables `PLAY_WIF_PROVIDER` and `PLAY_SERVICE_ACCOUNT`); the variable `PLAY_UPLOAD_CERT_SHA256` | `id-token: write` | `coderizehq-play-upload-<repo>` trusts only this file at `v1`/`v1.*`, in the game repo's `play` environment, from a version tag or a branch, never a pull request, and may only read that game's two upload key parameters (platform `aws/live/play-upload.tf`). Runs none of the repo's code; uploads to the internal track only |
 | `merge-renovate.yml` | a site repo's `workflow_run` on `site-checks` completing, for `renovate/` branches (Merging Renovate's PRs) | `extra-checks` (none; `ci / ci-site`, `axe / axe` and `renovate/stability-days` are always required); secrets `MERGE_APP_CLIENT_ID`, `MERGE_APP_KEY` (required) | `contents: read`, `actions: read`, `pull-requests: read`, `checks: read`, `statuses: read` | No AWS. Decides on the run's own read-only token; only a yes mints the merge App's token, for the caller repo alone with `contents: write` and `pull-requests: write`, which squash-merges the Renovate minor or patch lockfile PR pinned to the decided head SHA. Never checks out the PR. Inert until the App exists and is a bypass actor on the `sites` ruleset |
 | `ci-tofu.yml` | `platform-checks.yml` | `roots` (platform's three, `aws/live` planned at `-parallelism=30`); secrets `CLOUDFLARE_READ_TOKEN`, `PLATFORM_READ_APP_KEY` and the caller's variable `PLATFORM_READ_APP_CLIENT_ID` (all optional; `platform-checks.yml` passes only the Cloudflare token, and the `tofu` root is planned with the run's own token) | `contents: read`, `actions: read`, `id-token: write`, `pull-requests: write` | `coderizehq-infra-plan` in each account trusts only this file at `v1`/`v1.*`, from platform's PRs; it reads state and never writes or locks it |
 
@@ -587,6 +591,79 @@ It is inert until James creates the merge App (client ID and private key, as the
 `MERGE_APP_KEY` secrets; the App needs Contents and Pull requests read and write) and platform adds it as a pull_request-mode bypass actor
 on the `sites` ruleset, then writes the caller into the site files.
 
+### Android builds and releases
+
+The mobile games (sandystreets-app, railyardout-app, traintrackpuzzle-app) build and release in Actions, not on the
+hub (STANDARDS.md 6, "Android apps"; the mobile plan's B3). A game's `android.yml` calls both:
+
+```yaml
+jobs:
+  build:
+    uses: CoderizeHQ/actions/.github/workflows/android-build.yml@v1
+    with:
+      emulator: ${{ github.ref_type == 'tag' }}
+    permissions:
+      contents: read
+  release:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    needs: build
+    uses: CoderizeHQ/actions/.github/workflows/android-release.yml@v1
+    with:
+      package-name: dev.coderize.sandystreets
+    permissions:
+      id-token: write
+```
+
+**`android-build`** runs on GitHub-hosted `ubuntu-26.04`, written literally, never `RUNNER_LABEL`: the image carries
+the Android SDK with its licences accepted, and KVM. JDK 21 (Temurin) is set explicitly, since the image defaults to
+25, with setup-java's Gradle cache (written from the default branch only). It builds the web app
+(`pnpm install --frozen-lockfile`, `pnpm run <build-script>`), runs `pnpm exec cap sync android`, then
+`sh ./gradlew :app:lintDebug :app:testDebugUnitTest :app:assembleDebug :app:bundleRelease` (lint on `:app` only, since
+plugin modules under `node_modules` can fail it; `sh`, since the games commit `gradlew` without the executable bit).
+The release bundle must come out unsigned. The debug APK and the AAB are uploaded as `android-debug-apk` and
+`android-release-aab` for 14 days, and the job summary says how long Gradle took.
+
+The version comes from `package.json` (release-please bumps it), passed to Gradle as `-PversionName` and
+`-PversionCode`, which the game's `app/build.gradle` reads:
+
+- `versionName` is the version, `X.Y.Z` with no pre-release;
+- `versionCode` is `major × 1,000,000 + minor × 10,000 + patch × 100 + build-number`, so 0.6.0 is 60000 and 1.2.3 is
+  1020300. Minor and patch go up to 99 and major to 2099, which keeps every code under Play's 2,100,000,000;
+- a version tag must be `v` plus `package.json`'s version and builds with `build-number` 0. A branch test upload
+  passes 1 to 99, so its code never repeats a release's.
+
+With `emulator: true` (off by default; the games turn it on for tags and manual runs) a second job boots a
+`google_apis` x86_64 emulator at `emulator-api-level` (`reactivecircus/android-emulator-runner`), installs the debug
+APK, starts it from the launcher and waits 20 seconds. It fails on a crash, an ANR or an app that isn't running, and
+keeps the screenshot and the logcat as `android-smoke`. An emulator can't check haptics, Play Games sign-in or cloud
+save: those are the internal track's phone check.
+
+**`android-release`** runs in the game repo's `play` environment, where James taps approve on each upload, and runs
+none of the repo's code. Before any credentials it checks the run: a version tag push (`vX.Y.Z`) or a manual run on a
+branch, never a pull request; a CoderizeHQ repo, whose name names the role; and the settings. Then:
+
+1. It downloads the run's unsigned AAB and refuses one that is already signed.
+2. It assumes `coderizehq-play-upload-<repo>` (fifteen minutes). The credentials are that step's outputs only, so they
+   reach the next step alone.
+3. That step reads `/coderizehq/play/<repo>/upload-keystore` (base64 PKCS12) and `upload-password` from SSM into a
+   tmpfs under `RUNNER_TEMP`, masking both.
+4. jarsigner signs with the keystore's one private key (SHA256withRSA), with the password read from its file, never
+   from argv or the environment. `jarsigner -verify` must pass, and the signer's SHA-256 (`keytool -printcert`) must
+   equal the repo variable `PLAY_UPLOAD_CERT_SHA256` (64 hex digits, colons allowed). A mismatch fails the run, and
+   nothing is uploaded.
+5. An `always()` step deletes the key and unmounts the tmpfs, before anything talks to Google.
+6. `google-github-actions/auth` signs in by Workload Identity Federation as the Play service account (no JSON key),
+   from `workload-identity-provider` and `service-account` or the variables `PLAY_WIF_PROVIDER` and
+   `PLAY_SERVICE_ACCOUNT`.
+7. `r0adkll/upload-google-play` uploads to the **internal** track, `status: completed`, so testers get it at once.
+   The track is fixed in the workflow, with no input. The service account can release to testing tracks only, so
+   promoting to production stays James's own click in the Play Console.
+
+A game needs, before its first release: the `play` environment with James as required reviewer, allowing version tags
+and the branches he runs by hand; the `PLAY_UPLOAD_CERT_SHA256` variable; its role in platform's
+`aws/live/play-upload/games.json`; and the Google side (the WIF pool and provider, the service account and its Play
+Console invite).
+
 ## Versions: releases, the canary and `v1`
 
 Each merge to main is released by Release Please (`release-please-config.json`, `.release-please-manifest.json`),
@@ -678,12 +755,18 @@ says how many pages were built and how many scanned, with a row per sampled fami
 | `release-check/` | The `release` check as a composite action (`uses: CoderizeHQ/actions/release-check@v1`), and the code release.yml verifies with |
 | `.github/workflows/ci.yml` | This repo's own PR checks: `ci-node` by path, with `lint-workflows` on. Its tests are every `*.test.mjs`, including dry runs of deploy-preview and release against an in-memory S3 (`scripts/lib/memoryStore.mjs`) |
 | `config/gitleaks.toml` | The secret-scan rules every check runs gitleaks with |
+| `.github/actionlint.yaml` | Tells actionlint 1.7.12, which doesn't know it yet, that `ubuntu-26.04` is a runner label (the Android workflows name it literally) |
 
 `v1` is moved only by `platform`'s `release-bootstrap` workflow (James starts it), as the release App, after the canary
 (see Versions); the `tags` ruleset refuses everyone else.
 
 ## Not done yet
 
+- The Android workflows haven't run on a game yet: each game's `android.yml` (the mobile plan's B4) is their first
+  real run. The build minutes on hosted runners (estimated 6 to 10 a build) are measured there, from the build job's
+  summary, and so is the WIF sign-in to the Play Developer API, which Google doesn't document for that API; the
+  fallback is a JSON key in the `play` environment. Until then `scripts/androidWorkflows.test.mjs` checks their shape
+  and runs their version, run-check and signing scripts against stand-ins for keytool and jarsigner.
 - The canary covers `deploy-preview` only; `release.yml`, `ci-site` and `axe` on the canary channel come later
   (platform's `docs/release-safety.md`). So release's `account` input and never delete (Government sites) are proved by
   the tests, not by a canary run.
