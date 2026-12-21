@@ -414,39 +414,89 @@ test('decide finds no PR for another branch or commit, and checks its inputs', a
   await assert.rejects(runDecide(gh, { repo: 'not a repo' }), /isn't owner\/name/)
 })
 
+
 // The workflow: never the PR's code, the App token for this repo alone, and nothing from the event spliced into a shell.
 const wf = readFileSync(new URL('../.github/workflows/merge-renovate.yml', import.meta.url), 'utf8')
 
-test('merge-renovate.yml is a reusable workflow taking the merge App as two secrets, with no permissions by default', () => {
+// One job's text: from its `  <name>:` line to the next job or the end of the file.
+const job = (name) => {
+  const start = wf.indexOf(`\n  ${name}:\n`)
+  assert.ok(start > wf.indexOf('\njobs:\n'), `job ${name}`)
+  const next = wf.slice(start + 1).search(/\n {2}[a-z-]+:\n/)
+  return next === -1 ? wf.slice(start) : wf.slice(start, start + 1 + next + 1)
+}
+const decideJob = job('decide')
+const mergeJob = job('merge')
+const readPermissions = /\n {4}permissions:\n {6}contents: read\n {6}actions: read\n {6}pull-requests: read\n {6}checks: read\n {6}statuses: read\n {4}steps:\n/
+// One step's text, by name, within a job's text.
+const step = (text, name) => new RegExp(`- name: ${name}\\n((?: {8}.+\\n)+)`).exec(text)?.[1] ?? ''
+
+test('merge-renovate.yml is a reusable workflow that takes no secrets, with no permissions by default', () => {
   assert.match(wf, /\non:\n  workflow_call:\n/)
-  assert.match(wf, /\n    secrets:\n      MERGE_APP_CLIENT_ID:\n[^]*?required: true\n      MERGE_APP_KEY:\n[^]*?required: true\n/)
+  // B487-1: the merge App's key comes from the caller's main-only environment, never from a secret the caller passes.
+  assert.doesNotMatch(wf.slice(wf.indexOf('\non:\n'), wf.indexOf('\npermissions: {}\n')), /\n {4}secrets:/)
+  assert.doesNotMatch(wf, /secrets: inherit/)
   assert.match(wf, /\npermissions: \{\}\n/)
-  assert.match(wf, /\n    permissions:\n      contents: read\n      actions: read\n      pull-requests: read\n      checks: read\n      statuses: read\n    steps:\n/)
+  assert.match(decideJob, readPermissions)
+  assert.match(mergeJob, readPermissions)
   assert.match(wf, /\n      extra-checks:\n[^]*?default: ''\n/)
   assert.doesNotMatch(wf, /required-checks:/)
   assert.doesNotMatch(wf, /write-all|id-token|pull_request_target/)
 })
 
-test('merge-renovate.yml checks out only CoderizeHQ/actions at its own commit, never the PR', () => {
-  const checkouts = [...wf.matchAll(/uses: actions\/checkout@[^\n]+\n((?: {8}.+\n)+)/g)].map((m) => m[1])
-  assert.equal(checkouts.length, 1)
-  assert.match(checkouts[0], /repository: CoderizeHQ\/actions\n/)
-  assert.match(checkouts[0], /ref: \$\{\{ steps\.self\.outputs\.sha \}\}\n/)
-  assert.match(checkouts[0], /persist-credentials: false\n/)
-  assert.doesNotMatch(wf, /head_sha \}\}\n\s+path|ref: \$\{\{ github\.event\.workflow_run/)
-  assert.equal(wf.match(/\n        run: node actions\/scripts\/mergeRenovate\.mjs\n/g).length, 2)
+test('the caller example in the header passes no secrets', () => {
+  const header = wf.slice(0, wf.indexOf('\non:\n'))
+  assert.match(header, /uses: CoderizeHQ\/actions\/\.github\/workflows\/merge-renovate\.yml@v1\n/)
+  assert.doesNotMatch(header, /#\s+secrets:|\$\{\{ secrets\./)
 })
 
-test('merge-renovate.yml decides on the run token, and mints the App token only for a yes, for the merge alone', () => {
-  const step = (name) => new RegExp(`- name: ${name}\\n((?: {8}.+\\n)+)`).exec(wf)?.[1] ?? ''
-  const decideStep = step('Decide')
-  assert.match(decideStep, /id: decide\n/)
-  assert.match(decideStep, /MODE: decide\n/)
-  assert.match(decideStep, /GH_TOKEN: \$\{\{ github\.token \}\}\n/)
-  assert.doesNotMatch(decideStep, /secrets\.|steps\.app/)
+test('only the merge job is in the renovate-merge environment, and only a yes from decide reaches it', () => {
+  assert.equal(wf.split('\n').filter((l) => !l.trimStart().startsWith('#') && l.includes('environment:')).length, 1)
+  assert.match(mergeJob, /\n {4}environment: renovate-merge\n/)
+  assert.doesNotMatch(decideJob, /environment:/)
+  assert.match(mergeJob, /\n {4}needs: decide\n {4}if: needs\.decide\.outputs\.merge == 'true'\n/)
+  assert.match(decideJob, /\n {4}outputs:\n {6}merge: \$\{\{ steps\.decide\.outputs\.merge \}\}\n {6}sha: \$\{\{ steps\.self\.outputs\.sha \}\}\n/)
+  // The decide job has no secret and no App token at all.
+  assert.doesNotMatch(decideJob, /secrets\.|create-github-app-token|steps\.app/)
+  // Each job is serialised per repository, in groups of its own, so a queued decision never cancels a pending merge.
+  assert.match(decideJob, /\n {6}group: merge-renovate-\$\{\{ github\.repository \}\}\n {6}cancel-in-progress: false\n/)
+  assert.match(mergeJob, /\n {6}group: merge-renovate-merge-\$\{\{ github\.repository \}\}\n {6}cancel-in-progress: false\n/)
+})
 
-  const app = /uses: actions\/create-github-app-token@[0-9a-f]{40} # v\d+\.\d+\.\d+\n((?: {8}.+\n)+)/.exec(wf)
-  assert.ok(app, 'create-github-app-token is pinned by SHA')
+test('merge-renovate.yml checks out only CoderizeHQ/actions at its own commit, never the PR', () => {
+  const checkouts = [...wf.matchAll(/uses: actions\/checkout@[^\n]+\n((?: {8}.+\n)+)/g)].map((m) => m[1])
+  assert.equal(checkouts.length, 2)
+  for (const c of checkouts) {
+    assert.match(c, /repository: CoderizeHQ\/actions\n/)
+    assert.match(c, /persist-credentials: false\n/)
+  }
+  assert.match(decideJob, /\n {10}ref: \$\{\{ steps\.self\.outputs\.sha \}\}\n/)
+  assert.match(mergeJob, /\n {10}ref: \$\{\{ needs\.decide\.outputs\.sha \}\}\n/)
+  assert.doesNotMatch(wf, /head_sha \}\}\n\s+path|ref: \$\{\{ github\.event\.workflow_run/)
+  assert.equal(wf.match(/\n        run: node actions\/scripts\/mergeRenovate\.mjs\n/g).length, 3)
+})
+
+test('merge-renovate.yml decides on the run token, again in the merge job, and mints the App token only for a yes, for the merge alone', () => {
+  const decideEnv = [
+    'MODE: decide',
+    'GH_TOKEN: ${{ github.token }}',
+    'REPO: ${{ github.repository }}',
+    'HEAD_SHA: ${{ github.event.workflow_run.head_sha }}',
+    'HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}',
+    'EXTRA_CHECKS: ${{ inputs.extra-checks }}',
+  ]
+  for (const [text, name] of [
+    [decideJob, 'Decide'],
+    [mergeJob, 'Decide again'],
+  ]) {
+    const s = step(text, name)
+    assert.match(s, /id: decide\n/, name)
+    for (const line of decideEnv) assert.ok(s.includes(`${line}\n`), `${name}: ${line}`)
+    assert.doesNotMatch(s, /secrets\.|steps\.app/, name)
+  }
+
+  const app = /uses: actions\/create-github-app-token@[0-9a-f]{40} # v\d+\.\d+\.\d+\n((?: {8}.+\n)+)/.exec(mergeJob)
+  assert.ok(app, 'create-github-app-token is pinned by SHA, in the merge job')
   assert.deepEqual(
     app[1].trim().split('\n').map((l) => l.trim()),
     [
@@ -461,21 +511,24 @@ test('merge-renovate.yml decides on the run token, and mints the App token only 
       'permission-pull-requests: write',
     ],
   )
-  const mergeStep = step('Merge')
+  const mergeStep = step(mergeJob, 'Merge')
   assert.match(mergeStep, /if: steps\.decide\.outputs\.merge == 'true'\n/)
   assert.match(mergeStep, /MODE: merge\n/)
   assert.match(mergeStep, /GH_TOKEN: \$\{\{ steps\.app\.outputs\.token \}\}\n/)
   assert.match(mergeStep, /HEAD_SHA: \$\{\{ github\.event\.workflow_run\.head_sha \}\}\n/)
-  // In order: decide, then the token, then the merge; only the merge step gets the token.
-  assert.ok(wf.indexOf('- name: Decide') < wf.indexOf('create-github-app-token'))
-  assert.ok(wf.indexOf('create-github-app-token') < wf.indexOf('- name: Merge'))
+  assert.match(mergeStep, /PR: \$\{\{ steps\.decide\.outputs\.pr \}\}\n/)
+  // In order: decide, the merge job, its fresh decision, then the token, then the merge; only the merge step gets the token.
+  assert.ok(wf.indexOf('- name: Decide\n') < wf.indexOf('\n  merge:\n'))
+  assert.ok(mergeJob.indexOf('- name: Decide again') < mergeJob.indexOf('create-github-app-token'))
+  assert.ok(mergeJob.indexOf('create-github-app-token') < mergeJob.indexOf('- name: Merge'))
+  assert.equal(wf.match(/create-github-app-token@/g).length, 1)
   assert.equal(wf.match(/steps\.app\.outputs\.token/g).length, 1)
   // Outside the header's caller example, the App's secrets appear only in the token step.
   assert.equal(wf.split('\n').filter((l) => !l.startsWith('#') && l.includes('secrets.MERGE_APP_')).length, 2)
 })
 
 test('merge-renovate.yml runs only for a successful pull_request run of a renovate/ branch in this repo', () => {
-  const guard = /\n    if: >-\n((?: {6}.+\n)+)/.exec(wf)[1]
+  const guard = /\n    if: >-\n((?: {6}.+\n)+)/.exec(decideJob)[1]
   for (const part of [
     "github.event_name == 'workflow_run'",
     "github.event.workflow_run.conclusion == 'success'",
@@ -489,7 +542,7 @@ test('merge-renovate.yml runs only for a successful pull_request run of a renova
 
 test('merge-renovate.yml pins every third-party action by SHA and splices nothing into a shell', () => {
   const uses = wf.match(/^ +(?:- )?uses: [^\n]+/gm)
-  assert.equal(uses.length, 3)
+  assert.equal(uses.length, 5)
   for (const u of uses) assert.match(u, /uses: [a-z-]+\/[a-z-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/)
   const scripts = [...wf.matchAll(/\n( +)run: \|\n((?:\1 {2}.*\n|\n)+)/g)].map((m) => m[2])
   assert.equal(scripts.length, 1)

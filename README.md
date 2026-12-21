@@ -67,7 +67,7 @@ required workflow that isn't there blocks every PR it covers.
 | `android-build.yml` | a mobile game's `android.yml`: pull requests, pushes that touch the native files, version tags, manual runs | `app-directory` (`.`), `build-script` (`build`), `build-number` (`0`; 1 to 99 for a branch test upload), `emulator` (`false`), `emulator-api-level` (`36`); outputs `version-name`, `version-code`, `aab-artifact` | `contents: read` | None: no AWS, no secrets, no `id-token`. Runs the repo's code on GitHub-hosted `ubuntu-26.04` with JDK 21: the web build, `cap sync android`, Gradle lint, unit tests, a debug APK and the unsigned AAB, uploaded as `android-debug-apk` and `android-release-aab` |
 | `android-release.yml` | a mobile game's `android.yml`, after `android-build`, from a version tag or a manual branch run | `package-name` (required), `artifact-name` (`android-release-aab`), `workload-identity-provider` and `service-account` (empty: the variables `PLAY_WIF_PROVIDER` and `PLAY_SERVICE_ACCOUNT`); the variable `PLAY_UPLOAD_CERT_SHA256` | `id-token: write` | `coderizehq-play-upload-<repo>` trusts only this file at `v1`/`v1.*`, in the game repo's `play` environment, from a version tag or a branch, never a pull request, and may only read that game's two upload key parameters (platform `aws/live/play-upload.tf`). Runs none of the repo's code; uploads to the internal track only |
 | `publish-downloads.yml` | an app with release downloads (platform's `downloads.yml` for `aws.media.downloads`), version tag | `app`, `scripts` (both required), `working-directory` (`.`), `go-version-file` (empty), `apt-packages` (empty), `version-env` (`RELEASE_VERSION`), `dist-directory` (`dist`); output `version` | `contents: read`, `id-token: write` | Two jobs on GitHub-hosted `ubuntu-26.04`, from a `vX.Y.Z` tag only. `build` runs the repo's code with no credentials and uploads the files `SHA256SUMS.txt` names. `upload` runs none of it: in the `release` environment it checks them against `SHA256SUMS.txt`, then `coderizehq-app-downloads-<app>`, which trusts only this file at `v1`/`v1.*`, in that environment, from a `v*` tag, puts them under `releases/<version>/` and `latest/` of `coderizehq-app-<app>-media` and clears `/latest/*` on its distribution; no read, list or delete (platform `aws/live/app-downloads.tf`) |
-| `merge-renovate.yml` | a site repo's `workflow_run` on `site-checks` completing, for `renovate/` branches (Merging Renovate's PRs) | `extra-checks` (none; `ci / ci-site`, `axe / axe` and `renovate/stability-days` are always required); secrets `MERGE_APP_CLIENT_ID`, `MERGE_APP_KEY` (required) | `contents: read`, `actions: read`, `pull-requests: read`, `checks: read`, `statuses: read` | No AWS. Decides on the run's own read-only token; only a yes mints the merge App's token, for the caller repo alone with `contents: write` and `pull-requests: write`, which squash-merges the Renovate minor or patch lockfile PR pinned to the decided head SHA. Never checks out the PR. Inert until the App exists and is a bypass actor on the `sites` ruleset |
+| `merge-renovate.yml` | a site repo's `workflow_run` on `site-checks` completing, for `renovate/` branches (Merging Renovate's PRs) | `extra-checks` (none; `ci / ci-site`, `axe / axe` and `renovate/stability-days` are always required); no secrets: the merge job reads `MERGE_APP_CLIENT_ID` and `MERGE_APP_KEY` from the caller's `main`-only `renovate-merge` environment | `contents: read`, `actions: read`, `pull-requests: read`, `checks: read`, `statuses: read` | No AWS. Decides on the run's own read-only token; only a yes mints the merge App's token, for the caller repo alone with `contents: write` and `pull-requests: write`, which squash-merges the Renovate minor or patch lockfile PR pinned to the decided head SHA. Never checks out the PR. Inert until the App exists and is a bypass actor on the `sites` ruleset |
 | `ci-tofu.yml` | `platform-checks.yml` | `roots` (platform's three, `aws/live` planned at `-parallelism=30`); secrets `CLOUDFLARE_READ_TOKEN`, `PLATFORM_READ_APP_KEY` and the caller's variable `PLATFORM_READ_APP_CLIENT_ID` (all optional; `platform-checks.yml` passes only the Cloudflare token, and the `tofu` root is planned with the run's own token) | `contents: read`, `actions: read`, `id-token: write`, `pull-requests: write` | `coderizehq-infra-plan` in each account trusts only this file at `v1`/`v1.*`, from platform's PRs; it reads state and never writes or locks it |
 
 Role ARNs are always derived from `site` (`arn:aws:iam::798070830797:role/coderizehq-preview-deploy-<site>`,
@@ -561,10 +561,13 @@ jobs:
       pull-requests: read
       checks: read
       statuses: read
-    secrets:
-      MERGE_APP_CLIENT_ID: ${{ secrets.MERGE_APP_CLIENT_ID }}
-      MERGE_APP_KEY: ${{ secrets.MERGE_APP_KEY }}
 ```
+
+The caller passes no secrets (B487-1). The merge App's client ID and private key are the environment secrets
+`MERGE_APP_CLIENT_ID` and `MERGE_APP_KEY` of the caller's `renovate-merge` environment, which only `main` may use
+(platform makes it in each site repo). The workflow's `merge` job declares `environment: renovate-merge`, and a reusable
+workflow's job-level environment reads the caller repository's environment secrets. A `workflow_run` run's ref is the
+default branch, so the `main` rule lets it in, and a job on any other branch can't read the key.
 
 A `workflow_run` run uses the caller's workflow from the default branch, never the PR's, and the job never checks out
 the PR: it loads `scripts/mergeRenovate.mjs` from this repo at the workflow's own commit and decides from GitHub's API
@@ -583,14 +586,17 @@ normal, green run):
   failing or still running. A same-named status, a run from another App, or a check run named like Renovate's status
   counts for none of them.
 
-Only then is the merge App's token minted (the caller's repository alone, `contents: write` and `pull-requests: write` only, the pair GitHub's REST merge
+The `decide` job runs that decision outside the environment, so a "no" never enters it or creates a deployment. Only a
+"yes" starts the `merge` job in the environment, which decides again on the run's token, with the same script commit and
+inputs, so every gate still holds at the moment of the merge. Only then is the merge App's token minted (the caller's repository alone, `contents: write` and `pull-requests: write` only, the pair GitHub's REST merge
 needs from an App token), and its one use is
 the merge: a squash with the decided head SHA (`PUT …/pulls/<n>/merge` with `sha`), so a push after the decision makes
 GitHub refuse it. A merge GitHub refuses (405, 409, 422) is a warning, and Renovate's next run merges the PR as before; a
 401 or 403 means the token lacks a permission, and fails the run.
 
-It is inert until James creates the merge App (client ID and private key, as the caller's `MERGE_APP_CLIENT_ID` and
-`MERGE_APP_KEY` secrets; the App needs Contents and Pull requests read and write) and platform adds it as a pull_request-mode bypass actor
+It is inert until James creates the merge App (client ID and private key, as the `MERGE_APP_CLIENT_ID` and
+`MERGE_APP_KEY` secrets of each caller's `renovate-merge` environment; the App needs Contents and Pull requests read and
+write) and platform adds it as a pull_request-mode bypass actor
 on the `sites` ruleset, then writes the caller into the site files.
 
 ### Android builds and releases
