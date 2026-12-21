@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.29.0](https://github.com/CoderizeHQ/actions/compare/v1.28.0...v1.29.0) (2026-12-21)
+
+
+### Features
+
+* merge-renovate's merge job reads the merge App's key from the main-only renovate-merge environment (fleet policy) ([#132](https://github.com/CoderizeHQ/actions/issues/132)) ([5d72957](https://github.com/CoderizeHQ/actions/commit/5d7295794b590f8f49892cb8a9803305e8770b05))
+
 ## [1.28.0](https://github.com/CoderizeHQ/actions/compare/v1.27.0...v1.28.0) (2026-12-19)
 
 
