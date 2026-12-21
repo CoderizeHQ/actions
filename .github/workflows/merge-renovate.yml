@@ -18,23 +18,28 @@ name: merge-renovate
 #         pull-requests: read
 #         checks: read
 #         statuses: read
-#       secrets:
-#         MERGE_APP_CLIENT_ID: ${{ secrets.MERGE_APP_CLIENT_ID }}
-#         MERGE_APP_KEY: ${{ secrets.MERGE_APP_KEY }}
 # The `sites` ruleset's two checks, "ci / ci-site" and "axe / axe", and Renovate's renovate/stability-days status are
 # always required; `extra-checks` (comma-separated) can only add GitHub Actions checks to them.
 #
-# Inert until James creates the merge App (its client ID and private key, as the two secrets) and platform adds it as a
-# pull_request-mode bypass actor on the `sites` ruleset: without the secrets the token step fails and nothing merges;
-# without the bypass GitHub refuses the merge, which is logged as a warning, and Renovate's next run merges as before.
+# The caller passes no secrets (B487-1). The merge App's client ID and private key are the environment secrets
+# MERGE_APP_CLIENT_ID and MERGE_APP_KEY of the caller's `renovate-merge` environment, which only `main` may use (platform
+# makes it in each site repo). The `merge` job declares `environment: renovate-merge`, and a reusable workflow's job-level
+# environment reads the caller repository's environment secrets. A workflow_run run's ref is the default branch, so the
+# environment's `main` rule lets it in, and a job on any other branch can't read the key.
+#
+# Inert until the environment holds the two secrets and platform adds the App as a pull_request-mode bypass actor on the
+# `sites` ruleset: without the secrets the token step fails and nothing merges; without the bypass GitHub refuses the
+# merge, which is logged as a warning, and Renovate's next run merges as before.
 #
 # A workflow_run run is trusted: it runs the caller's workflow from the default branch, with its secrets, never the
 # PR's. So this never checks out or runs the PR's code. It loads only this repo's scripts, at the commit of this file the
 # run uses, and decides from GitHub's API alone (scripts/mergeRenovate.mjs: Renovate's App, a renovate/ branch in the
 # same repo into main, pnpm-lock.yaml alone, Renovate's own verified commits, a minor or patch upgrade by title and body,
-# every required check green on the PR's current head). The decision runs on the run's own read-only token. Only a "yes"
-# mints the merge App's token, for the caller's repository alone with contents: write and nothing else, and its one use
-# is the merge: a squash pinned to the decided head SHA.
+# every required check green on the PR's current head). The `decide` job runs that decision on the run's own read-only
+# token, outside the environment, so a "no" never enters it or creates a deployment. Only a "yes" starts the `merge` job
+# in the environment. It decides again on the run's token, with the same script commit and inputs, so every gate holds
+# at the moment of the merge, and only then mints the merge App's token, for the caller's repository alone with contents
+# and pull-requests write and nothing else. Its one use is the merge: a squash pinned to the decided head SHA.
 on:
   workflow_call:
     inputs:
@@ -42,20 +47,11 @@ on:
         description: GitHub Actions checks to require besides "ci / ci-site", "axe / axe" and renovate/stability-days, comma-separated
         type: string
         default: ''
-    # Named like the caller's repository or organization secrets, so a caller can pass them one by one or with
-    # `secrets: inherit`.
-    secrets:
-      MERGE_APP_CLIENT_ID:
-        description: The merge App's client ID
-        required: true
-      MERGE_APP_KEY:
-        description: The merge App's private key
-        required: true
 
 permissions: {}
 
 jobs:
-  merge:
+  decide:
     # Repeats the caller's guard: a completed, successful pull_request run of a renovate/ branch in this same repository.
     if: >-
       github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
@@ -68,6 +64,9 @@ jobs:
     concurrency:
       group: merge-renovate-${{ github.repository }}
       cancel-in-progress: false
+    outputs:
+      merge: ${{ steps.decide.outputs.merge }}
+      sha: ${{ steps.self.outputs.sha }}
     permissions:
       contents: read
       actions: read
@@ -105,8 +104,56 @@ jobs:
           working-directory: actions
 
       # The decision, on the run's own read-only token. The event's head SHA and branch reach the script as environment only.
-      # A "no" exits 0 with merge=false.
+      # A "no" exits 0 with merge=false, and the merge job is skipped.
       - name: Decide
+        id: decide
+        env:
+          MODE: decide
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EXTRA_CHECKS: ${{ inputs.extra-checks }}
+        run: node actions/scripts/mergeRenovate.mjs
+
+  merge:
+    # Only a "yes" reaches the environment, and with it the merge App's key.
+    needs: decide
+    if: needs.decide.outputs.merge == 'true'
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-26.04' }}
+    timeout-minutes: 10
+    # The caller's main-only environment holding MERGE_APP_CLIENT_ID and MERGE_APP_KEY (B487-1).
+    environment: renovate-merge
+    # One merge at a time per repository. Its own group: sharing the decide group would let a queued decision cancel a
+    # pending merge.
+    concurrency:
+      group: merge-renovate-merge-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      checks: read
+      statuses: read
+    steps:
+      # The same commit of this repo the decide job loaded, never the PR's.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CoderizeHQ/actions
+          ref: ${{ needs.decide.outputs.sha }}
+          path: actions
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          runtime: node@26
+          install: false
+          working-directory: actions
+
+      # The decision again, on the run's own read-only token, with the same inputs: the PR as it is now, just before the
+      # token exists. A "no" now exits 0 with merge=false, and nothing is minted.
+      - name: Decide again
         id: decide
         env:
           MODE: decide
