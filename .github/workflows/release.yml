@@ -240,7 +240,7 @@ jobs:
           esac
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: arn:aws:iam::${{ steps.account.outputs.id }}:role/coderizehq-live-publish-${{ inputs.site }}
           aws-region: us-east-1
@@ -355,7 +355,7 @@ jobs:
         if: steps.decide.outputs.send == 'true'
         working-directory: actions
 
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         if: steps.decide.outputs.send == 'true'
         with:
           role-to-assume: arn:aws:iam::243891826043:role/coderizehq-notify-send
