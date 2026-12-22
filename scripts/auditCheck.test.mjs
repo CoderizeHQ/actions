@@ -77,3 +77,35 @@ test('a fleet-wide ignore applies only where every path runs through via', () =>
   // The repo's own ignore still wins on its own terms.
   assert.deepEqual(judgeAudit({ advisories: { 1: alsoDirect } }, new Set(['GHSA-2xp8-p559-r942']), globals).failing, [])
 })
+
+test('the fleet-wide domutils ignores hold through 2027-02-01 and fail the gate after it', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const list = JSON.parse(await readFile(new URL('../audit-ignore-global.json', import.meta.url), 'utf8'))
+  const domutils = ['GHSA-42h4-gpjh-8xhf', 'GHSA-5pwf-qwq7-cwxj', 'GHSA-f3vc-4w2g-4762', 'GHSA-pvqx-4ghw-x6gp', 'GHSA-qx47-vpjg-465w']
+  const entries = list.filter((e) => domutils.includes(e.id))
+  assert.equal(entries.length, domutils.length)
+  for (const e of entries) {
+    assert.equal(e.via, 'svgo')
+    assert.equal(e.expires, '2027-02-01')
+  }
+
+  // The whole shipped file is valid today and on the last day; the day after, each domutils entry fails the gate.
+  assert.deepEqual(readIgnores(list, TODAY, { global: true }).problems, [])
+  const lastDay = readIgnores(list, '2027-02-01', { global: true })
+  assert.deepEqual(lastDay.problems, [])
+  const after = readIgnores(list, '2027-02-02', { global: true })
+  assert.equal(after.problems.length, domutils.length)
+  for (const id of domutils) assert.ok(after.problems.some((p) => p.includes(`the ignore for ${id} expired on 2027-02-01`)))
+
+  // Before the date, a domutils advisory reached only through svgo is skipped; one reached another way still fails.
+  const advisory = (id, ...paths) => ({
+    github_advisory_id: id, severity: id === 'GHSA-42h4-gpjh-8xhf' ? 'high' : 'moderate', module_name: 'domutils', title: 't',
+    patched_versions: '>=4.1.0', findings: [{ version: '3.2.2', paths }],
+  })
+  const viaSvgo = Object.fromEntries(domutils.map((id, i) => [i, advisory(id, 'apps__web>astro>svgo>css-select>domutils')]))
+  const passed = judgeAudit({ advisories: viaSvgo }, new Set(), lastDay.via)
+  assert.deepEqual(passed.failing, [])
+  assert.equal(passed.skipped.length, domutils.length)
+  const elsewhere = { 1: advisory('GHSA-42h4-gpjh-8xhf', 'apps__web>astro>svgo>css-select>domutils', 'apps__api>cheerio>domutils') }
+  assert.match(judgeAudit({ advisories: elsewhere }, new Set(), lastDay.via).failing[0], /domutils 3\.2\.2: GHSA-42h4-gpjh-8xhf \[high\].*covers it only via svgo/)
+})
