@@ -16,5 +16,35 @@
     "via": "svgo",
     "reason": "css-what 7.0.0 arrives through svgo 4.1.0 (css-select 6) under astro, at build time, serializing selectors from the site's own SVGs; no visitor input reaches it. svgo's latest release still requires css-what ^7. Remove when svgo moves to a patched css-what.",
     "expires": "2027-03-12"
+  },
+  {
+    "id": "GHSA-42h4-gpjh-8xhf",
+    "via": "svgo",
+    "reason": "domutils 3.2.2 arrives through svgo 4.1.0 (css-select 6.0.0, which requires domutils ^3.2.2) under astro, at build time, removing duplicate nodes (removeSubsets) in the site's own SVGs; Astro loads svgo only when an svgoOptimizer is configured, and no visitor input reaches it. svgo's latest release still requires css-select ^6. Fixed in domutils 4.1.0; a repo that can carry the override 'domutils@<4.1.0': '^4.1.0' should. Remove when svgo moves to a patched domutils.",
+    "expires": "2027-02-01"
+  },
+  {
+    "id": "GHSA-5pwf-qwq7-cwxj",
+    "via": "svgo",
+    "reason": "domutils 3.2.2 arrives through svgo 4.1.0 (css-select 6.0.0, which requires domutils ^3.2.2) under astro, at build time, searching nodes (findOne, existsOne, getElementById) in the site's own SVGs; Astro loads svgo only when an svgoOptimizer is configured, and no visitor input reaches it. svgo's latest release still requires css-select ^6. Fixed in domutils 4.1.0; a repo that can carry the override 'domutils@<4.1.0': '^4.1.0' should. Remove when svgo moves to a patched domutils.",
+    "expires": "2027-02-01"
+  },
+  {
+    "id": "GHSA-f3vc-4w2g-4762",
+    "via": "svgo",
+    "reason": "domutils 3.2.2 arrives through svgo 4.1.0 (css-select 6.0.0, which requires domutils ^3.2.2) under astro, at build time, extracting text in the site's own SVGs; Astro loads svgo only when an svgoOptimizer is configured, and no visitor input reaches it. svgo's latest release still requires css-select ^6. Fixed in domutils 4.1.0; a repo that can carry the override 'domutils@<4.1.0': '^4.1.0' should. Remove when svgo moves to a patched domutils.",
+    "expires": "2027-02-01"
+  },
+  {
+    "id": "GHSA-pvqx-4ghw-x6gp",
+    "via": "svgo",
+    "reason": "domutils 3.2.2 arrives through svgo 4.1.0 (css-select 6.0.0, which requires domutils ^3.2.2) under astro, at build time, comparing node positions in the site's own SVGs; Astro loads svgo only when an svgoOptimizer is configured, and no visitor input reaches it. svgo's latest release still requires css-select ^6. Fixed in domutils 4.1.0; a repo that can carry the override 'domutils@<4.1.0': '^4.1.0' should. Remove when svgo moves to a patched domutils.",
+    "expires": "2027-02-01"
+  },
+  {
+    "id": "GHSA-qx47-vpjg-465w",
+    "via": "svgo",
+    "reason": "domutils 3.2.2 arrives through svgo 4.1.0 (css-select 6.0.0, which requires domutils ^3.2.2) under astro, at build time, matching nodes (find, findAll) in the site's own SVGs; Astro loads svgo only when an svgoOptimizer is configured, and no visitor input reaches it. svgo's latest release still requires css-select ^6. Fixed in domutils 4.1.0; a repo that can carry the override 'domutils@<4.1.0': '^4.1.0' should. Remove when svgo moves to a patched domutils.",
+    "expires": "2027-02-01"
   }
 ]
