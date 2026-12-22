@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.29.1](https://github.com/CoderizeHQ/actions/compare/v1.29.0...v1.29.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **audit:** ignore five domutils advisories reached through svgo until 2027-02-01 (fleet policy) ([#134](https://github.com/CoderizeHQ/actions/issues/134)) ([d535c2d](https://github.com/CoderizeHQ/actions/commit/d535c2dec989b14f56dd653886c6fc03aca7234a))
+* **audit:** ignore the sixth domutils advisory reached through svgo until 2027-02-01 (fleet policy) ([#135](https://github.com/CoderizeHQ/actions/issues/135)) ([f3f3d26](https://github.com/CoderizeHQ/actions/commit/f3f3d26f1696b109c337b9d8ed3ee6e3fb7f1703))
+
 ## [1.29.0](https://github.com/CoderizeHQ/actions/compare/v1.28.0...v1.29.0) (2026-12-21)
 
 
