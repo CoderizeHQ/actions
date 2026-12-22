@@ -81,7 +81,7 @@ test('a fleet-wide ignore applies only where every path runs through via', () =>
 test('the fleet-wide domutils ignores hold through 2027-02-01 and fail the gate after it', async () => {
   const { readFile } = await import('node:fs/promises')
   const list = JSON.parse(await readFile(new URL('../audit-ignore-global.json', import.meta.url), 'utf8'))
-  const domutils = ['GHSA-42h4-gpjh-8xhf', 'GHSA-5pwf-qwq7-cwxj', 'GHSA-f3vc-4w2g-4762', 'GHSA-pvqx-4ghw-x6gp', 'GHSA-qx47-vpjg-465w']
+  const domutils = ['GHSA-42h4-gpjh-8xhf', 'GHSA-5pwf-qwq7-cwxj', 'GHSA-f3vc-4w2g-4762', 'GHSA-pvqx-4ghw-x6gp', 'GHSA-qx47-vpjg-465w', 'GHSA-67qx-9g9r-35qr']
   const entries = list.filter((e) => domutils.includes(e.id))
   assert.equal(entries.length, domutils.length)
   for (const e of entries) {
