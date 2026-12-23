@@ -1,7 +1,7 @@
 // The stored build and its manifest (platform's site contract), and the plan for syncing a folder to match a build.
 // Pure functions only; deployPreview.mjs and release.mjs do the S3 calls.
 
-import { isContentHashed } from './files.mjs'
+import { isAstroImageVariant, isContentHashed } from './files.mjs'
 
 export const PREVIEW_ACCOUNT = '798070830797'
 export const LIVE_ACCOUNT = '243891826043'
@@ -243,7 +243,10 @@ export function planSync(build, current) {
 // always pass, so a small site can still lose a page. Content-hashed files (isContentHashed, the same rule that caches
 // them for a year: assets/index-BX12ab3d.js, _astro/Foo.B3x9kq_Z.js, _astro/icon.6reJa1b9_nw6iD.webp) are left out of
 // the share: a bundler update that re-chunks, or a change to image settings, drops a dozen of them and writes new ones
-// under new names, and nothing a visitor loads by a fixed URL is lost. Above the floor,
+// under new names, and nothing a visitor loads by a fixed URL is lost. So are Astro's optimised images of remote sources
+// (isAstroImageVariant: _astro/043d0a0c-9aa5-4ba3-9c43-723b0ca13786_2cTXzX.webp), which aren't content-hashed (they
+// keep the short cache) but aren't pages either: a site that renders a gallery's newest photos replaces hundreds of
+// them when the gallery changes. Both kinds are left out of the deletions and out of what's there. Above the floor,
 // the share is unhashed files deleted / unhashed files there now, however few those are, so a broken build that keeps
 // only index.html of a small app's 9 unhashed files is refused for its 8, though 8 alone is under the floor. A publish
 // above the floor on a site with no unhashed files at all is refused too: there is nothing to check it against.
@@ -256,12 +259,15 @@ export const DELETE_FLOOR = 10
  */
 export function deleteGuard({ current, deletes, maxShare = DEFAULT_MAX_DELETE_SHARE }) {
   const hashed = deletes.filter(isContentHashed).length
-  const gone = deletes.length - hashed
-  const there = current.filter((key) => !isContentHashed(key)).length
-  const summary = `delete guard: ${hashed} content-hashed files replaced (not counted), ${gone} of ${there} unhashed files deleted`
+  const variants = deletes.filter((key) => !isContentHashed(key) && isAstroImageVariant(key)).length
+  const gone = deletes.length - hashed - variants
+  const there = current.filter((key) => !isContentHashed(key) && !isAstroImageVariant(key)).length
+  const imageVariants = variants ? `, ${variants} image variants replaced (not counted)` : ''
+  const summary = `delete guard: ${hashed} content-hashed files replaced (not counted)${imageVariants}, ${gone} of ${there} unhashed files deleted`
   if (!(maxShare >= 0 && maxShare <= 1)) return { refusal: `max-delete-share must be between 0 and 1 (got ${maxShare})`, summary }
   if (deletes.length <= DELETE_FLOOR || maxShare === 1) return { refusal: null, summary }
-  const besides = hashed ? `, besides ${hashed} content-hashed files replaced` : ''
+  const replaced = [hashed && `${hashed} content-hashed files`, variants && `${variants} image variants`].filter(Boolean).join(' and ')
+  const besides = replaced ? `, besides ${replaced} replaced` : ''
   let what = null
   if (there === 0) what = 'the site has no unhashed files (no pages) to check the deletions against'
   else if (gone > there * maxShare) {

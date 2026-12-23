@@ -47,7 +47,8 @@ export function isHashSegment(s) {
  * - or, for an image, .<hash>_<shorthash>.<ext> (Astro's optimised images: _astro/icon.6reJa1b9_nw6iD.webp);
  * the 8-character hash passing isHashSegment. Such a file is only ever replaced by a new build under a new name. The
  * one rule for both uses: cacheControlFor caches it for a year, immutable, and the mass-delete guard (build.mjs
- * deleteGuard) leaves it out of its count. Anything else is an ordinary file for both.
+ * deleteGuard) leaves it out of its count. Anything else is an ordinary file for both, except Astro's optimised images
+ * of remote and data: sources, which the guard also leaves out (isAstroImageVariant) and which keep the short cache.
  * @param {string} file a path relative to the build root, forward slashes
  */
 export function isContentHashed(file) {
@@ -61,6 +62,31 @@ export function isContentHashed(file) {
   // <name>.<8-character hash>_<shorthash>, an optimised image (no source map), with a name of at least one character.
   const image = IMAGE_EXT.test(ext[0]) && stem.match(ASTRO_IMAGE)
   return Boolean(image) && image.index >= 1 && isHashSegment(image[1])
+}
+
+// The end of an optimised image's stem as Astro's image service names it: _ and the transform's shorthash.
+const ASTRO_IMAGE_SHORTHASH = /_[A-Za-z0-9]{1,7}$/
+
+/**
+ * Whether a build file is one of Astro's optimised image variants: in _astro/ at the build root (not Vite's assets/),
+ * an image format Astro's image service writes (IMAGE_EXT), and a stem of at least one character followed by _ and the
+ * transform's shorthash (_astro/043d0a0c-9aa5-4ba3-9c43-723b0ca13786_2cTXzX.webp, _astro/icon.6reJa1b9_nw6iD.webp).
+ * That covers the optimised images of local sources (content-hashed too) and of remote and data: sources, which are
+ * named from the URL rather than the content. A site that renders a changing set of remote images (a gallery's newest
+ * photos) replaces a whole set of them at one rebuild without losing a page, so the mass-delete guard (build.mjs
+ * deleteGuard) leaves them out of its count, as it does content-hashed files.
+ *
+ * It must never drive caching: a remote image's content can change under the same name, so only isContentHashed
+ * decides what cacheControlFor caches for a year.
+ * @param {string} file a path relative to the build root, forward slashes
+ */
+export function isAstroImageVariant(file) {
+  if (!file.startsWith('_astro/')) return false
+  const name = file.split('/').at(-1)
+  const ext = name.match(/\.[^.]+$/)
+  if (!ext || !IMAGE_EXT.test(ext[0])) return false
+  const tail = name.slice(0, -ext[0].length).match(ASTRO_IMAGE_SHORTHASH)
+  return Boolean(tail) && tail.index >= 1
 }
 
 /** @param {string} file a path relative to the build root, forward slashes */
