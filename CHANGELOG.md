@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.29.2](https://github.com/CoderizeHQ/actions/compare/v1.29.1...v1.29.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **release:** leave Astro's remote-image variants out of the delete guard's count (fleet policy) ([#137](https://github.com/CoderizeHQ/actions/issues/137)) ([c48d348](https://github.com/CoderizeHQ/actions/commit/c48d348c2c9ebb186e92d34cd4f1dbf9998d4964))
+
 ## [1.29.1](https://github.com/CoderizeHQ/actions/compare/v1.29.0...v1.29.1) (2026-12-22)
 
 
