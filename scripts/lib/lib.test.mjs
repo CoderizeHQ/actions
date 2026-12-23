@@ -5,7 +5,7 @@ import path from 'node:path'
 import { test } from 'node:test'
 
 import { checkRun, DELETE_FLOOR, deleteGuard, isStoredKeyFor, liveRoleArn, makeManifest, manifestKey, planSync, previewRoleArn, readManifest, rebuildPrefix, refreshRef, storedKey, storedPrefix } from './build.mjs'
-import { CACHE_IMMUTABLE, CACHE_SHORT, cacheControlFor, checkPath, contentTypeFor, isContentHashed, walkBuild } from './files.mjs'
+import { CACHE_IMMUTABLE, CACHE_SHORT, cacheControlFor, checkPath, contentTypeFor, isAstroImageVariant, isContentHashed, walkBuild } from './files.mjs'
 import { checkClaims, decodeClaims } from './oidc.mjs'
 import { notClosedToEveryCrawler, robotsGroups } from './robots.mjs'
 
@@ -289,6 +289,44 @@ test("the mass-delete guard: an Astro site re-rendering its optimised images isn
   assert.equal(r.summary, 'delete guard: 40 content-hashed files replaced (not counted), 0 of 20 unhashed files deleted')
   // Its pages still count: dropping 6 of 20 with them is refused.
   assert.match(deleteGuard({ current: [...pages(20), ...images], deletes: [...pages(6), ...images] }).refusal, /would delete 6 of 20 unhashed files/)
+})
+
+test("Astro's image variants: optimised images of local and remote sources in _astro/, nothing else", () => {
+  for (const f of [
+    '_astro/043d0a0c-9aa5-4ba3-9c43-723b0ca13786_2cTXzX.webp', // a remote image (icrotary.com's gallery)
+    '_astro/x_Z2m2vH8.avif', // a negative shorthash: a leading Z, 7 characters
+    '_astro/icon.6reJa1b9_nw6iD.webp', // a local image, content-hashed too
+  ]) assert.equal(isAstroImageVariant(f), true, f)
+  for (const f of [
+    '_astro/Foo.B3x9kq_Z.js', // a script
+    'assets/a_b1.png', // Vite's folder, not Astro's
+    '_astro/_abc.webp', // nothing before the _
+    'about/photo_ab12.webp', // outside _astro/
+  ]) assert.equal(isAstroImageVariant(f), false, f)
+})
+
+test('a remote image variant keeps the short cache', () => {
+  const remote = '_astro/043d0a0c-9aa5-4ba3-9c43-723b0ca13786_2cTXzX.webp'
+  assert.equal(isContentHashed(remote), false)
+  assert.equal(cacheControlFor(remote), CACHE_SHORT)
+})
+
+// icrotary.com after its gallery import: the site renders the newest photos, so all 407 optimised variants of remote
+// photos were replaced at one rebuild while every page stayed. The old guard refused "406 of 484 unhashed files".
+const remoteVariants = (n, from = 0) => Array.from({ length: n }, (_, i) => `_astro/${String(from + i).padStart(8, '0')}-9aa5-4ba3-9c43-723b0ca13786_2cTX${i % 10}.webp`)
+
+test("the mass-delete guard: replacing a gallery's remote image variants passes, dropping the pages doesn't", () => {
+  const r = deleteGuard({ current: [...pages(78), ...remoteVariants(407)], deletes: remoteVariants(407) })
+  assert.equal(r.refusal, null)
+  assert.equal(r.summary, 'delete guard: 0 content-hashed files replaced (not counted), 407 image variants replaced (not counted), 0 of 78 unhashed files deleted')
+  // 406 pages of 484 still go nowhere, whatever variants come with them.
+  assert.match(deleteGuard({ current: [...pages(484), ...remoteVariants(407)], deletes: pages(406) }).refusal, /would delete 406 of 484 unhashed files \(more than 25%\); refusing/)
+  assert.match(
+    deleteGuard({ current: [...pages(484), ...remoteVariants(407)], deletes: [...pages(406), ...remoteVariants(407)] }).refusal,
+    /would delete 406 of 484 unhashed files \(more than 25%\), besides 407 image variants replaced; refusing/,
+  )
+  // A site whose only files are variants has nothing to check a large deletion against: refused, as for hashed files.
+  assert.match(deleteGuard({ current: remoteVariants(20), deletes: remoteVariants(20) }).refusal, /no unhashed files \(no pages\).*besides 20 image variants replaced/)
 })
 
 test('OIDC claims must name this workflow, its commit, the repo and the commit', () => {
