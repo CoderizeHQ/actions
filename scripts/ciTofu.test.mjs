@@ -30,12 +30,15 @@ const defaultRoots = () => {
 
 test('the default roots plan aws/live at 30 and leave every other root at the default', () => {
   const roots = defaultRoots()
-  assert.deepEqual(roots.map((r) => r.root), ['tofu', 'aws/live', 'aws/preview'])
+  assert.deepEqual(roots.map((r) => r.root), ['tofu', 'aws/live', 'aws/live-dns', 'aws/preview'])
   assert.deepEqual(Object.fromEntries(roots.map((r) => [r.root, r.parallelism])), {
     tofu: undefined,
     'aws/live': 30,
+    'aws/live-dns': undefined,
     'aws/preview': undefined,
   })
+  // aws/live-dns (platform W-4390) is in the live account and refreshes: its import blocks' lookups read live.
+  assert.deepEqual(roots.find((r) => r.root === 'aws/live-dns'), { root: 'aws/live-dns', account: '243891826043' })
   // Nothing else about the roots moved.
   assert.deepEqual(roots.find((r) => r.root === 'aws/live'), { root: 'aws/live', account: '243891826043', parallelism: 30, refresh: false })
   assert.ok(roots.filter((r) => r.root !== 'aws/live').every((r) => r.refresh === undefined), 'only aws/live skips the refresh')
@@ -260,4 +263,108 @@ test('a set but bad refresh fails the plan instead of quietly refreshing', () =>
     assert.equal(r.status, 1, `${bad} fails`)
     assert.match(r.stdout, /::error::tofu: refresh must be true or false/)
   }
+})
+
+// A root listed before the checked-out commit has its directory (aws/live-dns in the default list before platform's
+// main has it, W-4393) is skipped by validate and by plan, with a notice, instead of failing every other platform PR.
+const check = between(wf, '\n  check:', '\n  trust:')
+const validateScript = script(between(check, '- name: tofu validate', '- name: Setup Node'))
+const presentStep = between(plan, '- name: Is the root in this commit', '# Two named profiles')
+
+const workspace = (dirs) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ci-tofu-ws-'))
+  const bin = path.join(dir, '.bin')
+  mkdirSync(bin)
+  for (const d of dirs) mkdirSync(path.join(dir, d), { recursive: true })
+  writeFileSync(path.join(dir, 'calls.txt'), '')
+  writeFileSync(
+    path.join(bin, 'tofu'),
+    ['#!/usr/bin/env bash', `echo "$(basename "$(dirname "$PWD")")/$(basename "$PWD") $1" >> "${dir.replaceAll(path.sep, '/')}/calls.txt"`, ''].join('\n'),
+    { mode: 0o755 },
+  )
+  return { dir, bin, calls: () => readFileSync(path.join(dir, 'calls.txt'), 'utf8').trim().split('\n').filter(Boolean) }
+}
+
+test('validate skips a root whose directory is missing, with a notice, and validates the rest', () => {
+  const ws = workspace(['aws/live', 'aws/preview'])
+  try {
+    const roots = JSON.stringify([{ root: 'aws/live' }, { root: 'aws/live-dns' }, { root: 'aws/preview' }])
+    const r = spawnSync('bash', ['-c', validateScript], {
+      cwd: ws.dir,
+      env: { ...process.env, ROOTS: roots, PATH: `${ws.bin}${path.delimiter}${process.env.PATH}` },
+      encoding: 'utf8',
+    })
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(r.stdout, /::notice::aws\/live-dns: validate skipped: not in this commit/)
+    assert.deepEqual(ws.calls(), ['aws/live init', 'aws/live validate', 'aws/preview init', 'aws/preview validate'])
+  } finally {
+    rmSync(ws.dir, { recursive: true, force: true })
+  }
+})
+
+test('validate still fails when a root that is there fails', () => {
+  const ws = workspace(['aws/live'])
+  try {
+    writeFileSync(path.join(ws.bin, 'tofu'), '#!/usr/bin/env bash\n[ "$1" = validate ] && exit 1\nexit 0\n', { mode: 0o755 })
+    const r = spawnSync('bash', ['-c', validateScript], {
+      cwd: ws.dir,
+      env: { ...process.env, ROOTS: JSON.stringify([{ root: 'aws/live' }, { root: 'aws/live-dns' }]), PATH: `${ws.bin}${path.delimiter}${process.env.PATH}` },
+      encoding: 'utf8',
+    })
+    assert.equal(r.status, 1)
+  } finally {
+    rmSync(ws.dir, { recursive: true, force: true })
+  }
+})
+
+const present = (dirs, root) => {
+  const ws = workspace(dirs)
+  try {
+    const result = path.join(ws.dir, 'plan')
+    mkdirSync(result)
+    const started = JSON.stringify({ root, status: 'failed' })
+    writeFileSync(path.join(result, 'result.json'), started)
+    const out = path.join(ws.dir, 'output.txt')
+    writeFileSync(out, '')
+    const r = spawnSync('bash', ['-c', script(presentStep)], {
+      cwd: ws.dir,
+      env: { ...process.env, ROOT: root, RESULT_DIR: result.replaceAll(path.sep, '/'), GITHUB_OUTPUT: out.replaceAll(path.sep, '/') },
+      encoding: 'utf8',
+    })
+    return {
+      status: r.status,
+      out: r.stdout + r.stderr,
+      output: readFileSync(out, 'utf8').trim(),
+      result: JSON.parse(readFileSync(path.join(result, 'result.json'), 'utf8')),
+    }
+  } finally {
+    rmSync(ws.dir, { recursive: true, force: true })
+  }
+}
+
+test('a root not in this commit is skipped by plan with a notice and a skipped result', () => {
+  const r = present(['aws/live'], 'aws/live-dns')
+  assert.equal(r.status, 0, r.out)
+  assert.equal(r.output, 'present=false')
+  assert.match(r.out, /::notice::aws\/live-dns: plan skipped: not in this commit/)
+  assert.deepEqual(r.result, { root: 'aws/live-dns', status: 'skipped', reason: 'not in this commit' })
+})
+
+test('a root that is in this commit goes on to plan, its started result untouched', () => {
+  const r = present(['aws/live-dns'], 'aws/live-dns')
+  assert.equal(r.status, 0, r.out)
+  assert.equal(r.output, 'present=true')
+  assert.deepEqual(r.result, { root: 'aws/live-dns', status: 'failed' })
+})
+
+test('every plan step after the check waits on it, and the upload still runs for a skipped root', () => {
+  const gate = "steps.present.outputs.present == 'true'"
+  const after = between(plan, '# Two named profiles', '- uses: actions/upload-artifact')
+  const steps = after.split(/\n {6}- /).slice(1)
+  assert.equal(steps.length, 6, 'two AWS profiles, tofu, the read App, the run token and the plan')
+  for (const step of steps) assert.match(step, new RegExp(`\\n {8}if: ${gate.replace(/[.()]/g, '\\$&')}( && |\\n)`), step.split('\n')[0])
+  // The check comes after the result is started and the repo checked out, and before anything reads the root.
+  assert.ok(plan.indexOf('- name: Start the result') < plan.indexOf('- name: Is the root in this commit'))
+  assert.ok(plan.indexOf('persist-credentials: false') < plan.indexOf('- name: Is the root in this commit'))
+  assert.match(plan.slice(plan.indexOf('- uses: actions/upload-artifact')), /\n {8}if: \$\{\{ !cancelled\(\) \}\}\n/)
 })

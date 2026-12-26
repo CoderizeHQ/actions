@@ -20,10 +20,13 @@ on:
       # aws/live's plan refreshes about 1,540 resources and is mostly waiting on reads, so it runs 30 at a time, as its
       # plan in platform's apply.yml does (platform #375). A plan only reads: S3 and IAM don't throttle at 30, and the
       # provider's retries absorb CloudFront's and CloudWatch's bursts. Every other root keeps OpenTofu's default of 10.
+      # aws/live-dns (the search verification, no_mail and forward records, out of aws/live: platform W-4390) keeps the
+      # refresh: it is small, and its import blocks' lookups need live reads. A root whose directory isn't in the
+      # checked-out commit is skipped by validate and plan, so a default root can be listed before platform's main has it.
       roots:
         description: JSON list of the OpenTofu roots, each with the account its resources live in, "offline":true for a root planned against its last applied state with no provider credentials, optionally "parallelism":N for how many resources its plan refreshes at once (default 10, OpenTofu's), and optionally "refresh":false to plan it against its last applied state without re-reading live settings (drift still shows in apply.yml's plan on every merge)
         type: string
-        default: '[{"root":"tofu","account":"243891826043"},{"root":"aws/live","account":"243891826043","parallelism":30,"refresh":false},{"root":"aws/preview","account":"798070830797"}]'
+        default: '[{"root":"tofu","account":"243891826043"},{"root":"aws/live","account":"243891826043","parallelism":30,"refresh":false},{"root":"aws/live-dns","account":"243891826043"},{"root":"aws/preview","account":"798070830797"}]'
     # Named like the caller's repository secrets, so a caller can pass them one by one or with `secrets: inherit`.
     # The read App's client id is the caller's PLATFORM_READ_APP_CLIENT_ID variable.
     secrets:
@@ -78,6 +81,10 @@ jobs:
         run: |
           failed=0
           for root in $(jq -r '.[].root' <<<"$ROOTS"); do
+            if [ ! -d "$root" ]; then
+              echo "::notice::$root: validate skipped: not in this commit"
+              continue
+            fi
             echo "::group::$root"
             (cd "$root" && tofu init -backend=false -input=false -no-color >/dev/null && tofu validate -no-color) || failed=1
             echo "::endgroup::"
@@ -227,21 +234,37 @@ jobs:
         with:
           persist-credentials: false
 
+      # A root listed before the commit has its directory (a new root, in the default list before platform's main has
+      # it) is skipped with nothing else run: no credentials, no tofu, and the comment says why.
+      - name: Is the root in this commit
+        id: present
+        run: |
+          if [ -d "$ROOT" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            jq -n --arg root "$ROOT" '{root: $root, status: "skipped", reason: "not in this commit"}' > "$RESULT_DIR/result.json"
+            echo "::notice::$ROOT: plan skipped: not in this commit"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # Two named profiles, as in platform's apply.yml: `state` for the backend (the state bucket lets only the live
       # account's plan role read), `account` for the root's own resources.
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        if: steps.present.outputs.present == 'true'
         with:
           role-to-assume: arn:aws:iam::243891826043:role/coderizehq-infra-plan
           aws-region: us-east-1
           aws-profile: state
 
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        if: steps.present.outputs.present == 'true'
         with:
           role-to-assume: arn:aws:iam::${{ matrix.root.account }}:role/coderizehq-infra-plan
           aws-region: us-east-1
           aws-profile: account
 
       - name: Install OpenTofu (checksum-verified)
+        if: steps.present.outputs.present == 'true'
         working-directory: ${{ runner.temp }}
         run: |
           curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o tofu.zip "https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}/tofu_${TOFU_VERSION}_linux_amd64.zip"
@@ -254,7 +277,7 @@ jobs:
       # within its reach is what that move takes away. Without it the plan uses the run's own token (below).
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: read-app
-        if: env.HAS_READ_APP == 'true'
+        if: steps.present.outputs.present == 'true' && env.HAS_READ_APP == 'true'
         with:
           client-id: ${{ vars.PLATFORM_READ_APP_CLIENT_ID }}
           private-key: ${{ secrets.PLATFORM_READ_APP_KEY }}
@@ -264,6 +287,7 @@ jobs:
       # No other root's plan step has it in its environment.
       - name: Does the root need the run's token
         id: run-token
+        if: steps.present.outputs.present == 'true'
         working-directory: ${{ matrix.root.root }}
         env:
           HAS_APP_TOKEN: ${{ steps.read-app.outputs.token != '' }}
@@ -278,6 +302,7 @@ jobs:
       # when the root doesn't set one, and anything set that isn't a JSON whole number from 1 to 50 fails the plan
       # rather than quietly running at 10.
       - name: tofu plan
+        if: steps.present.outputs.present == 'true'
         working-directory: ${{ matrix.root.root }}
         env:
           # An offline root (the AI gateway's tunnel and Access app, in another Cloudflare account) gets no token at
