@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.30.0](https://github.com/CoderizeHQ/actions/compare/v1.29.2...v1.30.0) (2026-12-26)
+
+
+### Features
+
+* **ci-tofu:** plan aws/live-dns on platform PRs, skipping a root not in the commit ([#139](https://github.com/CoderizeHQ/actions/issues/139)) ([cd0fe88](https://github.com/CoderizeHQ/actions/commit/cd0fe88aebc3f7b21a421400f73c54c34494764b))
+
 ## [1.29.2](https://github.com/CoderizeHQ/actions/compare/v1.29.1...v1.29.2) (2026-12-23)
 
 
