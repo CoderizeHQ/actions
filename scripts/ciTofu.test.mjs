@@ -30,15 +30,18 @@ const defaultRoots = () => {
 
 test('the default roots plan aws/live at 30 and leave every other root at the default', () => {
   const roots = defaultRoots()
-  assert.deepEqual(roots.map((r) => r.root), ['tofu', 'aws/live', 'aws/live-dns', 'aws/preview'])
+  assert.deepEqual(roots.map((r) => r.root), ['tofu', 'aws/live', 'aws/live-dns', 'aws/live-mail', 'aws/preview'])
   assert.deepEqual(Object.fromEntries(roots.map((r) => [r.root, r.parallelism])), {
     tofu: undefined,
     'aws/live': 30,
     'aws/live-dns': undefined,
+    'aws/live-mail': undefined,
     'aws/preview': undefined,
   })
   // aws/live-dns (platform W-4390) is in the live account and refreshes: its import blocks' lookups read live.
   assert.deepEqual(roots.find((r) => r.root === 'aws/live-dns'), { root: 'aws/live-dns', account: '243891826043' })
+  // aws/live-mail (platform W-4405) is the same: the live account, the refresh kept, the default parallelism.
+  assert.deepEqual(roots.find((r) => r.root === 'aws/live-mail'), { root: 'aws/live-mail', account: '243891826043' })
   // Nothing else about the roots moved.
   assert.deepEqual(roots.find((r) => r.root === 'aws/live'), { root: 'aws/live', account: '243891826043', parallelism: 30, refresh: false })
   assert.ok(roots.filter((r) => r.root !== 'aws/live').every((r) => r.refresh === undefined), 'only aws/live skips the refresh')

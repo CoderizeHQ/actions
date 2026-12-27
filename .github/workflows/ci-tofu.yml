@@ -21,12 +21,14 @@ on:
       # plan in platform's apply.yml does (platform #375). A plan only reads: S3 and IAM don't throttle at 30, and the
       # provider's retries absorb CloudFront's and CloudWatch's bursts. Every other root keeps OpenTofu's default of 10.
       # aws/live-dns (the search verification, no_mail and forward records, out of aws/live: platform W-4390) keeps the
-      # refresh: it is small, and its import blocks' lookups need live reads. A root whose directory isn't in the
-      # checked-out commit is skipped by validate and plan, so a default root can be listed before platform's main has it.
+      # refresh: it is small, and its import blocks' lookups need live reads. aws/live-mail (the SES identities, forms,
+      # notify and the SES config sets, out of aws/live: platform W-4405) keeps it for the same reasons. A root whose
+      # directory isn't in the checked-out commit is skipped by validate and plan, so a default root can be listed before
+      # platform's main has it.
       roots:
         description: JSON list of the OpenTofu roots, each with the account its resources live in, "offline":true for a root planned against its last applied state with no provider credentials, optionally "parallelism":N for how many resources its plan refreshes at once (default 10, OpenTofu's), and optionally "refresh":false to plan it against its last applied state without re-reading live settings (drift still shows in apply.yml's plan on every merge)
         type: string
-        default: '[{"root":"tofu","account":"243891826043"},{"root":"aws/live","account":"243891826043","parallelism":30,"refresh":false},{"root":"aws/live-dns","account":"243891826043"},{"root":"aws/preview","account":"798070830797"}]'
+        default: '[{"root":"tofu","account":"243891826043"},{"root":"aws/live","account":"243891826043","parallelism":30,"refresh":false},{"root":"aws/live-dns","account":"243891826043"},{"root":"aws/live-mail","account":"243891826043"},{"root":"aws/preview","account":"798070830797"}]'
     # Named like the caller's repository secrets, so a caller can pass them one by one or with `secrets: inherit`.
     # The read App's client id is the caller's PLATFORM_READ_APP_CLIENT_ID variable.
     secrets:
