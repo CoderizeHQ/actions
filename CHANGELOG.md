@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.31.0](https://github.com/CoderizeHQ/actions/compare/v1.30.0...v1.31.0) (2026-12-27)
+
+
+### Features
+
+* **ci-tofu:** plan aws/live-mail on platform PRs ([#141](https://github.com/CoderizeHQ/actions/issues/141)) ([4101c49](https://github.com/CoderizeHQ/actions/commit/4101c49f080c9bf9cecb64ba5e19852c478f7882))
+
 ## [1.30.0](https://github.com/CoderizeHQ/actions/compare/v1.29.2...v1.30.0) (2026-12-26)
 
 
