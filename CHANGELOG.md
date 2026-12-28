@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.33.0](https://github.com/CoderizeHQ/actions/compare/v1.32.0...v1.33.0) (2026-12-28)
+
+
+### Features
+
+* **merge-renovate:** merge renovate's lock file maintenance on site repos (fleet policy) ([#147](https://github.com/CoderizeHQ/actions/issues/147)) ([9b5e56f](https://github.com/CoderizeHQ/actions/commit/9b5e56f3dd2dfd9fc6de36f3b5462ec5bf029c9a))
+
 ## [1.32.0](https://github.com/CoderizeHQ/actions/compare/v1.31.0...v1.32.0) (2026-12-28)
 
 
