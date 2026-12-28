@@ -49,7 +49,7 @@ export function memoryStore() {
     async head(b, key) {
       calls.push(['head', b, key])
       const o = bucket(b).get(key)
-      return o ? { etag: o.etag, size: o.body.length, sha256: o.sha256 } : null
+      return o ? { etag: o.etag, size: o.body.length, sha256: o.sha256, contentType: o.contentType, cacheControl: o.cacheControl } : null
     },
     async put(b, key, body, { contentType, cacheControl, sha256 }) {
       calls.push(['overwrite', b, key])
