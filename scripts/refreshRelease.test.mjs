@@ -51,7 +51,7 @@ async function build(files) {
 after(() => Promise.all(dirs.map((d) => rm(d, { recursive: true }))))
 
 async function chain(store) {
-  await storeBuild({ store, ...common, buildDir: await build(builds.own) })
+  await storeBuild({ store, ...common, workflowSha: '4'.repeat(40), buildDir: await build(builds.own) })
   for (const run of ['100', '101', '102']) await storeBuild({ store, ...common, refresh: { run }, buildDir: await build(builds[run]) })
 }
 const manifestOf = async (store, ref) => JSON.parse((await store.get(PREVIEW_BUCKET, manifestKey(site, commit, ref))).body)

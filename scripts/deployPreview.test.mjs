@@ -218,23 +218,25 @@ test('a refresh with a base PUTs only the files that changed, and names the base
   assert.equal((await refreshOf(store, listings, '200')).stored.reused, true)
 })
 
-test("a refresh reuses nothing from a base another actions commit stored, or when there's no base, and skips a run that never finished", async () => {
+test("a refresh reuses matching files across actions commits and skips incomplete runs", async () => {
   const store = memoryStore()
   const none = await refreshOf(store, listings, '100')
   assert.ok(none.lines.includes(`not reusing files: no complete stored build of ${commit} yet`), none.lines.join('\n'))
   assert.equal(putsUnder(store, '100').length, 5)
   assert.equal(none.manifest.version, 1, 'a refresh that reuses nothing is still version 1')
 
-  // Stored by another actions commit: its objects may carry other header rules, so everything is stored again.
-  const other = await refreshOf(store, listings, '200', { workflowSha: '9'.repeat(40) })
-  assert.ok(other.lines.includes(`not reusing files: data refresh 100 was stored by actions ${'2'.repeat(40)}, not ${'9'.repeat(40)}`), other.lines.join('\n'))
-  assert.equal(putsUnder(store, '200').length, 5)
-  assert.ok(Object.values(other.manifest.files).every((e) => !('key' in e)))
-  assert.equal(other.manifest.version, 1)
+  const changed = { ...listings, 'index.html': 'updated' }
+  const other = await refreshOf(store, changed, '200', { workflowSha: '9'.repeat(40) })
+  assert.ok(other.lines.includes('reusing 3 files from data refresh 100 (stored by actions 2222222; headers checked), uploading 0 whose headers changed'))
+  assert.deepEqual(putsUnder(store, '200'), [storedKey(site, commit, 'index.html', refreshRef('200')), manifestKey(site, commit, refreshRef('200'))])
+  assert.equal(other.manifest.version, 2)
+  for (const file of Object.keys(listings).filter((p) => p !== 'index.html')) {
+    assert.equal(other.manifest.files[file].key, storedKey(site, commit, file, refreshRef('100')))
+  }
 
   // A newer run that stopped before its manifest is no base; the newest complete one with this actions commit is.
   store.seed(PREVIEW_BUCKET, storedKey(site, commit, 'index.html', refreshRef('300')), 'half')
-  const next = await refreshOf(store, listings, '400', { workflowSha: '9'.repeat(40) })
+  const next = await refreshOf(store, changed, '400', { workflowSha: '9'.repeat(40) })
   assert.ok(next.lines.includes('reusing 4 unchanged files from data refresh 200'), next.lines.join('\n'))
   assert.equal(putsUnder(store, '400').length, 1, 'only the manifest')
   // Run ids sort as numbers, not strings: 1000 is newer than 400.
@@ -248,6 +250,15 @@ test("a refresh reuses nothing from a base another actions commit stored, or whe
   const past = await refreshOf(store, { ...listings, 'index.html': 'x' }, '3000', { workflowSha: '9'.repeat(40) })
   assert.ok(past.lines.includes('reusing 4 unchanged files from data refresh 1001'), past.lines.join('\n'))
   assert.equal(putsUnder(store, '3000').length, 1, 'only the manifest')
+})
+
+test('a refresh uploads an unchanged file whose stored headers differ', async () => {
+  const store = memoryStore()
+  await refreshOf(store, listings, '100')
+  store.buckets.get(PREVIEW_BUCKET).get(storedKey(site, commit, 'index.html', refreshRef('100'))).cacheControl = 'private'
+  const result = await refreshOf(store, listings, '200', { workflowSha: '9'.repeat(40) })
+  assert.deepEqual(putsUnder(store, '200'), [storedKey(site, commit, 'index.html', refreshRef('200')), manifestKey(site, commit, refreshRef('200'))])
+  assert.ok(result.lines.includes('reusing 3 files from data refresh 100 (stored by actions 2222222; headers checked), uploading 1 whose headers changed'))
 })
 
 test("a refresh whose reused object fails the check writes no manifest, so no later refresh takes it as a base", async () => {
@@ -274,6 +285,7 @@ test("a refresh checks its objects before its manifest, once, and checks another
   const calls = store.calls.slice(before)
   const manifestAt = calls.findIndex((c) => c[0] === 'put' && c[2] === manifestKey(site, commit, refreshRef('100')))
   const heads = calls.map((c, i) => [c, i]).filter(([c]) => c[0] === 'head')
+  assert.ok(heads.every(([, i]) => i > calls.findIndex((c) => c[0] === 'put')), 'same workflow skips header checks before uploads')
   assert.equal(heads.length, 4, 'one HEAD per file, none repeated after the manifest')
   assert.ok(heads.every(([, i]) => i < manifestAt), 'every HEAD before the manifest PUT')
 

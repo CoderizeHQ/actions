@@ -85,7 +85,7 @@ export function awsStore({ s3 = s3Client(), cloudfront = new CloudFrontClient({ 
       try {
         const res = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key, ChecksumMode: 'ENABLED' }))
         const sha256 = res.ChecksumSHA256 && res.ChecksumType !== 'COMPOSITE' ? sha256Base64ToHex(res.ChecksumSHA256) : null
-        return { etag: res.ETag, size: res.ContentLength, sha256: sha256 ?? res.Metadata?.sha256 ?? null }
+        return { etag: res.ETag, size: res.ContentLength, contentType: res.ContentType, cacheControl: res.CacheControl, sha256: sha256 ?? res.Metadata?.sha256 ?? null }
       } catch (err) {
         if (missing(err)) return null
         throw err
