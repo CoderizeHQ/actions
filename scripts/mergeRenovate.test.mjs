@@ -12,7 +12,9 @@ import {
   decideRenovate,
   githubApi,
   isNewer,
+  LOCKFILE_BRANCH,
   latestStatuses,
+  lockfileProblem,
   mergeRenovate,
   prFacts,
   requiredChecks,
@@ -156,7 +158,6 @@ test('a major is refused, by title or by its table', () => {
 })
 
 test('a title or body that cannot be classified is refused', () => {
-  refuse(pr({ title: 'chore(deps): lock file maintenance' }), green(), /title .* isn't one Renovate gives a minor or patch update/)
   refuse(pr({ title: 'chore(deps): update dependency prettier to ^3.10.3' }), green(), /isn't one Renovate gives/)
   refuse(pr({ title: 'chore(deps): pin dependencies' }), green(), /isn't one Renovate gives/)
   refuse(pr({ title: 'feat: update dependency prettier to v3.10.3' }), green(), /isn't one Renovate gives/)
@@ -169,6 +170,55 @@ test('a title or body that cannot be classified is refused', () => {
   refuse(pr({ body: `${TABLE_HEAD}\nno rows` }), green(), /has no rows/)
   // The title names one version; the table must move to it.
   refuse(pr({ body: body(row('prettier', '3.10.2', '3.10.4')) }), green(), /title names v3\.10\.3/)
+})
+
+// Modelled on CoderizeHQ/12voltsupplyhouse-com-web#36 (2026-12-28): Renovate's weekly lock file maintenance, whose
+// renovate/stability-days status stays pending (Renovate never clears it there).
+const LFM_TITLE = 'chore(deps): lock file maintenance'
+const LFM_BODY =
+  'This PR contains the following updates:\n\n| Update | Change |\n|---|---|\n| lockFileMaintenance | All locks refreshed |\n\n🔧 This Pull Request updates lock files to use the latest dependency versions.\n\n---\n'
+const lfm = (over = {}) => pr({ number: 36, title: LFM_TITLE, body: LFM_BODY, headRef: LOCKFILE_BRANCH, ...over })
+const pendingStability = (over = {}) => green({ statuses: [{ context: STABILITY, state: 'pending', creatorId: RENOVATE_ID }], ...over })
+
+test('lock file maintenance merges with its stability status pending or absent', () => {
+  for (const checks of [pendingStability(), green(), green({ statuses: [] })]) {
+    const v = decide(lfm(), checks, DEFAULT_REQUIRED)
+    assert.equal(v.merge, true, v.reason)
+    assert.match(v.reason, /^lock file maintenance, lockfile only, every required check passed on 65cf44f/)
+  }
+  assert.deepEqual(titleKind(LFM_TITLE), { kind: 'lockfile' })
+  assert.equal(lockfileProblem(LFM_BODY), null)
+})
+
+test('lock file maintenance keeps every other guard', () => {
+  refuse(lfm({ headRef: 'renovate/all-minor-patch' }), pendingStability(), /lock file maintenance title is on renovate\/all-minor-patch, not renovate\/lock-file-maintenance/)
+  refuse(lfm({ files: ['package.json', 'pnpm-lock.yaml'] }), pendingStability(), /not pnpm-lock\.yaml alone/)
+  refuse(lfm({ author: { login: 'someone', id: 1 } }), pendingStability(), /not opened by Renovate's App/)
+  refuse(lfm({ commits: [{ authorId: 1, verified: true }] }), pendingStability(), /not Renovate's verified commits/)
+  refuse(lfm({ draft: true }), pendingStability(), /is a draft/)
+  refuse(lfm({ headRepo: 'someone/fork' }), pendingStability(), /another repository/)
+  refuse(lfm(), pendingStability({ sha: OLD }), /checks were read for a1a1a1a/)
+  const set = (name, fields) => pendingStability({ runs: green().runs.map((r) => (r.name === name ? { ...r, ...fields } : r)) })
+  refuse(lfm(), set('ci / ci-site', { conclusion: 'failure' }), /required check ci \/ ci-site is failure/)
+  refuse(lfm(), set('axe / axe', { app: 'some-app' }), /comes from some-app, not GitHub Actions/)
+  refuse(lfm(), pendingStability({ runs: green().runs.filter((r) => r.name !== 'axe / axe') }), /axe \/ axe hasn't reported/)
+  const extra = pendingStability({ statuses: [...pendingStability().statuses, { context: 'other', state: 'failure', creatorId: 5 }] })
+  refuse(lfm(), extra, /status other is failure/)
+  // Only the exact title: anything else stays unreadable.
+  refuse(lfm({ title: 'chore(deps): lock file maintenance [security]' }), green(), /isn't one Renovate gives/)
+  refuse(lfm({ title: 'chore(deps): lock file maintenance (major)' }), green(), /major update/)
+  // A minor/patch title on the lock file branch still needs the stability status.
+  refuse(pr({ headRef: LOCKFILE_BRANCH }), pendingStability(), /required status renovate\/stability-days is pending/)
+})
+
+test("a lock file maintenance body must be Renovate's one-row table", () => {
+  refuse(lfm({ body: null }), pendingStability(), /its body is empty/)
+  refuse(lfm({ body: `> This PR body was truncated due to platform limits.\n${LFM_BODY}` }), pendingStability(), /truncated/)
+  refuse(lfm({ body: 'All locks refreshed' }), pendingStability(), /no lock file maintenance table/)
+  refuse(lfm({ body: '| Update | Change |\n| lockFileMaintenance | All locks refreshed |\n' }), pendingStability(), /no header separator/)
+  refuse(lfm({ body: '| Update | Change |\n|---|---|\n| lockFileMaintenance | All locks refreshed |\n| major | `1.0.0` → `2.0.0` |\n' }), pendingStability(), /one lock file maintenance row/)
+  refuse(lfm({ body: '| Update | Change |\n|---|---|\n| major | `1.0.0` → `2.0.0` |\n' }), pendingStability(), /one lock file maintenance row/)
+  refuse(lfm({ body: BODY }), pendingStability(), /no lock file maintenance table/)
 })
 
 test('a stale head (checks green on an older commit) is refused', () => {
