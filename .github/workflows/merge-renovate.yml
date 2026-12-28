@@ -1,8 +1,9 @@
 name: merge-renovate
 
-# Fleet policy (W-3413): merges a site's Renovate PR for a minor or patch update as soon as its checks pass, instead of
-# waiting for Renovate's next run (renovate/site.json already automerges these; Renovate's App may bypass the `sites`
-# ruleset's review for its own PRs, B145). A site repo calls it when its checks workflow finishes:
+# Fleet policy (W-3413, W-3495): merges a site's Renovate PR for a minor or patch update as soon as its checks pass,
+# instead of waiting for Renovate's next run (renovate/site.json already automerges these; Renovate's App may bypass
+# the `sites` ruleset's review for its own PRs, B145). It merges Renovate's weekly lock file maintenance the same way
+# (James, 2026-12-28), which site.json leaves to it. A site repo calls it when its checks workflow finishes:
 #   on:
 #     workflow_run:
 #       workflows: [site-checks]
@@ -34,7 +35,7 @@ name: merge-renovate
 # A workflow_run run is trusted: it runs the caller's workflow from the default branch, with its secrets, never the
 # PR's. So this never checks out or runs the PR's code. It loads only this repo's scripts, at the commit of this file the
 # run uses, and decides from GitHub's API alone (scripts/mergeRenovate.mjs: Renovate's App, a renovate/ branch in the
-# same repo into main, pnpm-lock.yaml alone, Renovate's own verified commits, a minor or patch upgrade by title and body,
+# same repo into main, pnpm-lock.yaml alone, Renovate's own verified commits, a minor or patch upgrade (or lock file maintenance) by title and body,
 # every required check green on the PR's current head). The `decide` job runs that decision on the run's own read-only
 # token, outside the environment, so a "no" never enters it or creates a deployment. Only a "yes" starts the `merge` job
 # in the environment. It decides again on the run's token, with the same script commit and inputs, so every gate holds

@@ -12,11 +12,18 @@
 // - its title and body say a minor or patch update: a title "update [dependency] X to vA.B.C" or "update all non-major
 //   dependencies", and an update table whose every Change is `a.b.c` → `x.y.z`, strictly newer and within the same
 //   major (and, for 0.x, the same minor, as release-check's isMinorOrPatch reads it). Anything it can't read that way (a
-//   major, a downgrade, a range, a digest, lock-file maintenance, a truncated body) is left for Renovate and James;
+//   major, a downgrade, a range, a digest, a truncated body) is left for Renovate and James;
+// - or it is Renovate's weekly lock file maintenance (James, 12-28, W-3495): the exact title "lock file maintenance",
+//   from the branch renovate/lock-file-maintenance, with Renovate's one-row table "lockFileMaintenance | All locks
+//   refreshed". It still changes pnpm-lock.yaml alone, so every version stays inside package.json's ranges;
 // - on the PR's current head commit, the `sites` ruleset's checks (ci / ci-site, axe / axe) and any the caller adds
 //   succeeded as GitHub Actions check runs, renovate/stability-days' latest status is a success that Renovate's App set,
 //   and no other check or status is failing or still running. A same-named status, a run from another App or with no
-//   App, or a check run named like Renovate's status stands in for none of them.
+//   App, or a check run named like Renovate's status stands in for none of them. Lock file maintenance is the one
+//   exception to the stability status: Renovate never clears it there (it sat pending from 12-05 on sandystreets-app
+//   #76, which is why platform's app.json turns it off for app repos), so its state is ignored. The release-age wait
+//   comes from pnpm instead: Renovate rebuilds the lockfile with the repo's own pnpm, whose minimumReleaseAge (24 hours
+//   by default, longer where pnpm-workspace.yaml sets it) never picks a version younger than that.
 // The merge is a squash pinned to the decided head commit (the REST merge's `sha`), so a push after the decision makes GitHub
 // refuse it. A "no" is a normal outcome (exit 0). So is a merge GitHub refuses (a 4xx, e.g. 405 until the merge App is a
 // bypass actor on the `sites` ruleset): a warning, and Renovate's next run merges the PR as before. A 401 or 403 is not:
@@ -76,15 +83,20 @@ const TITLE_SUFFIX = /(?: \[security\])?$/
 const TITLE_GROUP = new RegExp(`${TITLE_PREFIX.source}all non-major dependencies${TITLE_SUFFIX.source}`)
 const TITLE_MAJOR = new RegExp(`${TITLE_PREFIX.source}(?:dependency )?(.+?) to v\\d+${TITLE_SUFFIX.source}`)
 const TITLE_VERSION = new RegExp(`${TITLE_PREFIX.source}(?:dependency )?(.+?) to v(\\d+\\.\\d+\\.\\d+)${TITLE_SUFFIX.source}`)
+// Lock file maintenance (base.json lockFileMaintenance): one title, one branch, one table row.
+const TITLE_LOCKFILE = /^chore\(deps\): lock file maintenance$/
+export const LOCKFILE_BRANCH = 'renovate/lock-file-maintenance'
+const LOCKFILE_ROW = /^\|\s*lockFileMaintenance\s*\|\s*All locks refreshed\s*\|\s*$/
 
 /**
- * What a Renovate PR title says: a major, the minor/patch group, one update to a full version, or null when it can't
- * be read as any of those.
+ * What a Renovate PR title says: a major, the minor/patch group, one update to a full version, lock file maintenance,
+ * or null when it can't be read as any of those.
  * @param {string | undefined} title
- * @returns {{ kind: 'major' } | { kind: 'group' } | { kind: 'single', name: string, version: string } | null}
+ * @returns {{ kind: 'major' } | { kind: 'group' } | { kind: 'lockfile' } | { kind: 'single', name: string, version: string } | null}
  */
 export function titleKind(title) {
   const t = String(title ?? '')
+  if (TITLE_LOCKFILE.test(t)) return { kind: 'lockfile' }
   if (/\(major\)/i.test(t)) return { kind: 'major' }
   if (TITLE_GROUP.test(t)) return { kind: 'group' }
   if (TITLE_MAJOR.test(t)) return { kind: 'major' }
@@ -141,6 +153,7 @@ export function updateProblem(title, body) {
   const t = titleKind(title)
   if (!t) return `its title "${title}" isn't one Renovate gives a minor or patch update`
   if (t.kind === 'major') return `it is a major update (title "${title}")`
+  if (t.kind === 'lockfile') return lockfileProblem(body)
   const parsed = bodyUpdates(body)
   if ('problem' in parsed) return `its update can't be classified: ${parsed.problem}`
   for (const r of parsed.rows) {
@@ -152,6 +165,27 @@ export function updateProblem(title, body) {
   }
   if (t.kind === 'single' && !parsed.rows.every((r) => r.to === t.version)) {
     return `its title names v${t.version}, but its update table doesn't move every row to it`
+  }
+  return null
+}
+
+/**
+ * Why a lock file maintenance PR's body isn't Renovate's, or null when it is: an update table (Update | Change) whose
+ * only row is "lockFileMaintenance | All locks refreshed". Fails closed, like updateProblem.
+ * @param {string | undefined} body
+ * @returns {string | null}
+ */
+export function lockfileProblem(body) {
+  if (!body) return "its update can't be classified: its body is empty"
+  if (/PR body was truncated/i.test(body)) return "its update can't be classified: its body was truncated"
+  const lines = body.split(/\r?\n/)
+  const start = lines.findIndex((l) => l.trim().startsWith('|') && cells(l).map(headerText).join('|') === 'Update|Change')
+  if (start === -1) return 'its body has no lock file maintenance table (Update | Change)'
+  if (!/^\|?\s*:?-{3,}/.test(lines[start + 1] ?? '')) return 'its update table has no header separator'
+  const rows = []
+  for (let i = start + 2; i < lines.length && lines[i].trim().startsWith('|'); i++) rows.push(lines[i])
+  if (rows.length !== 1 || !LOCKFILE_ROW.test(rows[0])) {
+    return 'its update table isn\'t Renovate\'s one lock file maintenance row ("lockFileMaintenance | All locks refreshed")'
   }
   return null
 }
@@ -180,9 +214,11 @@ export function latestStatuses(list) {
  * @param {string} headSha the PR's current head
  * @param {Checks} checks
  * @param {string[]} required GitHub Actions checks to require; the `sites` ruleset's two are always added
+ * @param {{ stability?: boolean }} [options] stability: false skips Renovate's stability status (lock file maintenance
+ *   only, where Renovate never clears it); every other rule holds
  * @returns {string[]}
  */
-export function checkProblems(headSha, checks, required) {
+export function checkProblems(headSha, checks, required, { stability: needStability = true } = {}) {
   if (checks?.sha !== headSha) return [`its checks were read for ${short(checks?.sha)}, not its head ${short(headSha)}`]
   const problems = []
   const names = [...new Set([...DEFAULT_REQUIRED, ...required])].filter((n) => n !== STABILITY)
@@ -202,8 +238,8 @@ export function checkProblems(headSha, checks, required) {
   }
   // Renovate's own status, set by Renovate's App: a check run of that name, or a status anyone else set, is not it.
   if (checks.runs.some((r) => r.name === STABILITY)) problems.push(`${STABILITY} is a check run, not only Renovate's status`)
-  const stability = checks.statuses.filter((s) => s.context === STABILITY)
-  if (stability.length === 0) problems.push(`required status ${STABILITY} hasn't reported on ${short(headSha)}`)
+  const stability = needStability ? checks.statuses.filter((s) => s.context === STABILITY) : []
+  if (needStability && stability.length === 0) problems.push(`required status ${STABILITY} hasn't reported on ${short(headSha)}`)
   for (const s of stability) {
     if (s.creatorId !== RENOVATE_ID) problems.push(`required status ${STABILITY} was set by ${s.creatorId ?? 'an unknown creator'}, not Renovate's App`)
     else if (s.state !== 'success') problems.push(`required status ${STABILITY} is ${s.state}`)
@@ -248,11 +284,14 @@ export function decide(pr, checks, required) {
   if (pr.commits.length === 0 || !pr.commits.every((c) => c.authorId === RENOVATE_ID && c.verified)) {
     reasons.push("it has commits that are not Renovate's verified commits")
   }
+  const lockfile = titleKind(pr.title)?.kind === 'lockfile'
+  if (lockfile && pr.headRef !== LOCKFILE_BRANCH) reasons.push(`its lock file maintenance title is on ${pr.headRef}, not ${LOCKFILE_BRANCH}`)
   const update = updateProblem(pr.title, pr.body)
   if (update) reasons.push(update)
-  reasons.push(...checkProblems(pr.headSha, checks, required))
+  reasons.push(...checkProblems(pr.headSha, checks, required, { stability: !lockfile }))
   if (reasons.length > 0) return { merge: false, reason: reasons.join('; '), reasons }
-  return { merge: true, reason: `a minor or patch update, lockfile only, every required check passed on ${short(pr.headSha)}`, reasons }
+  const what = lockfile ? 'lock file maintenance' : 'a minor or patch update'
+  return { merge: true, reason: `${what}, lockfile only, every required check passed on ${short(pr.headSha)}`, reasons }
 }
 
 /**
