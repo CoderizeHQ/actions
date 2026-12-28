@@ -15,8 +15,8 @@
 // A data refresh (platform's `refresh`; refresh-build.yml built it with the feed's secrets) is stored the same way under
 // _builds/<site>/<commit>/refreshes/<run>/, and never touches the preview either. A refresh runs every few hours and
 // changes a few percent of its files, so it uploads only what changed (W-2156): each file whose path, size and SHA-256
-// match its base, the newest complete stored build of the same commit stored by the same actions commit (refreshBase),
-// isn't uploaded, and the manifest (version 2, with every file's MD5 for release) names the object the base holds for
+// match its base (refreshBase) can be reused. Across actions commits, reuse also requires matching Content-Type and
+// Cache-Control on the stored object. The manifest (version 2, with every file's MD5 for release) names the object the base holds for
 // it instead. Since a refresh's manifest is a later refresh's base, every object it names, reused or new, is checked
 // (size, SHA-256 and, with an MD5, the ETag) before the manifest is written, so a failed check leaves no manifest.
 //
@@ -67,10 +67,9 @@ const PARALLEL = 8
 /**
  * The stored build a data refresh may reuse files from: the newest complete stored refresh of the same commit (by run
  * id, found with one delimiter list; this run's own left out), else the commit's own build. It is used only when its
- * manifest reads as that build's and it was stored by the same actions commit (workflow_sha): a stored object keeps the
- * Content-Type and Cache-Control the storing run gave it, and release's copy keeps them, so a reused object must have
- * been stored under this run's header rules.
- * @returns {Promise<{ files: Map<string, { size: number, sha256: string, key: string }>, from: string } | { files: null, why: string }>}
+ * manifest reads as that build's. Release copies the stored object's headers, so storeBuild checks Content-Type and
+ * Cache-Control on each reuse candidate when the base was stored by another actions commit.
+ * @returns {Promise<{ files: Map<string, { size: number, sha256: string, key: string }>, from: string, otherWorkflow: string | null } | { files: null, why: string }>}
  */
 export async function refreshBase({ store, bucket, site, repo, commit, run, workflowSha }) {
   const runs = (await store.folders(bucket, `${storedPrefix(site, commit)}refreshes/`))
@@ -89,8 +88,7 @@ export async function refreshBase({ store, bucket, site, repo, commit, run, work
     } catch (err) {
       return { files: null, why: `${what}'s manifest doesn't read (${err.message.split('\n')[0]})` }
     }
-    if (manifest.workflow_sha !== workflowSha) return { files: null, why: `${what} was stored by actions ${manifest.workflow_sha}, not ${workflowSha}` }
-    return { files: new Map(files.map((f) => [f.path, f])), from: what }
+    return { files: new Map(files.map((f) => [f.path, f])), from: what, otherWorkflow: manifest.workflow_sha === workflowSha ? null : String(manifest.workflow_sha || 'unknown') }
   }
   return { files: null, why: `no complete stored build of ${commit} yet` }
 }
@@ -137,8 +135,19 @@ export async function storeBuild({ store, site, repo, commit, rebuild = null, re
       return b && b.size === f.size && b.sha256 === f.sha256 && isStoredKeyFor(b.key, { site, commit, file: f.path }) ? b.key : null
     }
     const entries = local.map((f) => ({ ...f, key: reuse(f) ?? storedKey(site, commit, f.path, run) }))
+    let headersChanged = 0
+    if (base?.otherWorkflow) {
+      await pool(entries.filter((f) => f.key !== storedKey(site, commit, f.path, run)), PARALLEL, async (f) => {
+        const head = await store.head(bucket, f.key)
+        if (head?.contentType !== contentTypeFor(f.path) || head.cacheControl !== cacheControlFor(f.path)) {
+          f.key = storedKey(site, commit, f.path, run)
+          headersChanged++
+        }
+      })
+    }
     const uploads = entries.filter((f) => f.key === storedKey(site, commit, f.path, run))
-    if (base?.files) log(`reusing ${entries.length - uploads.length} unchanged files from ${base.from}`)
+    if (base?.otherWorkflow) log(`reusing ${entries.length - uploads.length} files from ${base.from} (stored by actions ${base.otherWorkflow.slice(0, 7)}; headers checked), uploading ${headersChanged} whose headers changed`)
+    else if (base?.files) log(`reusing ${entries.length - uploads.length} unchanged files from ${base.from}`)
     else if (base) log(`not reusing files: ${base.why}`)
     log(`storing ${uploads.length} files under ${storedPrefix(site, commit, run)}`)
     await pool(uploads, PARALLEL, async (f) => {
