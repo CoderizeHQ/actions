@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.33.1](https://github.com/CoderizeHQ/actions/compare/v1.33.0...v1.33.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **deploy-preview:** reuse a refresh base stored by another actions commit when each file's headers match (fleet policy) ([#150](https://github.com/CoderizeHQ/actions/issues/150)) ([979b9f5](https://github.com/CoderizeHQ/actions/commit/979b9f57def00691de3cec24a2a5f8d58651bc3a))
+
 ## [1.33.0](https://github.com/CoderizeHQ/actions/compare/v1.32.0...v1.33.0) (2026-12-28)
 
 
