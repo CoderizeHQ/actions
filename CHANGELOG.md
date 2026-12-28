@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.32.0](https://github.com/CoderizeHQ/actions/compare/v1.31.0...v1.32.0) (2026-12-28)
+
+
+### Features
+
+* **ci-tofu:** fleet policy: plan aws/live-apps on platform PRs ([#143](https://github.com/CoderizeHQ/actions/issues/143)) ([775d35f](https://github.com/CoderizeHQ/actions/commit/775d35f06900b9dd31ab90ca045e9207ea884204))
+
 ## [1.31.0](https://github.com/CoderizeHQ/actions/compare/v1.30.0...v1.31.0) (2026-12-27)
 
 
