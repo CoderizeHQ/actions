@@ -298,7 +298,16 @@ still names the run's own commit, which the deploy role trusts as before.
      version release up to the run's commit must be the squash of a Renovate App PR from `renovate/**` with only
      Renovate's verified commits, changing only `pnpm-lock.yaml` (and for a pnpm update package.json's
      `packageManager` line, to a minor or patch pnpm, nothing else in package.json), every version move minor or patch
-     from the npm registry, all checks passed. The one other commit allowed is platform's file sync: written by the
+     from the npm registry, all checks passed. Renovate's weekly lock file maintenance is released by the same rule
+     as merge-renovate's lock-file kind (W-4587, below; both read it from `scripts/lib/renovate.mjs`): exactly the
+     title "chore(deps): lock file maintenance", from `renovate/lock-file-maintenance`, with Renovate's one-row table
+     "lockFileMaintenance | All locks refreshed", and changing `pnpm-lock.yaml` alone. No range in package.json moved,
+     so a version move of any size passes (this week's held 31 sites on transitive majors such as hookified 2.2.0 →
+     3.3.1), though every package must still come from the npm registry. Its `renovate/stability-days` status is not
+     required, since Renovate never clears it there and pnpm's `minimumReleaseAge` (24 hours by default) already keeps
+     the rebuilt lockfile off younger versions; every other check and commit status on its last commit must still be a
+     success. One with that title that misses any of those (another branch, no row, package.json or any other file
+     changed) is judged as any other Renovate PR. The one other commit allowed is platform's file sync: written by the
      platform App through GitHub's API (committer web-flow, signed), one parent, no renames, and touching only platform's
      synced files that change neither the build nor the release (`CODEOWNERS`, `renovate.json` and
      `.github/workflows/merge-renovate.yml`; platform's `tofu/sites.tf` `local.site_files`, which `PLATFORM_FILES` must
@@ -585,7 +594,9 @@ normal, green run):
   weekly release reads it). A major, a downgrade, a range, a digest or a truncated body is left for Renovate and James;
 - or it is Renovate's weekly lock file maintenance (James, 2026-12-28, W-3495): exactly the title "chore(deps): lock
   file maintenance", from `renovate/lock-file-maintenance`, with Renovate's one-row table "lockFileMaintenance | All
-  locks refreshed". It still changes `pnpm-lock.yaml` alone, so every version stays inside package.json's ranges;
+  locks refreshed". It still changes `pnpm-lock.yaml` alone, so every version stays inside package.json's ranges.
+  The weekly dependency-only release reads it the same way, from the same `scripts/lib/renovate.mjs`, so a lock file
+  maintenance PR this merges is released too (W-4587);
 - on the PR's current head commit, `ci / ci-site`, `axe / axe` and any `extra-checks` succeeded as GitHub Actions
   check runs, the latest `renovate/stability-days` status is a success set by Renovate's App, and nothing else is
   failing or still running. A same-named status, a run from another App, or a check run named like Renovate's status
