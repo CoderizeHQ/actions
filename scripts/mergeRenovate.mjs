@@ -32,7 +32,7 @@
 
 import { RENOVATE_ID, isMinorOrPatch } from '../release-check/dependencyCheck.mjs'
 import { output, runIfMain, summary } from './lib/report.mjs'
-import { LOCKFILE_BRANCH, STABILITY, TITLE_LOCKFILE, cells, headerText, lockfileProblem } from './lib/renovate.mjs'
+import { LOCKFILE_BRANCH, SITE_REQUIRED, STABILITY, TITLE_LOCKFILE, cells, headerText, lockfileProblem } from './lib/renovate.mjs'
 
 // The lock file maintenance rules live in lib/renovate.mjs, shared with the weekly dependency-only release (W-4587).
 export { LOCKFILE_BRANCH, STABILITY, lockfileProblem }
@@ -41,7 +41,7 @@ export { LOCKFILE_BRANCH, STABILITY, lockfileProblem }
 export const RENOVATE_LOGINS = new Set(['coderizehq-renovate[bot]', 'app/coderizehq-renovate'])
 
 /** What the `sites` ruleset requires of every site PR (site-checks.yml). Always required; a caller may only add. */
-export const DEFAULT_REQUIRED = ['ci / ci-site', 'axe / axe']
+export const DEFAULT_REQUIRED = SITE_REQUIRED
 
 /** The base branch a merged PR must target, whatever the repository's default branch is. */
 export const BASE = 'main'

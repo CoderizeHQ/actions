@@ -305,9 +305,11 @@ still names the run's own commit, which the deploy role trusts as before.
      so a version move of any size passes (this week's held 31 sites on transitive majors such as hookified 2.2.0 →
      3.3.1), though every package must still come from the npm registry. Its `renovate/stability-days` status is not
      required, since Renovate never clears it there and pnpm's `minimumReleaseAge` (24 hours by default) already keeps
-     the rebuilt lockfile off younger versions; every other check and commit status on its last commit must still be a
-     success. One with that title that misses any of those (another branch, no row, package.json or any other file
-     changed) is judged as any other Renovate PR. The one other commit allowed is platform's file sync: written by the
+     the rebuilt lockfile off younger versions. Its `ci / ci-site` and `axe / axe` must have run as GitHub Actions jobs
+     and succeeded (skipped or neutral is not enough; the wrapper jobs `ci` and `axe` may skip), and every other check
+     and commit status on its last commit must still pass; statuses GitHub can't show hold it. A PR whose title names
+     lock file maintenance, or that comes from that branch, but misses any of those (another branch, an inexact title,
+     no row, package.json or any other file changed) is held outright, never judged as an ordinary Renovate PR. The one other commit allowed is platform's file sync: written by the
      platform App through GitHub's API (committer web-flow, signed), one parent, no renames, and touching only platform's
      synced files that change neither the build nor the release (`CODEOWNERS`, `renovate.json` and
      `.github/workflows/merge-renovate.yml`; platform's `tofu/sites.tf` `local.site_files`, which `PLATFORM_FILES` must

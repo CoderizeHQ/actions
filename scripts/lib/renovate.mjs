@@ -6,6 +6,9 @@
 /** Renovate's own status: the update's release is older than minimumReleaseAge. Renovate never clears it on lock file maintenance. */
 export const STABILITY = 'renovate/stability-days'
 
+/** What the `sites` ruleset requires of every site PR (site-checks.yml): GitHub Actions runs that must succeed. */
+export const SITE_REQUIRED = ['ci / ci-site', 'axe / axe']
+
 // Lock file maintenance (base.json lockFileMaintenance): one title, one branch, one table row.
 export const TITLE_LOCKFILE = /^chore\(deps\): lock file maintenance$/
 export const LOCKFILE_BRANCH = 'renovate/lock-file-maintenance'

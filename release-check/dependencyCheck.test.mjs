@@ -5,7 +5,10 @@ import {
   decideDependencyRun,
   directDependencies,
   inertPrProblems,
+  claimsMaintenance,
   isLockfileMaintenance,
+  maintenanceCheckProblems,
+  maintenanceProblems,
   isMinorOrPatch,
   isTransitiveUpgrade,
   lockfileChanges,
@@ -18,7 +21,8 @@ import {
   WEB_FLOW_ID,
 } from './dependencyCheck.mjs'
 import { LOCKFILE_BRANCH as MERGE_LOCKFILE_BRANCH, STABILITY as MERGE_STABILITY, lockfileProblem as mergeLockfileProblem } from '../scripts/mergeRenovate.mjs'
-import { LOCKFILE_BRANCH, STABILITY, lockfileProblem } from '../scripts/lib/renovate.mjs'
+import { DEFAULT_REQUIRED as MERGE_REQUIRED } from '../scripts/mergeRenovate.mjs'
+import { LOCKFILE_BRANCH, SITE_REQUIRED, STABILITY, lockfileProblem } from '../scripts/lib/renovate.mjs'
 
 const lockPatch = [
   '@@ -100,7 +100,7 @@ packages:',
@@ -526,7 +530,10 @@ test('without a direct update in the PR, or with one too far, every package is s
     }),
   )
   assert.equal(r.ok, false)
-  assert.deepEqual(r.reasons, [`#7: ${strictReason[0]}`])
+  // Its branch names lock file maintenance but it isn't Renovate's exactly (no title, no table), so it holds outright too.
+  assert.deepEqual(r.reasons.slice(0, 1), [`#7: ${strictReason[0]}`])
+  assert.match(r.reasons[1], /^#7 is not Renovate's lock file maintenance as merge-renovate reads it: its title isn't exactly/)
+  assert.equal(r.reasons.length, 2)
   // A direct package whose only change is its peer suffix hasn't moved, so it opens no leeway.
   const peerOnly = '-  astro@7.5.0(@types/node@26.6.10):\n+  astro@7.5.0(@types/node@26.6.11):\n' + maintenance
   assert.deepEqual(lockfileChanges(peerOnly, siteDirect).problems, strictReason)
@@ -731,6 +738,9 @@ const maintenancePatch = [
   '+  hookified@3.3.1: {}',
 ].join('\n')
 const stabilityPending = { context: 'renovate/stability-days', state: 'pending' }
+// #36's head 6bbe0ac as GitHub listed it: the wrapper jobs ci and axe skipped, the ruleset's two jobs a success.
+const run = (name, conclusion, over = {}) => ({ name, status: 'completed', conclusion, app: 'github-actions', ...over })
+const maintenanceChecks = [run('ci', 'skipped'), run('axe', 'skipped'), run('ci / ci-site', 'success'), run('axe / axe', 'success')]
 const maintenancePr = (over = {}) =>
   pr({
     number: 36,
@@ -739,12 +749,7 @@ const maintenancePr = (over = {}) =>
     headRef: 'renovate/lock-file-maintenance',
     files: [{ name: 'pnpm-lock.yaml', status: 'modified', patch: maintenancePatch }],
     direct: siteDirect,
-    checks: [
-      { name: 'ci', status: 'completed', conclusion: 'skipped' },
-      { name: 'axe', status: 'completed', conclusion: 'skipped' },
-      { name: 'ci / ci-site', status: 'completed', conclusion: 'success' },
-      { name: 'axe / axe', status: 'completed', conclusion: 'success' },
-    ],
+    checks: maintenanceChecks,
     statusState: 'pending',
     statusCount: 1,
     statuses: [stabilityPending],
@@ -758,11 +763,21 @@ const today36 = [
   '#36: qified 0.10.1 → 0.13.4 is not a minor or patch update',
   '#36: commit status is pending',
 ]
+const claimRe = /^#36 is not Renovate's lock file maintenance as merge-renovate reads it: /
+/** The reasons a PR that claims lock file maintenance but isn't Renovate's gets: today's, then the outright hold. */
+const heldAsClaim = (r, before, part) => {
+  assert.equal(r.ok, false)
+  assert.deepEqual(r.reasons.slice(0, -1), before)
+  assert.match(r.reasons.at(-1), claimRe)
+  assert.ok(r.reasons.at(-1).includes(part), `${r.reasons.at(-1)} names ${part}`)
+}
 
 test("release-check reads lock file maintenance from merge-renovate's own rule (W-4587)", () => {
   assert.equal(mergeLockfileProblem, lockfileProblem)
   assert.equal(MERGE_LOCKFILE_BRANCH, LOCKFILE_BRANCH)
   assert.equal(MERGE_STABILITY, STABILITY)
+  assert.equal(MERGE_REQUIRED, SITE_REQUIRED)
+  assert.deepEqual(SITE_REQUIRED, ['ci / ci-site', 'axe / axe'])
   assert.equal(isLockfileMaintenance(maintenancePr()), true)
 })
 
@@ -787,8 +802,19 @@ test('a lock file maintenance PR that changes any file but pnpm-lock.yaml is jud
     const r = decideOne(p)
     assert.equal(r.ok, false, extra.name)
     assert.match(r.reasons.join(' '), /#36: commit status is pending/, extra.name)
+    assert.match(r.reasons.at(-1), claimRe, extra.name)
   }
-  assert.deepEqual(decideOne(maintenancePr({ files: [...maintenancePr().files, pkg], packageJson })).reasons, today36)
+  heldAsClaim(decideOne(maintenancePr({ files: [...maintenancePr().files, pkg], packageJson })), today36, 'changes more than pnpm-lock.yaml')
+  // With nothing else wrong (green statuses, minor lockfile moves, an allowed packageManager bump), it still holds: it is
+  // never released as an ordinary pnpm update.
+  const clean = maintenancePr({
+    files: [{ name: 'pnpm-lock.yaml', status: 'modified', patch: lockPatch }, pkg],
+    packageJson,
+    statusState: 'success',
+    statusCount: 0,
+    statuses: [],
+  })
+  heldAsClaim(decideOne(clean), [], 'changes more than pnpm-lock.yaml')
   assert.match(decideOne(maintenancePr({ files: [...maintenancePr().files, { name: 'pnpm-workspace.yaml', status: 'modified' }] })).reasons[0], /changed more than pnpm-lock/)
   // pnpm-lock.yaml added, or renamed in, is not Renovate's refresh of it either.
   assert.equal(isLockfileMaintenance(maintenancePr({ files: [{ name: 'pnpm-lock.yaml', status: 'added', patch: maintenancePatch }] })), false)
@@ -800,12 +826,21 @@ test('a lock file maintenance title on another branch holds (W-4587)', () => {
     const r = decideOne(maintenancePr({ headRef }))
     assert.equal(r.ok, false, headRef)
     assert.match(r.reasons.join(' '), /hookified 2\.2\.0 → 3\.3\.1 is not a minor or patch update/, headRef)
-    assert.match(r.reasons.join(' '), /#36: commit status is pending/, headRef)
+    assert.match(r.reasons.at(-1), claimRe, headRef)
+    assert.ok(r.reasons.at(-1).includes(`it is from ${headRef}, not renovate/lock-file-maintenance`), headRef)
+    // Green statuses and only minor moves don't release it either.
+    const clean = maintenancePr({ headRef, files: [{ name: 'pnpm-lock.yaml', status: 'modified', patch: lockPatch }], statusState: 'success', statusCount: 0, statuses: [] })
+    heldAsClaim(decideOne(clean), headRef.startsWith('renovate/') ? [] : ['#36 is not from a renovate/ branch'], `it is from ${headRef}`)
   }
   // The title must be exact too.
   for (const title of ['chore(deps): lock file maintenance [security]', 'chore(deps): Lock file maintenance', 'lock file maintenance']) {
-    assert.deepEqual(decideOne(maintenancePr({ title })).reasons, today36, title)
+    heldAsClaim(decideOne(maintenancePr({ title })), today36, "its title isn't exactly")
+    // Off the branch as well, a title naming lock file maintenance still holds outright.
+    const clean = maintenancePr({ title, headRef: 'renovate/all-minor-patch', files: [{ name: 'pnpm-lock.yaml', status: 'modified', patch: lockPatch }], statusState: 'success', statusCount: 0, statuses: [] })
+    heldAsClaim(decideOne(clean), [], "its title isn't exactly")
   }
+  assert.equal(claimsMaintenance({ title: 'chore(deps): update dependency astro to v7.5.1', headRef: 'renovate/astro-monorepo' }), false)
+  assert.equal(claimsMaintenance({ title: 'chore(deps): Lock-file maintenance', headRef: 'renovate/x' }), true)
 })
 
 test("a lock file maintenance PR whose body lacks Renovate's one row holds (W-4587)", () => {
@@ -819,7 +854,7 @@ test("a lock file maintenance PR whose body lacks Renovate's one row holds (W-45
   ]) {
     const p = maintenancePr({ body })
     assert.equal(isLockfileMaintenance(p), false, JSON.stringify(body))
-    assert.deepEqual(decideOne(p).reasons, today36, JSON.stringify(body))
+    heldAsClaim(decideOne(p), today36, maintenanceProblems(p)[0])
   }
 })
 
@@ -830,16 +865,35 @@ test('a lock file maintenance PR with any other check or status failing or pendi
     assert.equal(r.ok, false, JSON.stringify(over))
     assert.match(r.reasons.join(' '), re, JSON.stringify(over))
   }
-  refuse({ checks: [...ok.slice(0, 2), { name: 'ci / ci-site', status: 'completed', conclusion: 'failure' }, ok[3]] }, /#36: check ci \/ ci-site is failure/)
-  refuse({ checks: [...ok.slice(0, 3), { name: 'axe / axe', status: 'in_progress', conclusion: null }] }, /#36: check axe \/ axe is in_progress/)
-  refuse({ checks: [...ok, { name: 'gitleaks', status: 'completed', conclusion: 'cancelled' }] }, /check gitleaks is cancelled/)
+  refuse({ checks: [...ok.slice(0, 2), run('ci / ci-site', 'failure'), ok[3]] }, /#36: check ci \/ ci-site is failure/)
+  refuse({ checks: [...ok.slice(0, 3), run('axe / axe', null, { status: 'in_progress' })] }, /#36: check axe \/ axe is in_progress/)
+  refuse({ checks: [...ok, run('gitleaks', 'cancelled')] }, /check gitleaks is cancelled/)
   refuse({ checks: [] }, /#36 has no checks/)
+  // The ruleset's two jobs must have run and succeeded: missing, skipped or neutral is not enough, though the wrapper
+  // jobs may skip as on every site PR.
+  const only = (r) => r.reasons.filter((x) => x.includes('required check'))
+  assert.deepEqual(only(decideOne(maintenancePr({ checks: ok.filter((c) => c.name !== 'axe / axe') }))), ['#36: required check axe / axe has not run'])
+  assert.deepEqual(only(decideOne(maintenancePr({ checks: ok.filter((c) => c.name.includes('/') === false) }))), [
+    '#36: required check ci / ci-site has not run',
+    '#36: required check axe / axe has not run',
+  ])
+  assert.deepEqual(decideOne(maintenancePr({ checks: [...ok.slice(0, 2), run('ci / ci-site', 'skipped'), ok[3]] })).reasons, ['#36: required check ci / ci-site is skipped'])
+  assert.deepEqual(decideOne(maintenancePr({ checks: [...ok.slice(0, 3), run('axe / axe', 'neutral')] })).reasons, ['#36: required check axe / axe is neutral'])
+  // A second run of the same job that didn't succeed holds it, as does one from another App or a same-named status.
+  assert.deepEqual(decideOne(maintenancePr({ checks: [...ok, run('axe / axe', 'skipped')] })).reasons, ['#36: required check axe / axe is skipped'])
+  assert.deepEqual(decideOne(maintenancePr({ checks: [...ok.slice(0, 2), run('ci / ci-site', 'success', { app: 'evil-app' }), ok[3]] })).reasons, [
+    '#36: required check ci / ci-site comes from evil-app, not GitHub Actions',
+  ])
+  refuse({ statusCount: 2, statuses: [stabilityPending, { context: 'ci / ci-site', state: 'success' }] }, /required check ci \/ ci-site is also a commit status/)
+  assert.deepEqual(maintenanceCheckProblems({ checks: ok, statuses: [stabilityPending] }), [])
   refuse({ statusCount: 2, statuses: [stabilityPending, { context: 'security/snyk', state: 'pending' }] }, /#36: commit status security\/snyk is pending/)
   refuse({ statusState: 'failure', statusCount: 2, statuses: [stabilityPending, { context: 'security/snyk', state: 'failure' }] }, /security\/snyk is failure/)
   refuse({ statusState: 'error', statusCount: 2, statuses: [stabilityPending, { context: 'ci/other', state: 'error' }] }, /ci\/other is error/)
   // A status the combined status didn't list (more than one page) can't be shown to be a success.
   refuse({ statusCount: 2, statuses: [stabilityPending] }, /#36: its commit statuses could not all be read/)
   refuse({ statuses: undefined }, /#36: its commit statuses could not all be read/)
+  // gh's null for a 404 on the combined status is unreadable, not "no statuses".
+  refuse({ statusCount: 0, statuses: null }, /#36: its commit statuses could not all be read/)
   assert.deepEqual(maintenanceStatusProblems({ statusCount: 1, statuses: [stabilityPending] }), [])
   // The rest of the Renovate rules still hold: Renovate's verified commits, a registry download, a readable diff.
   refuse({ commits: [{ authorId: 1, verified: true }] }, /verified/)
@@ -856,7 +910,11 @@ test('a Renovate minor or patch update with its stability status pending still h
   assert.equal(r.ok, false)
   assert.deepEqual(r.reasons, ['#7: commit status is pending'])
   // Even on the lock file maintenance branch: only the whole lock-file kind skips the stability status.
-  assert.deepEqual(decideOne(pr({ headRef: 'renovate/lock-file-maintenance', statusCount: 1, statuses: [stabilityPending] })).reasons, ['#7: commit status is pending'])
+  const onBranch = decideOne(pr({ headRef: 'renovate/lock-file-maintenance', statusCount: 1, statuses: [stabilityPending] }))
+  assert.deepEqual(onBranch.reasons[0], '#7: commit status is pending')
+  assert.match(onBranch.reasons[1], /^#7 is not Renovate's lock file maintenance/)
+  // A status GitHub couldn't show (gh's null on a 404) holds an ordinary update too, rather than reading as none.
+  assert.deepEqual(decideOne(pr({ statusCount: 0, statuses: null })).reasons, ['#7: its commit status could not be read'])
 })
 
 test('a Renovate major still holds, whatever its stability status (W-4587)', () => {
@@ -894,7 +952,7 @@ test("readPr reads a lock file maintenance PR's title, body and statuses from it
     }
     if (path.endsWith('/pulls/36/files')) return json([{ filename: 'pnpm-lock.yaml', status: 'modified', patch: maintenancePatch }])
     if (path.endsWith('/pulls/36/commits')) return json([{ author: { id: RENOVATE_ID }, commit: { verification: { verified: true } } }])
-    if (path.endsWith('/commits/h36/check-runs')) return json({ check_runs: maintenancePr().checks })
+    if (path.endsWith('/commits/h36/check-runs')) return json({ check_runs: maintenanceChecks.map(({ app, ...c }) => ({ ...c, app: { slug: app } })) })
     if (path.endsWith('/commits/h36/status')) {
       return json({ state: 'pending', total_count: 1, statuses: [{ context: 'renovate/stability-days', state: 'pending', description: 'Updates have not met minimum release age requirement' }] })
     }
@@ -904,6 +962,7 @@ test("readPr reads a lock file maintenance PR's title, body and statuses from it
   const p = await readPr('t', 'CoderizeHQ/12voltsupplyhouse-com-web', 'm36')
   assert.equal(p.title, 'chore(deps): lock file maintenance')
   assert.deepEqual(p.statuses, [stabilityPending])
+  assert.deepEqual(p.checks, maintenanceChecks)
   assert.ok(seen.some((u) => u.includes('/commits/h36/status')), 'statuses are read from the PR head, not the merge commit')
   assert.deepEqual(decideDependencyRun(facts({ head: 'm36', commits: [{ sha: 'm36', pr: p }] })), { ok: true, nothing: false, reasons: [], prs: [36] })
 })
