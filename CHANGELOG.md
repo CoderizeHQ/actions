@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.33.2](https://github.com/CoderizeHQ/actions/compare/v1.33.1...v1.33.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **release-check:** let platform's sync of merge-renovate.yml pass the dependency-only release (W-4570) ([#155](https://github.com/CoderizeHQ/actions/issues/155)) ([297bd8f](https://github.com/CoderizeHQ/actions/commit/297bd8fde9a03efc5fcfabda0dc70b399d56379c))
+
 ## [1.33.1](https://github.com/CoderizeHQ/actions/compare/v1.33.0...v1.33.1) (2026-12-28)
 
 
