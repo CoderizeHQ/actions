@@ -181,11 +181,86 @@ test('a direct commit is refused unless it is exactly a platform sync of the fil
 test('the files platform syncs are never build inputs', () => {
   assert.deepEqual(platformSyncProblems(sync({ files: [{ name: '.github/CODEOWNERS', status: 'modified' }] })), [])
   assert.deepEqual(platformSyncProblems(sync({ files: [{ name: 'renovate.json', status: 'added' }] })), [])
-  // The workflows decide how a commit is built and released, so a sync of either waits for James.
+  // The workflows that decide how a commit is built and released wait for James; merge-renovate.yml is the one exempt.
   for (const name of ['.github/workflows/deploy-preview.yml', '.github/workflows/release.yml']) {
     assert.match(platformSyncProblems(sync({ files: [{ name, status: 'modified' }] })).join(' '), /only James may release/)
   }
   assert.match(platformSyncProblems(sync({ files: [{ name: 'package.json5', status: 'modified' }] })).join(' '), /only James/)
+})
+
+// Platform's sync of merge-renovate.yml, as it wrote it to 12voltsupplyhouse-com-web (faf0776 added it, e989908 changed
+// it; W-4570). It only merges Renovate's PRs, which are judged as Renovate's, so it is the one workflow a sync may touch.
+const MERGE_RENOVATE = '.github/workflows/merge-renovate.yml'
+const mergeRenovateSync = (over = {}) => sync({ files: [{ name: MERGE_RENOVATE, status: 'modified' }], ...over })
+
+test("platform's sync of merge-renovate.yml doesn't stop a dependency release (W-4570)", () => {
+  assert.deepEqual(platformSyncProblems(mergeRenovateSync()), [])
+  assert.deepEqual(platformSyncProblems(sync({ files: [{ name: MERGE_RENOVATE, status: 'added' }] })), [])
+  const r = decideDependencyRun(
+    facts({
+      commits: [
+        { sha: 'faf0776', pr: null, commit: sync({ files: [{ name: MERGE_RENOVATE, status: 'added' }] }) },
+        { sha: 'e989908', pr: null, commit: mergeRenovateSync() },
+        { sha: 'c1', pr: pr() },
+      ],
+    }),
+  )
+  assert.deepEqual(r.reasons, [])
+  assert.equal(r.ok, true)
+})
+
+test('a sync of any other workflow still leaves the release for James', () => {
+  const held = (commit, re) => {
+    const r = decideDependencyRun(facts({ commits: [{ sha: 's1', pr: null, commit }, { sha: 'c1', pr: pr() }] }))
+    assert.equal(r.ok, false)
+    assert.match(r.reasons.join(' '), re)
+  }
+  held(sync({ files: [{ name: '.github/workflows/deploy-preview.yml', status: 'modified' }] }), /changes \.github\/workflows\/deploy-preview\.yml, which only James may release/)
+  held(sync({ files: [{ name: '.github/workflows/release.yml', status: 'modified' }] }), /changes \.github\/workflows\/release\.yml, which only James may release/)
+  for (const name of [
+    '.github/workflows/rebuild.yml',
+    '.github/workflows/refresh.yml',
+    '.github/workflows/merge-renovate.yaml',
+    '.github/workflows/merge-renovate.yml.bak',
+    '.github/workflows/x/merge-renovate.yml',
+    'merge-renovate.yml',
+  ]) {
+    held(sync({ files: [{ name, status: 'modified' }] }), /only James may release/)
+  }
+  // merge-renovate.yml beside another workflow: the other one holds the release.
+  const both = sync({
+    files: [
+      { name: MERGE_RENOVATE, status: 'modified' },
+      { name: '.github/workflows/deploy-preview.yml', status: 'modified' },
+    ],
+  })
+  held(both, /changes \.github\/workflows\/deploy-preview\.yml/)
+  assert.doesNotMatch(platformSyncProblems(both).join(' '), /merge-renovate/)
+})
+
+test('merge-renovate.yml is exempt only in a real platform sync, never renamed in', () => {
+  const held = (commit, re) => {
+    const r = decideDependencyRun(facts({ commits: [{ sha: 's1', pr: null, commit }, { sha: 'c1', pr: pr() }] }))
+    assert.equal(r.ok, false)
+    assert.match(r.reasons.join(' '), re)
+  }
+  held(mergeRenovateSync({ authorId: 74272118 }), /not written by the platform App/)
+  held(mergeRenovateSync({ pusherId: 74272118 }), /platform App pushing it/)
+  held(mergeRenovateSync({ pusherId: null }), /platform App pushing it/)
+  held(mergeRenovateSync({ committerId: PLATFORM_ID }), /GitHub made and signed/)
+  held(mergeRenovateSync({ verified: false }), /GitHub made and signed/)
+  held(mergeRenovateSync({ parents: 2 }), /merge commit/)
+  held(mergeRenovateSync({ filesComplete: false }), /could not all be listed/)
+  held(sync({ files: [{ name: MERGE_RENOVATE, status: 'renamed', previous: '.github/workflows/release.yml' }] }), /renames \.github\/workflows\/release\.yml to \.github\/workflows\/merge-renovate\.yml/)
+  held(sync({ files: [{ name: MERGE_RENOVATE, status: 'modified', previous: 'src/pages/index.astro' }] }), /renames src\/pages\/index\.astro/)
+  // A person's direct commit of it, through GitHub's web editor (web-flow signs that too), is no platform sync.
+  held(mergeRenovateSync({ authorId: 74272118, pusherId: 74272118 }), /not written by the platform App/)
+  // Nor does a person's PR changing it pass: it is neither Renovate's nor build-inert.
+  const human = pr({ number: 9, mergeSha: 's1', authorId: 74272118, headRef: 'fix/merge', files: [{ name: MERGE_RENOVATE, status: 'modified' }] })
+  const r = decideDependencyRun(facts({ commits: [{ sha: 's1', pr: human }, { sha: 'c1', pr: pr() }] }))
+  assert.equal(r.ok, false)
+  assert.match(r.reasons.join(' '), /#9/)
+  assert.match(r.reasons.join(' '), /merge-renovate\.yml/)
 })
 
 test('a gap of platform syncs alone publishes nothing', () => {

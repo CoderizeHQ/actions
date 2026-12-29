@@ -15,10 +15,14 @@
 // transitive package may still never move a major, go from 0.x to 1.x, go down, or come from anywhere but the
 // registry. A lockfile that can't be read or parsed makes every package direct.
 // The one other commit allowed is platform's own file sync: a commit the platform App wrote straight to main through
-// GitHub's API (signed by GitHub as web-flow) that touches only CODEOWNERS or renovate.json, which change neither the
-// build nor the release. Only bypass actors on the `sites` ruleset can write to main without a PR, and platform writes
-// its files there (platform tofu/sites.tf), so without this one sync would block every later dependency-only release.
-// A sync of a workflow (deploy-preview.yml or release.yml) still leaves the next release for James.
+// GitHub's API (signed by GitHub as web-flow) that touches only CODEOWNERS, renovate.json or merge-renovate.yml, which
+// change neither the build nor the release. Only bypass actors on the `sites` ruleset can write to main without a PR,
+// and platform writes its files there (platform tofu/sites.tf), so without this one sync would block every later
+// dependency-only release. merge-renovate.yml is the one workflow allowed (W-4570, James 2026-12-29; platform #613 added
+// it on 2026-12-23 and held 33 sites' releases): it changes neither what is built nor how it's built or released, and
+// only merges Renovate's PRs, each of which is still judged by the Renovate rules above when it is released. A sync of
+// any other workflow (deploy-preview.yml, release.yml or anything else under .github/workflows/) still leaves the next
+// release for James.
 // A PR that isn't Renovate's is allowed too when it cannot change the built site (B241, after the fleet's 2026-12-14
 // make-image cleanup blocked every site's dependency releases): squash-merged into main, every check on its last commit
 // passed, and every file it touches is build-inert (inertPrProblems): Markdown docs or tests outside src/ and public/,
@@ -42,13 +46,18 @@ export const PLATFORM_ID = 356706027 // coderizehq-platform[bot]: platform's App
 export const WEB_FLOW_ID = 19864447 // web-flow: GitHub's committer, and signer, for commits an App makes through the API
 
 // The files platform writes into every site repo (CoderizeHQ/platform tofu/sites.tf, local.site_files) that change
-// neither what is built, nor how it's built or released. Keep this in step with it. The two workflows platform syncs
-// are left out on purpose: deploy-preview.yml decides how a commit's stored build is made, and release.yml how it is
-// released, so after a sync of either the next release goes live only with James's approval. A file that is part of the
-// build or release (NEVER_EXEMPT) is refused even if it is ever added here.
-export const PLATFORM_FILES = new Set(['.github/CODEOWNERS', 'renovate.json'])
+// neither what is built, nor how it's built or released. Keep this in step with platform's local.site_files: a file
+// added there and not here holds every site's dependency-only release until it is (W-4570). merge-renovate.yml is the
+// one workflow here (W-4570, James 2026-12-29): it builds nothing and releases nothing, and only merges Renovate's PRs,
+// each of which is still judged by the Renovate rules when it is released, so a sync of it changes neither what is
+// built nor how it's built or released. The other workflows platform syncs are left out on purpose: deploy-preview.yml
+// decides how a commit's stored build is made, release.yml how it is released, and rebuild.yml and refresh.yml build
+// and publish the site themselves, so after a sync of any of them the next release goes live only with James's
+// approval. A file that is part of the build or release (NEVER_EXEMPT) is refused even if it is ever added here.
+export const PLATFORM_FILES = new Set(['.github/CODEOWNERS', 'renovate.json', '.github/workflows/merge-renovate.yml'])
+// Every workflow but exactly .github/workflows/merge-renovate.yml stays refused, whatever PLATFORM_FILES says.
 const NEVER_EXEMPT =
-  /^(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.npmrc|astro\.config\.[a-z]+|\.github\/workflows\/.*|src\/.*|public\/.*)$/
+  /^(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.npmrc|astro\.config\.[a-z]+|\.github\/workflows\/(?!merge-renovate\.yml$).*|src\/.*|public\/.*)$/
 
 /**
  * Why a commit that isn't a PR merge is not platform's file sync, or [] when it is one.

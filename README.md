@@ -300,9 +300,12 @@ still names the run's own commit, which the deploy role trusts as before.
      `packageManager` line, to a minor or patch pnpm, nothing else in package.json), every version move minor or patch
      from the npm registry, all checks passed. The one other commit allowed is platform's file sync: written by the
      platform App through GitHub's API (committer web-flow, signed), one parent, no renames, and touching only platform's
-     synced files that change neither the build nor the release (`CODEOWNERS`, `renovate.json`; platform's
-     `tofu/sites.tf`). A sync of a workflow (`deploy-preview.yml` or `release.yml`) waits for James, because it changes
-     how that commit is built or released.
+     synced files that change neither the build nor the release (`CODEOWNERS`, `renovate.json` and
+     `.github/workflows/merge-renovate.yml`; platform's `tofu/sites.tf` `local.site_files`, which `PLATFORM_FILES` must
+     stay in step with). `merge-renovate.yml` is the one workflow allowed (W-4570): it only merges Renovate's PRs, each
+     still judged by the Renovate rules here, and changes neither what is built nor how it's built or released. A sync
+     of any other workflow (`deploy-preview.yml`, `release.yml` or anything else under `.github/workflows/`) waits for
+     James, because it changes how that commit is built or released.
      The run still publishes the build deploy-preview stored for the run's own commit, never a rebuild. A gap with no
      dependency update (nothing new, or platform syncs alone) publishes nothing; anything else is left for James;
    - `refs/heads/main` from the `repository_dispatch` `go-live-release` (a go-live release): platform's apply sends it,
