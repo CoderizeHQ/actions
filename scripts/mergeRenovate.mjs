@@ -15,7 +15,8 @@
 //   major, a downgrade, a range, a digest, a truncated body) is left for Renovate and James;
 // - or it is Renovate's weekly lock file maintenance (James, 12-28, W-3495): the exact title "lock file maintenance",
 //   from the branch renovate/lock-file-maintenance, with Renovate's one-row table "lockFileMaintenance | All locks
-//   refreshed". It still changes pnpm-lock.yaml alone, so every version stays inside package.json's ranges;
+//   refreshed". It still changes pnpm-lock.yaml alone, so every version stays inside package.json's ranges. The weekly
+//   dependency-only release recognises it by the same rules (lib/renovate.mjs) and releases it once merged (W-4587);
 // - on the PR's current head commit, the `sites` ruleset's checks (ci / ci-site, axe / axe) and any the caller adds
 //   succeeded as GitHub Actions check runs, renovate/stability-days' latest status is a success that Renovate's App set,
 //   and no other check or status is failing or still running. A same-named status, a run from another App or with no
@@ -31,15 +32,16 @@
 
 import { RENOVATE_ID, isMinorOrPatch } from '../release-check/dependencyCheck.mjs'
 import { output, runIfMain, summary } from './lib/report.mjs'
+import { LOCKFILE_BRANCH, SITE_REQUIRED, STABILITY, TITLE_LOCKFILE, cells, headerText, lockfileProblem } from './lib/renovate.mjs'
+
+// The lock file maintenance rules live in lib/renovate.mjs, shared with the weekly dependency-only release (W-4587).
+export { LOCKFILE_BRANCH, STABILITY, lockfileProblem }
 
 /** Renovate's App as the REST API (`[bot]`) and gh (`app/`) name it. */
 export const RENOVATE_LOGINS = new Set(['coderizehq-renovate[bot]', 'app/coderizehq-renovate'])
 
-/** Renovate's own status: the update's release is older than minimumReleaseAge. Always required. */
-export const STABILITY = 'renovate/stability-days'
-
 /** What the `sites` ruleset requires of every site PR (site-checks.yml). Always required; a caller may only add. */
-export const DEFAULT_REQUIRED = ['ci / ci-site', 'axe / axe']
+export const DEFAULT_REQUIRED = SITE_REQUIRED
 
 /** The base branch a merged PR must target, whatever the repository's default branch is. */
 export const BASE = 'main'
@@ -83,10 +85,7 @@ const TITLE_SUFFIX = /(?: \[security\])?$/
 const TITLE_GROUP = new RegExp(`${TITLE_PREFIX.source}all non-major dependencies${TITLE_SUFFIX.source}`)
 const TITLE_MAJOR = new RegExp(`${TITLE_PREFIX.source}(?:dependency )?(.+?) to v\\d+${TITLE_SUFFIX.source}`)
 const TITLE_VERSION = new RegExp(`${TITLE_PREFIX.source}(?:dependency )?(.+?) to v(\\d+\\.\\d+\\.\\d+)${TITLE_SUFFIX.source}`)
-// Lock file maintenance (base.json lockFileMaintenance): one title, one branch, one table row.
-const TITLE_LOCKFILE = /^chore\(deps\): lock file maintenance$/
-export const LOCKFILE_BRANCH = 'renovate/lock-file-maintenance'
-const LOCKFILE_ROW = /^\|\s*lockFileMaintenance\s*\|\s*All locks refreshed\s*\|\s*$/
+// Lock file maintenance's title, branch and table row: lib/renovate.mjs.
 
 /**
  * What a Renovate PR title says: a major, the minor/patch group, one update to a full version, lock file maintenance,
@@ -104,10 +103,6 @@ export function titleKind(title) {
   return m ? { kind: 'single', name: m[1], version: m[2] } : null
 }
 
-// A table row's cells, without the leading and trailing pipes. Renovate's cells hold links and badges, never a pipe.
-const cells = (line) => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim())
-// A header cell's text: "[Age](https://…)" → "Age".
-const headerText = (cell) => cell.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').trim()
 // A Change cell: [`3.10.2` → `3.10.3`](https://renovatebot.com/diffs/…), or the older "->".
 const CHANGE = /`([^`]+)`\s*(?:→|->)\s*`([^`]+)`/
 // The package's name: the first link's text, or the cell's own text.
@@ -165,27 +160,6 @@ export function updateProblem(title, body) {
   }
   if (t.kind === 'single' && !parsed.rows.every((r) => r.to === t.version)) {
     return `its title names v${t.version}, but its update table doesn't move every row to it`
-  }
-  return null
-}
-
-/**
- * Why a lock file maintenance PR's body isn't Renovate's, or null when it is: an update table (Update | Change) whose
- * only row is "lockFileMaintenance | All locks refreshed". Fails closed, like updateProblem.
- * @param {string | undefined} body
- * @returns {string | null}
- */
-export function lockfileProblem(body) {
-  if (!body) return "its update can't be classified: its body is empty"
-  if (/PR body was truncated/i.test(body)) return "its update can't be classified: its body was truncated"
-  const lines = body.split(/\r?\n/)
-  const start = lines.findIndex((l) => l.trim().startsWith('|') && cells(l).map(headerText).join('|') === 'Update|Change')
-  if (start === -1) return 'its body has no lock file maintenance table (Update | Change)'
-  if (!/^\|?\s*:?-{3,}/.test(lines[start + 1] ?? '')) return 'its update table has no header separator'
-  const rows = []
-  for (let i = start + 2; i < lines.length && lines[i].trim().startsWith('|'); i++) rows.push(lines[i])
-  if (rows.length !== 1 || !LOCKFILE_ROW.test(rows[0])) {
-    return 'its update table isn\'t Renovate\'s one lock file maintenance row ("lockFileMaintenance | All locks refreshed")'
   }
   return null
 }

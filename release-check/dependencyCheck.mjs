@@ -10,10 +10,26 @@
 // A transitive package, one the site gets only through another, may also move up a 0.x minor or to a prerelease,
 // within its major, but only inside a PR that moves at least one direct package and keeps every direct one to minor or
 // patch, with every check passed (B247, James 2026-12-15: astro 7.5.0's own @astrojs/internal-helpers 0.14.0 and
-// @emnapi/core 2.0.0-beta.3 blocked ~25 sites). A PR that moves no direct package, such as Renovate's weekly lock-file
-// maintenance, is held to the strict rule throughout; which it is comes from the diff, not the branch name. A
-// transitive package may still never move a major, go from 0.x to 1.x, go down, or come from anywhere but the
-// registry. A lockfile that can't be read or parsed makes every package direct.
+// @emnapi/core 2.0.0-beta.3 blocked ~25 sites). Any other PR that moves no direct package is held to the strict rule
+// throughout; which it is comes from the diff, not the branch name. A transitive package may still never move a major,
+// go from 0.x to 1.x, go down, or come from anywhere but the registry. A lockfile that can't be read or parsed makes
+// every package direct.
+// Renovate's weekly lock file maintenance is the one exception (W-4587, James 2026-12-29: this week's held 31 sites on
+// transitive majors such as hookified 2.2.0 → 3.3.1 and on its pending stability status). It is the same rule as
+// merge-renovate's lock-file kind (scripts/mergeRenovate.mjs, actions #147), and is recognised the same way, from
+// scripts/lib/renovate.mjs: the exact title "chore(deps): lock file maintenance", the branch
+// renovate/lock-file-maintenance, and Renovate's one-row table "lockFileMaintenance | All locks refreshed". When it also
+// changed pnpm-lock.yaml alone (no package.json, no pnpm-workspace.yaml, nothing else), no direct dependency's range
+// moved, so every version it picked is one package.json already allowed: a version move of any size passes, though each
+// package must still come from the npm registry at a release or prerelease version. Its renovate/stability-days status
+// is not required either, since Renovate never clears it there; the release-age wait comes from pnpm, whose
+// minimumReleaseAge (24 hours by default) never picks a younger version when Renovate rebuilds the lockfile. The `sites`
+// ruleset's checks, ci / ci-site and axe / axe, must have run on its last commit as GitHub Actions jobs and succeeded,
+// as merge-renovate requires (skipped or neutral is not enough; the wrapper jobs ci and axe may skip), and every other
+// check and commit status there must still pass, with every status read. A PR whose title names lock file maintenance,
+// or that comes from its branch, but misses any of those parts (another branch, an inexact title, no row, any other file
+// changed) is held outright: it is never judged as an ordinary Renovate update. For every PR, a commit status GitHub
+// couldn't show holds the release rather than reading as none.
 // The one other commit allowed is platform's own file sync: a commit the platform App wrote straight to main through
 // GitHub's API (signed by GitHub as web-flow) that touches only CODEOWNERS, renovate.json or merge-renovate.yml, which
 // change neither the build nor the release. Only bypass actors on the `sites` ruleset can write to main without a PR,
@@ -38,6 +54,7 @@
 import { isDeepStrictEqual } from 'node:util'
 
 import { gh, ghAll, ghFind } from '../scripts/lib/github.mjs'
+import { LOCKFILE_BRANCH, SITE_REQUIRED, STABILITY, TITLE_LOCKFILE, lockfileProblem } from '../scripts/lib/renovate.mjs'
 import { isPlainRelativeDir } from '../scripts/lockfileCheck.mjs'
 import { RELEASE_BOT_ID } from './releaseCheck.mjs'
 
@@ -234,6 +251,8 @@ export function inertPrProblems(pr) {
 }
 
 const OK_CONCLUSIONS = new Set(['success', 'skipped', 'neutral'])
+/** GitHub Actions' App, which runs the `sites` ruleset's checks. */
+const ACTIONS_APP = 'github-actions'
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)$/
 
 /** Same major, and for 0.x the same minor too (what a caret range allows). */
@@ -337,11 +356,14 @@ function isForeignResolution(line) {
  * Reads the package versions a pnpm-lock.yaml diff adds and removes. Packages in `direct` keep to plain minor or patch
  * releases. When the diff moves a direct package and every direct one keeps to that, any other is transitive and may
  * also make an isTransitiveUpgrade. Without `direct`, or without such a direct move, every package is strict.
+ * With `versions: false` (lock file maintenance, W-4587) a move of any size passes: only the registry rule and a
+ * release or prerelease version are still required.
  * @param {string | undefined} patch the PR file's patch from GitHub
  * @param {Set<string> | null} [direct] the site's direct dependencies (directDependencies)
+ * @param {{ versions?: boolean }} [options]
  * @returns {{ problems: string[], bumps: { name: string, from: string[], to: string }[] }}
  */
-export function lockfileChanges(patch, direct = null) {
+export function lockfileChanges(patch, direct = null, { versions = true } = {}) {
   if (!patch) return { problems: ['the lockfile diff is too large for GitHub to show, so it cannot be checked'], bumps: [] }
   const problems = []
   const removed = new Map()
@@ -355,9 +377,20 @@ export function lockfileChanges(patch, direct = null) {
     if (!into.has(name)) into.set(name, new Set())
     into.get(name).add(version)
   }
+  if (!versions) {
+    const bumps = []
+    for (const [name, tos] of added) {
+      const before = removed.get(name)
+      for (const to of tos) {
+        if (!VERSION.test(to)) problems.push(`${name}@${to} is not a release or prerelease version`)
+        else if (before && !before.has(to)) bumps.push({ name, from: [...before], to })
+      }
+    }
+    return { problems, bumps }
+  }
   // B247's leeway is for the packages a direct update brings along: only when the diff moves at least one direct
-  // package and every direct version passes the strict rule. A diff that moves no direct package (Renovate's weekly
-  // lock-file maintenance) or a direct one too far stays strict throughout.
+  // package and every direct version passes the strict rule. A diff that moves no direct package or a direct one too
+  // far stays strict throughout (Renovate's lock file maintenance never gets here: it is read with versions: false).
   const strictOk = (name, to) => {
     const before = removed.get(name)
     return SEMVER.test(to) && (!before || before.has(to) || [...before].some((f) => isMinorOrPatch(f, to)))
@@ -390,9 +423,73 @@ export function lockfileChanges(patch, direct = null) {
 }
 
 /**
+ * Why a merged PR isn't Renovate's weekly lock file maintenance as merge-renovate reads one (W-4587), or [] when it is:
+ * the exact title, from renovate/lock-file-maintenance, with Renovate's one-row table, changing pnpm-lock.yaml alone.
+ * Who opened it and whose commits it has are checked by decideDependencyRun's Renovate rules, as for any Renovate PR.
+ * @param {Pick<Pr, 'title' | 'body' | 'headRef' | 'files'>} pr
+ * @returns {string[]}
+ */
+export function maintenanceProblems(pr) {
+  const problems = []
+  if (!TITLE_LOCKFILE.test(pr.title ?? '')) problems.push(`its title isn't exactly "chore(deps): lock file maintenance"`)
+  if (pr.headRef !== LOCKFILE_BRANCH) problems.push(`it is from ${pr.headRef}, not ${LOCKFILE_BRANCH}`)
+  const body = lockfileProblem(pr.body)
+  if (body) problems.push(body)
+  const files = pr.files ?? []
+  const lockOnly = files.length === 1 && files[0].name === 'pnpm-lock.yaml' && files[0].status === 'modified' && !files[0].previous
+  if (!lockOnly) problems.push('it changes more than pnpm-lock.yaml, or adds or renames it')
+  return problems
+}
+
+/** Whether a merged PR is Renovate's weekly lock file maintenance as merge-renovate reads one (maintenanceProblems). */
+export const isLockfileMaintenance = (pr) => maintenanceProblems(pr).length === 0
+
+/**
+ * Whether a PR presents itself as lock file maintenance: a title naming it, in any form, or its branch. Such a PR that
+ * isn't exactly Renovate's (maintenanceProblems) holds outright, rather than being judged as an ordinary update.
+ * @param {Pick<Pr, 'title' | 'headRef'>} pr
+ */
+export const claimsMaintenance = (pr) => /lock[\s-]*file[\s-]*maintenance/i.test(pr.title ?? '') || pr.headRef === LOCKFILE_BRANCH
+
+/**
+ * Why a lock file maintenance PR's checks hold it, or []: the `sites` ruleset's checks (ci / ci-site, axe / axe) must
+ * each have run on its last commit as GitHub Actions jobs and every run of them succeeded (skipped or neutral is not
+ * enough), as merge-renovate requires before it merges one. Any other check run, such as the skipped wrapper jobs ci
+ * and axe, is judged by the general rule in decideDependencyRun.
+ * @param {Pick<Pr, 'checks' | 'statuses'>} pr
+ * @returns {string[]}
+ */
+export function maintenanceCheckProblems(pr) {
+  const problems = []
+  for (const name of SITE_REQUIRED) {
+    if ((pr.statuses ?? []).some((s) => s.context === name)) problems.push(`required check ${name} is also a commit status, not only a GitHub Actions run`)
+    const runs = pr.checks.filter((c) => c.name === name)
+    if (runs.length === 0) problems.push(`required check ${name} has not run`)
+    for (const r of runs) {
+      if (r.app !== ACTIONS_APP) problems.push(`required check ${name} comes from ${r.app ?? 'no App'}, not GitHub Actions`)
+      else if (r.status !== 'completed') problems.push(`required check ${name} is ${r.status}`)
+      else if (r.conclusion !== 'success') problems.push(`required check ${name} is ${r.conclusion}`)
+    }
+  }
+  return problems
+}
+
+/**
+ * Why a lock file maintenance PR's commit statuses hold it, or []: every status on its last commit but Renovate's
+ * stability status, which Renovate never clears there, must be a success, and every one must have been read.
+ * @param {Pick<Pr, 'statuses' | 'statusCount'>} pr
+ * @returns {string[]}
+ */
+export function maintenanceStatusProblems(pr) {
+  if (!Array.isArray(pr.statuses) || pr.statuses.length !== pr.statusCount) return ['its commit statuses could not all be read']
+  return pr.statuses.filter((s) => s.context !== STABILITY && s.state !== 'success').map((s) => `commit status ${s.context} is ${s.state}`)
+}
+
+/**
  * @typedef {{ number: number, merged: boolean, mergeSha: string, baseRef: string, authorId: number, headRef: string,
  *   files: { name: string, status: string, patch?: string, previous?: string | null }[], commits: { authorId: number | null, verified: boolean }[],
- *   checks: { name: string, status: string, conclusion: string | null }[], statusState: string, statusCount: number,
+ *   checks: { name: string, status: string, conclusion: string | null, app?: string | null }[], statusState: string, statusCount: number,
+ *   statuses?: { context: string, state: string }[] | null, title?: string, body?: string | null,
  *   packageJson?: { before: string | null, after: string | null }, direct?: Set<string> | null }} Pr
  * @param {{ base: { sha: string, tag: string } | null, head: string, compareStatus: string | null,
  *   commits: { sha: string, pr: Pr | null, commit?: Parameters<typeof platformSyncProblems>[0] }[] }} facts
@@ -416,6 +513,9 @@ export function decideDependencyRun(facts) {
       continue
     }
     const n = `#${pr.number}`
+    // Renovate's lock file maintenance, released by merge-renovate's lock-file rule (W-4587).
+    const notMaintenance = pr.authorId === RENOVATE_ID ? maintenanceProblems(pr) : null
+    const maintenance = notMaintenance?.length === 0
     if (pr.baseRef !== 'main') reasons.push(`${n} was not merged into main`)
     if (pr.authorId === RENOVATE_ID) {
       // Renovate's PRs are judged only as Renovate's: none falls through to the build-inert rules below.
@@ -429,7 +529,7 @@ export function decideDependencyRun(facts) {
       const others = pr.files.filter((f) => f !== lock && f !== pkg)
       if (!lock || others.length > 0) reasons.push(`${n} changed more than pnpm-lock.yaml`)
       else {
-        for (const p of lockfileChanges(lock.patch, pr.direct ?? null).problems) reasons.push(`${n}: ${p}`)
+        for (const p of lockfileChanges(lock.patch, pr.direct ?? null, { versions: !maintenance }).problems) reasons.push(`${n}: ${p}`)
         if (pkg) for (const p of packageManagerProblems(pr.packageJson?.before, pr.packageJson?.after)) reasons.push(`${n}: ${p}`)
       }
     } else {
@@ -439,7 +539,15 @@ export function decideDependencyRun(facts) {
     const failing = pr.checks.filter((c) => c.status !== 'completed' || !OK_CONCLUSIONS.has(c.conclusion))
     if (pr.checks.length === 0) reasons.push(`${n} has no checks`)
     for (const c of failing) reasons.push(`${n}: check ${c.name} is ${c.conclusion ?? c.status}`)
-    if (pr.statusCount > 0 && pr.statusState !== 'success') reasons.push(`${n}: commit status is ${pr.statusState}`)
+    if (maintenance) {
+      for (const p of maintenanceCheckProblems(pr)) reasons.push(`${n}: ${p}`)
+      for (const p of maintenanceStatusProblems(pr)) reasons.push(`${n}: ${p}`)
+    } else if (pr.statuses === null) reasons.push(`${n}: its commit status could not be read`)
+    else if (pr.statusCount > 0 && pr.statusState !== 'success') reasons.push(`${n}: commit status is ${pr.statusState}`)
+    // A PR that calls itself lock file maintenance but isn't exactly Renovate's is never judged as an ordinary update.
+    if (notMaintenance?.length > 0 && claimsMaintenance(pr)) {
+      reasons.push(`${n} is not Renovate's lock file maintenance as merge-renovate reads it: ${notMaintenance.join('; ')}`)
+    }
   }
   if (facts.commits.length === 0) reasons.push('main is ahead of the last release but no commits were listed')
   const prs = facts.commits.map((c) => c.pr?.number).filter(Boolean)
@@ -519,7 +627,7 @@ export async function readPr(token, repo, sha) {
     ghAll(token, `/repos/${repo}/pulls/${p.number}/files`),
     ghAll(token, `/repos/${repo}/pulls/${p.number}/commits`),
     ghAll(token, `/repos/${repo}/commits/${p.head.sha}/check-runs`, (page) => page?.check_runs ?? []),
-    gh(token, `/repos/${repo}/commits/${p.head.sha}/status`),
+    gh(token, `/repos/${repo}/commits/${p.head.sha}/status?per_page=100`),
   ])
   // package.json before and after the merge itself: the squash commit's parent and the squash commit. A PR's base.sha
   // can move after it merges, so it is not the state the merge changed.
@@ -541,6 +649,8 @@ export async function readPr(token, repo, sha) {
   }
   return {
     number: p.number,
+    title: p.title ?? '',
+    body: p.body ?? null,
     merged: Boolean(p.merged_at),
     packageJson,
     direct,
@@ -550,8 +660,12 @@ export async function readPr(token, repo, sha) {
     headRef: p.head.ref,
     files: files.map((f) => ({ name: f.filename, status: f.status, patch: f.patch, previous: f.previous_filename ?? null })),
     commits: commits.map((c) => ({ authorId: c.author?.id ?? null, verified: Boolean(c.commit?.verification?.verified) })),
-    checks: checks.map((c) => ({ name: c.name, status: c.status, conclusion: c.conclusion })),
+    checks: checks.map((c) => ({ name: c.name, status: c.status, conclusion: c.conclusion, app: c.app?.slug ?? null })),
     statusState: status?.state ?? 'pending',
     statusCount: status?.total_count ?? 0,
+    // The latest status of each context on the PR's last commit, as the combined status lists them: lock file
+    // maintenance passes with every one but renovate/stability-days a success (maintenanceStatusProblems).
+    // null when GitHub couldn't show them (gh's null on a 404), which holds the PR rather than reading as no statuses.
+    statuses: status ? (status.statuses ?? []).map((s) => ({ context: s.context, state: s.state })) : null,
   }
 }
