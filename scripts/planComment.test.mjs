@@ -38,3 +38,16 @@ test('a huge plan is cut from the front to fit a comment', () => {
   assert.match(body, /characters cut/)
   assert.match(body, /Plan: 9 to add/)
 })
+
+test('an empty selection names the unaffected roots', () => {
+  const body = formatComment([], 'abcdef1', 0, ['aws/live', 'tofu'])
+  assert.ok(body.startsWith(MARKER))
+  assert.match(body, /No OpenTofu root affected by this PR/)
+  assert.match(body, /Unaffected roots: `aws\/live`, `tofu`/)
+})
+
+test('a partial selection shows the plan and names the unaffected root', () => {
+  const body = formatComment([plan('aws/live-dns', 'planned', 'No changes.')], 'abcdef1', 1, ['aws/live'])
+  assert.match(body, /#### `aws\/live-dns`: No changes\./)
+  assert.match(body, /Unaffected roots: `aws\/live`/)
+})

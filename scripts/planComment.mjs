@@ -22,7 +22,10 @@ export function headline(result, text) {
  * @param {{ result: { root: string, status: 'planned' | 'failed' | 'skipped', reason?: string, note?: string }, text: string }[]} plans
  * @param {string} sha
  */
-export function formatComment(plans, sha) {
+export function formatComment(plans, sha, selectedCount, unaffected = []) {
+  const unaffectedLine = `Unaffected roots: ${unaffected.map((root) => `\`${root}\``).join(', ') || 'none'}`
+  if (selectedCount === 0) return `${MARKER}\n### No OpenTofu root affected by this PR\n\n${unaffectedLine}\n`
+
   const sorted = [...plans].sort((a, b) => (a.result.root < b.result.root ? -1 : 1))
   const budget = Math.floor(LIMIT / Math.max(1, sorted.length)) - 400
   const parts = [MARKER, '### OpenTofu plans', '', `Read-only plans for \`${sha.slice(0, 7)}\`, without the state lock. Nothing is applied from a PR.`]
@@ -34,6 +37,7 @@ export function formatComment(plans, sha) {
     if (body.length > budget) body = `…(${body.length - budget} characters cut; the full plan is in the job log)\n${body.slice(-budget)}`
     parts.push('', '<details><summary>Show plan</summary>', '', '```text', body, '```', '', '</details>')
   }
+  parts.push('', unaffectedLine)
   return `${parts.join('\n')}\n`
 }
 
@@ -49,7 +53,9 @@ export async function readPlans(dir) {
 
 async function main() {
   const { GH_TOKEN: token, REPO: repo, PR: pr, SHA: sha, PLANS_DIR: dir } = process.env
-  const body = formatComment(await readPlans(dir), sha)
+  const selectedCount = JSON.parse(process.env.SELECTED_COUNT)
+  const unaffected = JSON.parse(process.env.UNAFFECTED)
+  const body = formatComment(selectedCount === 0 ? [] : await readPlans(dir), sha, selectedCount, unaffected)
   const comments = await ghAll(token, `/repos/${repo}/issues/${pr}/comments`)
   const mine = comments.find((c) => c.user?.login === 'github-actions[bot]' && c.body?.startsWith(MARKER))
   if (mine) await gh(token, `/repos/${repo}/issues/comments/${mine.id}`, { method: 'PATCH', body: { body } })
