@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.33.3](https://github.com/CoderizeHQ/actions/compare/v1.33.2...v1.33.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* **release-check:** release a merged lock file maintenance PR like merge-renovate does (W-4587) ([#158](https://github.com/CoderizeHQ/actions/issues/158)) ([0c4aaf8](https://github.com/CoderizeHQ/actions/commit/0c4aaf8b5042e882f2a93eadcdd4137f44934fc6))
+
 ## [1.33.2](https://github.com/CoderizeHQ/actions/compare/v1.33.1...v1.33.2) (2026-12-29)
 
 
