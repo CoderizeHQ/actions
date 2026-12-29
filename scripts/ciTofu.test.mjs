@@ -274,7 +274,7 @@ test('a set but bad refresh fails the plan instead of quietly refreshing', () =>
 
 // A root listed before the checked-out commit has its directory (aws/live-dns in the default list before platform's
 // main has it, W-4393) is skipped by validate and by plan, with a notice, instead of failing every other platform PR.
-const check = between(wf, '\n  check:', '\n  trust:')
+const check = between(wf, '\n  check:', '\n  select:')
 const validateScript = script(between(check, '- name: tofu validate', '- name: Setup Node'))
 const presentStep = between(plan, '- name: Is the root in this commit', '# Two named profiles')
 

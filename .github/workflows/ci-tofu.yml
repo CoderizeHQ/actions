@@ -143,6 +143,64 @@ jobs:
   # that exists (a site role the next apply will make only warns). platform's trust.test.mjs proves each condition
   # alone against the templates; this proves the deployed policies. The control: the same token must assume
   # coderizehq-infra-plan in each account. Any role assumed fails the job, and its credentials are never read.
+  select:
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-26.04' }}
+    permissions:
+      contents: read
+    outputs:
+      roots: ${{ steps.select.outputs.roots }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          version: 12.31.0
+          runtime: node@26
+          install: false
+
+      - name: Select roots affected by PR
+        id: select
+        run: |
+          # Get the merge-base of the PR's head with its base branch
+          MERGE_BASE="${{ github.event.pull_request.base.sha }}"
+          if [ -z "$MERGE_BASE" ]; then
+            echo "::warning::no merge-base found, using all roots"
+            echo 'roots=[]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Get the diff between merge-base and HEAD
+          FILES=$(git diff --name-only "$MERGE_BASE" HEAD 2>/dev/null | tr '\n' ' ')
+          
+          if [ -z "$FILES" ]; then
+            echo "::notice::no files in diff, using all roots"
+            echo 'roots=${{ inputs.roots }}' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Run applyRoots.mjs in diff mode
+          RESULT=$(node scripts/applyRoots.mjs diff --diff="$MERGE_BASE" <<EOF
+$FILES
+EOF
+) || {
+            echo "::notice::diff failed, using all roots"
+            echo 'roots=${{ inputs.roots }}' >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          # Output the selected roots
+          echo "roots=$RESULT" >> "$GITHUB_OUTPUT"
+
+      - name: Debug output
+        run: |
+          echo "Selected roots:"
+          echo "${{ steps.select.outputs.roots }}"
+
+
   trust:
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-26.04' }}
     permissions:
@@ -209,7 +267,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        root: ${{ fromJSON(inputs.roots) }}
+        root: ${{ fromJSON(needs.select.outputs.roots != '' ? needs.select.outputs.roots : inputs.roots) }}
     # Exactly these two, whatever the caller grants: the plan step runs the PR's code, and the run's own token can
     # reach it (the github root, below), so that token reads this repo's contents and can write nothing.
     permissions:
@@ -426,7 +484,7 @@ jobs:
           retention-days: 7
 
   comment:
-    needs: plan
+    needs: [select, plan]
     # After the plans, failed or not, so a failed plan's error shows on the PR too.
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-26.04' }}
