@@ -1,21 +1,29 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  ghApi, ghsaIds, judgePr, mergedOverrides, overrideFix, RateLimitError, sinceFrom, stepLog, updateBranchesPass,
+  failingIds, ghApi, ghsaIds, judgePr, latestRuns, mergedOverrides, overrideFix, RateLimitError, sinceFor, stepLog, updateBranchesPass,
 } from './advisoryBranches.mjs'
 
 const FIXED = 'GHSA-p9q2-3w37-w9wr'
 const OTHER = 'GHSA-23c5-xmqv-rm74'
 const AUDIT = { name: 'Dependency audit', conclusion: 'failure', started_at: '2026-12-30T14:00:10Z', completed_at: '2026-12-30T14:00:20Z' }
 
-/** A log in the runner's format: each line stamped, the audit step's lines inside its start and end. */
+/**
+ * A job log in the runner's format (as GitHub serves it, BOM included): every line stamped, the step before the
+ * audit still writing in the audit's first second, the audit's lines, then the next step.
+ */
 function log(...auditLines) {
-  return [
-    '2026-12-30T14:00:01.1000000Z ##[group]Run pnpm install',
-    `2026-12-30T14:00:02.2000000Z noise naming ${OTHER} before the audit step`,
-    '2026-12-30T14:00:10.4000000Z ##[group]Run node scripts/auditCheck.mjs',
+  return '\uFEFF' + [
+    '2026-12-30T14:00:01.1000000Z ##[group]Run node "actions/scripts/lockfileCheck.mjs"',
+    `2026-12-30T14:00:10.2000000Z ##[error]lockfile names ${OTHER} in the step before the audit`,
+    '2026-12-30T14:00:10.4000000Z ##[group]Run node "actions/scripts/auditCheck.mjs"',
+    '2026-12-30T14:00:10.4100000Z ##[endgroup]',
     ...auditLines.map(line => `2026-12-30T14:00:15.5000000Z ${line}`),
-    '2026-12-30T14:00:30.0000000Z ##[group]Run actionlint',
+    '2026-12-30T14:00:19.9000000Z ##[error]Process completed with exit code 1.',
+    '2026-12-30T14:00:20.3000000Z ##[group]Run actionlint',
+    `2026-12-30T14:00:20.4000000Z ##[error]actionlint names ${OTHER} after the audit`,
+    '2026-12-30T14:00:21.0000000Z Post job cleanup.',
+    '',
   ].join('\n')
 }
 
@@ -27,7 +35,8 @@ function pr(number, extra = {}) {
 }
 
 /**
- * A stubbed GitHub. `heads` maps a head sha to its runs, each `{ conclusion, jobs: [{ steps, log }] }`, and
+ * A stubbed GitHub. `heads` maps a head sha to its runs, each `{ conclusion, jobs: [{ steps, log }] }`: by default a
+ * pull_request run of the PR `pr(n)` makes for that sha, newer the later it is listed (any run field overrides). And
  * `behind` maps a head sha to its compare's behind_by (1 when left out). Records every call.
  */
 function github({ merged = [], open = {}, heads = {}, behind = {}, updateFails = new Set() } = {}) {
@@ -39,7 +48,12 @@ function github({ merged = [], open = {}, heads = {}, behind = {}, updateFails =
     runs.set(sha, list.map((run, i) => {
       const runId = ++id
       jobs.set(runId, (run.jobs ?? []).map(job => ({ ...job, id: ++id })))
-      return { id: runId, workflow_id: run.workflow ?? 1 + i, status: run.status ?? 'completed', conclusion: run.conclusion }
+      const n = Number(sha.replace(/^sha/, ''))
+      return {
+        id: runId, workflow_id: run.workflow ?? 1 + i, status: run.status ?? 'completed', conclusion: run.conclusion,
+        event: 'pull_request', head_sha: sha, head_branch: `feature/${n}`, pull_requests: [{ number: n }],
+        created_at: new Date(Date.UTC(2026, 11, 30, 14, i)).toISOString(), ...run.fields,
+      }
     }))
   }
   const logs = new Map([...jobs.values()].flat().map(job => [job.id, job.log ?? '']))
@@ -71,6 +85,8 @@ function github({ merged = [], open = {}, heads = {}, behind = {}, updateFails =
 
 const failedAudit = (...lines) => [{ conclusion: 'failure', jobs: [{ steps: [{ name: 'Checkout', conclusion: 'success' }, AUDIT], log: log(...lines) }] }]
 const fixed = new Set([FIXED])
+/** What auditCheck.mjs's failing line looks like in the job log. */
+const error = id => `##[error]minimatch 3.0.4: ${id} [high] ReDoS (fixed in >=3.1.3)`
 
 test('ghsaIds finds each id once, in canonical case', () => {
   assert.deepEqual(ghsaIds(`fix ${FIXED} and ghsa-P9Q2-3W37-W9WR, ${OTHER}`), [FIXED, OTHER])
@@ -78,10 +94,12 @@ test('ghsaIds finds each id once, in canonical case', () => {
   assert.deepEqual(ghsaIds(undefined), [])
 })
 
-test('the pass looks back to the last recorded pass, else 7 days, across a month boundary', () => {
-  assert.equal(sinceFrom({ lastUpdatePass: '2026-12-30T06:00:00.000Z' }, '2026-12-31T06:00:00.000Z'), '2026-12-30T06:00:00.000Z')
-  assert.equal(sinceFrom({}, '2027-01-03T06:00:00.000Z'), '2026-12-27T06:00:00.000Z')
-  assert.equal(sinceFrom({ lastUpdatePass: 'garbage' }, '2026-03-02T00:00:00.000Z'), '2026-02-23T00:00:00.000Z')
+test('each repo looks back to its own last recorded pass, else 7 days, across a month boundary', () => {
+  const state = { updatePasses: { site: '2026-12-30T06:00:00.000Z', bad: 'garbage' } }
+  assert.equal(sinceFor(state, 'site', '2026-12-31T06:00:00.000Z'), '2026-12-30T06:00:00.000Z')
+  assert.equal(sinceFor(state, 'other', '2027-01-03T06:00:00.000Z'), '2026-12-27T06:00:00.000Z')
+  assert.equal(sinceFor(state, 'bad', '2026-03-02T00:00:00.000Z'), '2026-02-23T00:00:00.000Z')
+  assert.equal(sinceFor(undefined, 'site', '2026-03-02T00:00:00.000Z'), '2026-02-23T00:00:00.000Z')
 })
 
 test('override PRs: the bot from fix/advisories-, or a GHSA title that changed only the two pnpm files', () => {
@@ -96,11 +114,20 @@ test('override PRs: the bot from fix/advisories-, or a GHSA title that changed o
   assert.equal(overrideFix({ ...hand, files: files('pnpm-lock.yaml', 'package.json') }), null)
   assert.equal(overrideFix({ ...hand, files: { totalCount: 4, nodes: files('pnpm-lock.yaml', 'pnpm-workspace.yaml').nodes } }), null)
   assert.equal(overrideFix({ ...hand, title: 'chore: lockfile', body: FIXED, files: files('pnpm-lock.yaml') }), null, 'GHSA only in the body')
+  const leftOpen = { ...hand, body: `Fixes the title's advisory. ${OTHER} is still open: no fix upstream yet.`, files: files('pnpm-lock.yaml') }
+  assert.deepEqual(overrideFix(leftOpen), [FIXED], 'a hand-made PR fixed only the ids its title names')
+})
+
+test('the bot\'s override PR fixed only the ids its body lists as fixed', () => {
+  const bot = { author: { login: 'coderizehq-bot' }, headRefName: 'fix/advisories-20261230-ab12cd34', title: 'fix(deps): override 2 packages' }
+  const body = `- ${FIXED} (high): minimatch 3.0.4 → 3.1.3\n  \`minimatch@<3.1.3: ^3.1.3\`\n\nNot fixed here: ${OTHER} (no fix in range).`
+  assert.deepEqual(overrideFix({ ...bot, body }), [FIXED])
+  assert.equal(overrideFix({ ...bot, body: `Mentions ${FIXED} but lists nothing as fixed` }), null)
 })
 
 test('mergedOverrides searches the org once from the since time and keeps the override PRs', async () => {
   const api = github({ merged: [
-    { number: 7, url: 'u7', mergedAt: 'm', repository: { name: 'site' }, author: { login: 'coderizehq-bot' }, headRefName: 'fix/advisories-x', title: 't', body: FIXED },
+    { number: 7, url: 'u7', mergedAt: 'm', repository: { name: 'site' }, author: { login: 'coderizehq-bot' }, headRefName: 'fix/advisories-x', title: 't', body: `- ${FIXED} (high): x` },
     { number: 8, url: 'u8', mergedAt: 'm', repository: { name: 'site' }, author: { login: 'renovate' }, headRefName: 'renovate/x', title: 'chore(deps): update', body: '', files: { totalCount: 1, nodes: [{ path: 'package.json' }] } },
     {},
   ] })
@@ -109,21 +136,41 @@ test('mergedOverrides searches the org once from the since time and keeps the ov
 })
 
 test('picked when the latest run failed its audit step on a fixed GHSA', async () => {
-  const api = github({ heads: { sha1: failedAudit(`::error::minimatch 3.0.4: ${FIXED} [high] ReDoS`) } })
+  const api = github({ heads: { sha1: failedAudit(error(FIXED)) } })
   assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: true, ghsa: [FIXED] })
+  // auditCheck.mjs's own ::error:: form, should a log carry it unconverted.
+  const raw = github({ heads: { sha1: failedAudit(`::error::minimatch 3.0.4: ${FIXED} [high] ReDoS`) } })
+  assert.deepEqual(await judgePr(raw, 'site', pr(1), fixed), { pick: true, ghsa: [FIXED] })
 })
 
 test('skipped when the audit step names only other advisories', async () => {
-  const api = github({ heads: { sha1: failedAudit(`::error::tar 6.0.0: ${OTHER} [high]`) } })
+  const api = github({ heads: { sha1: failedAudit(`##[error]tar 6.0.0: ${OTHER} [high]`) } })
   const verdict = await judgePr(api, 'site', pr(1), fixed)
   assert.deepEqual(verdict, { pick: false, reason: `audit failed only on other advisories: ${OTHER}` })
 })
 
+test('a fixed id in the audit\'s notices does not count: only its failing lines do', async () => {
+  const api = github({ heads: { sha1: failedAudit(
+    `##[notice]ignored: minimatch 3.0.4: ${FIXED} [high] ReDoS (fixed in >=3.1.3)`,
+    `::notice::audit-ignore.json ignores ${FIXED}, which no longer applies; remove it`,
+    `##[error]tar 6.0.0: ${OTHER} [high]`,
+  ) } })
+  assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: false, reason: `audit failed only on other advisories: ${OTHER}` })
+  assert.deepEqual(failingIds([`##[notice]x ${FIXED}`, `::error file=a.js::y ${OTHER}`, `echo "::error::${FIXED}"`]), [OTHER])
+})
+
 test('an id elsewhere in the job log does not count: only the audit step\'s lines are read', async () => {
-  const api = github({ heads: { sha1: failedAudit(`::error::tar 6.0.0: ${OTHER} [high]`) } })
-  assert.equal((await judgePr(api, 'site', pr(1), new Set([OTHER]))).pick, true)
-  const fromInstall = github({ heads: { sha1: failedAudit('::error::package.json has a problem') } })
-  assert.equal((await judgePr(fromInstall, 'site', pr(1), new Set([OTHER]))).reason, 'audit log names no advisory')
+  // The log's steps either side of the audit fail on OTHER, inside the audit step's first and last second.
+  const api = github({ heads: { sha1: failedAudit(error(FIXED)) } })
+  assert.deepEqual(await judgePr(api, 'site', pr(1), new Set([OTHER])), { pick: false, reason: `audit failed only on other advisories: ${FIXED}` })
+  const noId = github({ heads: { sha1: failedAudit('##[error]package.json sets pnpm.auditConfig') } })
+  assert.equal((await judgePr(noId, 'site', pr(1), new Set([OTHER]))).reason, 'audit failed on no advisory')
+})
+
+test('skipped when the audit step\'s lines cannot be told apart in the job log', async () => {
+  const untimed = [{ conclusion: 'failure', jobs: [{ steps: [AUDIT], log: log(error(FIXED)).replace('2026-12-30T14:00:15.5000000Z ', '') }] }]
+  const api = github({ heads: { sha1: untimed } })
+  assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: false, reason: 'could not find the Dependency audit step\'s own lines in the job log' })
 })
 
 test('skipped when another step failed and the audit did not', async () => {
@@ -133,13 +180,44 @@ test('skipped when another step failed and the audit did not', async () => {
   assert.ok(!api.calls.some(([kind]) => kind === 'log'), 'no log read when the audit step did not fail')
 })
 
+test('only this PR\'s own CI runs count, not other runs on the same commit', async () => {
+  const push = { ...failedAudit(error(FIXED))[0], workflow: 7, fields: { event: 'push' } }
+  const otherPr = { ...failedAudit(error(FIXED))[0], workflow: 8, fields: { pull_requests: [{ number: 99 }] } }
+  const otherBranch = { ...failedAudit(error(FIXED))[0], workflow: 9, fields: { head_branch: 'feature/elsewhere', pull_requests: [] } }
+  const green = { workflow: 5, conclusion: 'success' }
+  const api = github({ heads: { sha1: [push, otherPr, otherBranch, green] } })
+  assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: false, reason: 'no failed CI run' })
+  assert.ok(!api.calls.some(([, path]) => /\/jobs/.test(path ?? '')), 'no other run\'s jobs read')
+  const onlyOthers = github({ heads: { sha1: [push, otherPr] } })
+  assert.equal((await judgePr(onlyOthers, 'site', pr(1), fixed)).reason, 'no CI run for this PR on its head')
+  // A PR run with no pull_requests listed still counts when its branch and head match.
+  const unlisted = github({ heads: { sha1: [{ ...failedAudit(error(FIXED))[0], fields: { pull_requests: [] } }] } })
+  assert.equal((await judgePr(unlisted, 'site', pr(1), fixed)).pick, true)
+})
+
+test('skipped while any of the PR\'s workflows is still running, even beside a failed audit', async () => {
+  const api = github({ heads: { sha1: [...failedAudit(error(FIXED)), { workflow: 6, status: 'in_progress', conclusion: null }] } })
+  assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: false, reason: 'CI still running' })
+})
+
+test('latestRuns keeps each workflow\'s newest run whatever order the API lists them in', () => {
+  const runs = [
+    { id: 3, workflow_id: 1, created_at: '2026-12-30T14:00:00Z' },
+    { id: 9, workflow_id: 1, created_at: '2026-12-30T15:00:00Z' },
+    { id: 4, workflow_id: 2, created_at: '2026-12-30T15:00:00Z' },
+    { id: 5, workflow_id: 2, created_at: '2026-12-30T15:00:00Z' },
+  ]
+  assert.deepEqual(latestRuns(runs).map(run => run.id), [9, 5])
+  assert.deepEqual(latestRuns([...runs].reverse()).map(run => run.id).sort((a, b) => b - a), [9, 5])
+})
+
 test('only the latest run on the head counts', async () => {
   // An older failed audit run of the same workflow, then a green rerun.
-  const api = github({ heads: { sha1: [...failedAudit(FIXED).map(run => ({ ...run, workflow: 5 })), { workflow: 5, conclusion: 'success' }] } })
+  const api = github({ heads: { sha1: [...failedAudit(error(FIXED)).map(run => ({ ...run, workflow: 5 })), { workflow: 5, conclusion: 'success' }] } })
   assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: false, reason: 'no failed CI run' })
   const running = github({ heads: { sha1: [{ status: 'in_progress', conclusion: null }] } })
   assert.equal((await judgePr(running, 'site', pr(1), fixed)).reason, 'CI still running')
-  assert.equal((await judgePr(github(), 'site', pr(1), fixed)).reason, 'no CI run on its head')
+  assert.equal((await judgePr(github(), 'site', pr(1), fixed)).reason, 'no CI run for this PR on its head')
 })
 
 test('drafts, forks and renovate/ branches are skipped without a call', async () => {
@@ -151,28 +229,38 @@ test('drafts, forks and renovate/ branches are skipped without a call', async ()
 })
 
 test('skipped when the head is behind nothing', async () => {
-  const api = github({ heads: { sha1: failedAudit(FIXED) }, behind: { sha1: 0 } })
+  const api = github({ heads: { sha1: failedAudit(error(FIXED)) }, behind: { sha1: 0 } })
   assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: false, reason: 'already up to date with main' })
 })
 
-test('stepLog keeps the step\'s lines, and the whole log when the step has no times', () => {
+test('stepLog keeps only the audit step\'s own section, and gives up when it cannot be sure', () => {
   const text = log('inside')
-  assert.match(stepLog(text, AUDIT), /inside/)
-  assert.doesNotMatch(stepLog(text, AUDIT), /before the audit step|actionlint/)
-  assert.equal(stepLog(text, { name: 'x' }), text)
+  assert.deepEqual(stepLog(text, AUDIT), [
+    '##[group]Run node "actions/scripts/auditCheck.mjs"', '##[endgroup]', 'inside', '##[error]Process completed with exit code 1.',
+  ])
+  assert.equal(stepLog(text, { name: 'x' }), null, 'no step times')
+  assert.equal(stepLog(text.replace('2026-12-30T14:00:15.5000000Z ', ''), AUDIT), null, 'a line with no timestamp')
+  assert.equal(stepLog(text, { ...AUDIT, started_at: '2026-12-30T14:00:12Z' }), null, 'no audit header inside the step\'s time')
+  const twice = text.replace('##[group]Run actionlint', '##[group]Run node "actions/scripts/auditCheck.mjs"')
+  assert.equal(stepLog(twice, { ...AUDIT, completed_at: '2026-12-30T14:00:21Z' }), null, 'two audit headers inside the step\'s time')
+  assert.equal(stepLog(text, { ...AUDIT, completed_at: '2026-12-30T14:00:13Z' }), null, 'the section runs on past the step\'s end')
+  const last = text.replace(/\n[^\n]*##\[group\]Run actionlint[\s\S]*$/, '\n')
+  assert.deepEqual(stepLog(last, AUDIT).at(-1), '##[error]Process completed with exit code 1.', 'the audit as the last step')
 })
 
-const override = { number: 9, url: 'u9', mergedAt: 'm', repository: { name: 'site' }, author: { login: 'coderizehq-bot' }, headRefName: 'fix/advisories-x', title: 't', body: FIXED }
+const override = { number: 9, url: 'u9', mergedAt: '2026-12-30T10:00:00Z', repository: { name: 'site' }, author: { login: 'coderizehq-bot' }, headRefName: 'fix/advisories-x', title: 't', body: `- ${FIXED} (high): x` }
+const NOW = '2026-12-31T00:00:00.000Z'
+const SITE = new Set(['site'])
 
 test('a failing update-branch is reported and the next PR is still updated', async () => {
   const api = github({
     merged: [override],
     open: { site: [pr(1), pr(2), pr(3, { isDraft: true })] },
-    heads: { sha1: failedAudit(FIXED), sha2: failedAudit(FIXED) },
+    heads: { sha1: failedAudit(error(FIXED)), sha2: failedAudit(error(FIXED)) },
     updateFails: new Set([1]),
   })
   const lines = []
-  const result = await updateBranchesPass({ api, since: 's', write: true, print: line => lines.push(line) })
+  const result = await updateBranchesPass({ api, repos: SITE, now: NOW, write: true, print: line => lines.push(line) })
   assert.deepEqual(result.prs.map(row => [row.number, row.status, row.error ?? row.reason]), [
     [1, 'failed', 'merge conflict between base and head (HTTP 422)'], [2, 'updated', undefined], [3, 'skipped', 'draft'],
   ])
@@ -187,18 +275,32 @@ test('a failing update-branch is reported and the next PR is still updated', asy
     ['PUT', 'repos/CoderizeHQ/site/pulls/2/update-branch', { expected_head_sha: 'sha2' }],
   ])
   assert.deepEqual(result.errors, [])
+  assert.deepEqual(result.passed, [], 'a repo with a failed update keeps its record, so the next pass tries it again')
+})
+
+test('each repo looks back to its own record, so a --repo pass never hides another repo\'s override', async () => {
+  const blog = { ...override, number: 4, url: 'u4', repository: { name: 'blog' }, mergedAt: '2026-12-29T10:00:00Z' }
+  const api = github({ merged: [override, blog], open: { site: [], blog: [] } })
+  // site's last clean pass came after its override merged; blog has no record, so it looks back 7 days.
+  const state = { updatePasses: { site: '2026-12-30T12:00:00.000Z' } }
+  const result = await updateBranchesPass({ api, repos: new Set(['site', 'blog']), state, now: NOW, print: () => {} })
+  assert.equal(result.since, '2026-12-24T00:00:00.000Z', 'the search starts from the earliest repo\'s since')
+  assert.deepEqual(result.overridePrs.map(pr => [pr.repo, pr.number]), [['blog', 4]])
+  assert.deepEqual(result.passed, ['blog', 'site'])
+  const only = await updateBranchesPass({ api, repos: SITE, state, now: NOW, print: () => {} })
+  assert.deepEqual(only.passed, ['site'], 'a filtered pass covers only its own repos')
 })
 
 test('a dry run lists what it would update and changes nothing', async () => {
-  const api = github({ merged: [override], open: { site: [pr(1)] }, heads: { sha1: failedAudit(FIXED) } })
-  const result = await updateBranchesPass({ api, since: 's', print: () => {} })
+  const api = github({ merged: [override], open: { site: [pr(1)] }, heads: { sha1: failedAudit(error(FIXED)) } })
+  const result = await updateBranchesPass({ api, repos: SITE, now: NOW, print: () => {} })
   assert.deepEqual(result.prs.map(row => row.status), ['would-update'])
   assert.ok(!api.calls.some(([method]) => method === 'PUT'))
 })
 
 test('repos outside the filter, and repos with no override PR, are not listed', async () => {
   const api = github({ merged: [override], open: { site: [pr(1)] } })
-  const result = await updateBranchesPass({ api, repos: new Set(['other']), since: 's', print: () => {} })
+  const result = await updateBranchesPass({ api, repos: new Set(['other']), now: NOW, print: () => {} })
   assert.deepEqual(result.prs, [])
   assert.equal(api.calls.length, 1)
 })
@@ -206,10 +308,11 @@ test('repos outside the filter, and repos with no override PR, are not listed', 
 test('a rate limit ends the pass and is reported', async () => {
   const api = github({ merged: [override], open: { site: [pr(1), pr(2)] } })
   api.rest = async () => { throw new RateLimitError('GitHub budget at 900, under 1000; pass stopped') }
-  const result = await updateBranchesPass({ api, since: 's', write: true, print: () => {} })
+  const result = await updateBranchesPass({ api, repos: SITE, now: NOW, write: true, print: () => {} })
   assert.equal(result.stopped, true)
   assert.deepEqual(result.prs, [])
   assert.deepEqual(result.errors, [{ repo: 'GitHub', reason: 'GitHub budget at 900, under 1000; pass stopped' }])
+  assert.deepEqual(result.passed, [], 'a stopped pass records nothing')
 })
 
 test('ghApi reads the budget from real response headers and stops under 1000', async () => {

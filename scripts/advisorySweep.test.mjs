@@ -44,8 +44,15 @@ async function fakeGh(dir) {
       { number: 13, url: 'https://github.com/CoderizeHQ/site/pull/13', isDraft: false, isCrossRepository: false,
         headRefName: 'renovate/astro-6.x', headRefOid: 'def456', baseRefName: 'main' },
     ] } } } },
-    runs: { workflow_runs: [{ id: 50, workflow_id: 1, status: 'completed', conclusion: 'failure' }] },
+    runs: { workflow_runs: [{ id: 50, workflow_id: 1, status: 'completed', conclusion: 'failure', event: 'pull_request', head_sha: 'abc123',
+      head_branch: 'feature/events', pull_requests: [{ number: 12 }], created_at: '2026-12-30T14:00:00Z' }] },
     jobs: { jobs: [{ id: 60, steps: [{ name: 'Dependency audit', conclusion: 'failure', started_at: '2026-12-30T14:00:10Z', completed_at: '2026-12-30T14:00:20Z' }] }] },
+    log: [
+      '2026-12-30T14:00:10.5000000Z ##[group]Run node "actions/scripts/auditCheck.mjs"',
+      `2026-12-30T14:00:15.0000000Z ##[error]minimatch 3.0.4: ${ghsa} [high] ReDoS`,
+      '2026-12-30T14:00:15.1000000Z ##[error]Process completed with exit code 1.',
+      '2026-12-30T14:00:20.0000000Z Post job cleanup.',
+    ].join('\n') + '\n',
     compare: { behind_by: 3 },
   }
   const script = `#!${process.execPath}
@@ -59,7 +66,7 @@ if (line.startsWith('repo list')) process.stdout.write(JSON.stringify([{ name: '
 else if (args[1] === 'graphql') process.stdout.write(JSON.stringify(args.some(a => a.startsWith('q=')) ? answers.search : answers.open))
 else if (line.includes('/actions/runs?head_sha=')) rest(answers.runs)
 else if (line.includes('/actions/runs/50/jobs')) rest(answers.jobs)
-else if (line.includes('/actions/jobs/60/logs')) process.stdout.write('2026-12-30T14:00:15.0000000Z ::error::minimatch 3.0.4: ${ghsa} [high] ReDoS\\n')
+else if (line.includes('/actions/jobs/60/logs')) process.stdout.write(answers.log)
 else if (line.includes('/compare/main...abc123')) rest(answers.compare)
 else if (line.includes('/pulls/12/update-branch')) process.stdout.write('HTTP/2.0 202 Accepted\\nX-Ratelimit-Remaining: 4000\\n\\n{"message":"Updating pull request branch."}')
 else { process.stderr.write('gh: unexpected ' + line + ' (HTTP 404)'); process.exit(1) }
@@ -74,7 +81,8 @@ test('--update-branches dry run lists the PR it would update, writes nothing, an
   const { env, calls } = await fakeGh(dir)
   const cli = fileURLToPath(new URL('./advisorySweep.mjs', import.meta.url))
   const state = join(dir, 'state.json')
-  await writeFile(state, JSON.stringify({ lastUpdatePass: '2026-12-29T06:00:00.000Z' }))
+  const record = { updatePasses: { site: '2026-12-29T06:00:00.000Z', other: '2026-12-30T06:00:00.000Z' } }
+  await writeFile(state, JSON.stringify(record))
   const { stdout } = await promisify(execFile)(process.execPath, [cli, '--update-branches', '--state', state, '--json', join(dir, 'report.json')], { env })
   assert.match(stdout, /^would-update CoderizeHQ\/site#12 GHSA-p9q2-3w37-w9wr$/m)
   assert.match(stdout, /^skipped \(renovate branch\) CoderizeHQ\/site#13$/m)
@@ -86,19 +94,21 @@ test('--update-branches dry run lists the PR it would update, writes nothing, an
   assert.ok(made.some(args => args.includes('q=org:CoderizeHQ is:pr is:merged merged:>=2026-12-29T06:00:00+00:00')))
   assert.ok(!made.some(args => args.join(' ').includes('update-branch')))
   assert.ok(!made.some(args => /\bmerge\b/.test(args.join(' ')) && !args.join(' ').includes('is:merged')), 'no merge call')
-  assert.equal(JSON.parse(await readFile(state, 'utf8')).lastUpdatePass, '2026-12-29T06:00:00.000Z')
+  assert.deepEqual(JSON.parse(await readFile(state, 'utf8')), record, 'a dry run records nothing')
 })
 
-test('--update-branches --write updates the picked PR only and records the pass', async t => {
+test('--update-branches --write --repo updates the picked PR only and records the pass for that repo alone', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'advisory-branches-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const { env, calls } = await fakeGh(dir)
   const cli = fileURLToPath(new URL('./advisorySweep.mjs', import.meta.url))
   const state = join(dir, 'state.json')
-  const { stdout } = await promisify(execFile)(process.execPath, [cli, '--update-branches', '--write', '--state', state], { env })
+  await writeFile(state, JSON.stringify({ updatePasses: { other: '2026-12-20T06:00:00.000Z' } }))
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, '--update-branches', '--write', '--repo', 'site', '--state', state], { env })
   assert.match(stdout, /^updated CoderizeHQ\/site#12 /m)
   const updates = (await calls()).filter(args => args.join(' ').includes('update-branch'))
   assert.deepEqual(updates, [['api', '-i', '--method', 'PUT', 'repos/CoderizeHQ/site/pulls/12/update-branch', '-f', 'expected_head_sha=abc123']])
-  const recorded = Date.parse(JSON.parse(await readFile(state, 'utf8')).lastUpdatePass)
-  assert.ok(Date.now() - recorded < 60000)
+  const { updatePasses } = JSON.parse(await readFile(state, 'utf8'))
+  assert.ok(Date.now() - Date.parse(updatePasses.site) < 60000)
+  assert.equal(updatePasses.other, '2026-12-20T06:00:00.000Z', 'the repo the pass never looked at keeps its record')
 })

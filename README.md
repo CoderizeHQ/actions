@@ -892,20 +892,26 @@ It never merges PRs.
 has merged, the open PRs in that repo stay red: re-running their checks reuses the old merge ref, so the audit
 still sees the vulnerable lockfile. Only a new merge commit with the base clears it.
 
-- **Override PRs** are the merged PRs since the last `--write` pass (recorded in the `--state <file>` JSON as
-  `lastUpdatePass`), or in the last 7 days without a record: coderizehq-bot's PRs from `fix/advisories-` branches,
-  with the GHSA ids in their body, and any PR whose title names a GHSA id and that changed only
-  `pnpm-workspace.yaml` and `pnpm-lock.yaml`. One GraphQL search finds them across the org.
-- **An open PR is picked** only when the latest run of a workflow on its current head failed its
-  `Dependency audit` step (ci-node, ci-site) and that step's lines in the job log name one of the fixed ids. A PR
-  whose audit failed only on other ids, or that failed elsewhere, is skipped, as is a draft, a fork's PR, a
-  `renovate/` branch (Renovate rebases those itself) and a head already up to date with its base.
+- **Override PRs** are each repo's merged PRs since its last clean `--write` pass, or from the last 7 days when it
+  has no record. Those records are kept per repo under `updatePasses` in the `--state <file>` JSON, so a `--repo`
+  pass moves only its own repos on. An override PR is coderizehq-bot's from a `fix/advisories-` branch, fixing the
+  ids its body lists as `- GHSA-… (severity)`. A hand-made PR counts too when its title names a GHSA id and it
+  changed only `pnpm-workspace.yaml` and `pnpm-lock.yaml`; it fixes only the title's ids. One GraphQL search finds
+  them across the org.
+- **An open PR is picked** only when its own CI (the `pull_request` runs for that PR on its current head, the
+  latest run of each workflow, none still running) failed a `Dependency audit` step (ci-node, ci-site), and that
+  step's failing lines (`##[error]`, never its notices of ignored or unused ids) name one of the fixed ids. The
+  step's lines run from its `Run …auditCheck.mjs` header in the job log to the next step. When they can't be
+  found for sure, the PR is skipped. A PR whose audit failed only on other ids, or that failed elsewhere, is
+  skipped, as is a draft, a fork's PR, a `renovate/` branch (Renovate rebases those itself) and a head already up
+  to date with its base.
 - **Dry run by default:** it lists `would-update` PRs. With `--write` it updates each one in turn through the
   update-branch API, the merge that `gh pr update-branch` makes, held to the head it judged
   (`expected_head_sha`). A conflict or refusal is reported for that PR and the pass goes on.
 - Each PR is reported as `updated`, `would-update`, `skipped (<reason>)` or `failed (<error>)`, on stdout, in the job
   summary and under `updateBranches` in the `--json` report. `--repo` limits the pass to those repos.
 - Calls run one at a time. The pass stops when the REST or GraphQL budget falls under 1,000, or on a rate limit,
-  and does not record the pass, so the next one looks back as far again.
+  and does not record the pass, so the next one looks back as far again. A repo with an error or a failed update
+  keeps its old record too.
 
 It never merges, never enables auto-merge and never pushes to a PR's branch.

@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
 import { auditConfigProblems, GLOBAL_IGNORE_FILE, IGNORE_FILE, judgeAudit, readIgnores, runAudit } from './auditCheck.mjs'
 import { decide, editWorkspace, existingPr, overrides, pullRequest, releaseAge, verify } from './lib/advisory.mjs'
-import { describe, ghApi, sinceFrom, updateBranchesPass } from './lib/advisoryBranches.mjs'
+import { describe, ghApi, updateBranchesPass } from './lib/advisoryBranches.mjs'
 import { processCards } from './lib/advisoryCards.mjs'
 import { runIfMain, summary } from './lib/report.mjs'
 
@@ -141,16 +141,22 @@ async function scan(result, dir, runAt, write) {
   for (const row of rows) row.pr = pr
 }
 
-/** --update-branches: its own pass instead of the scan. The record of the last --write pass is in --state. */
+/**
+ * --update-branches: its own pass instead of the scan. --state holds each repo's last clean --write pass; a pass
+ * moves on only the records of the repos it covered cleanly, so a --repo pass never skips the others' overrides.
+ */
 async function updateBranches(report, values, names) {
   const state = values.state ? JSON.parse(await optional(values.state, '{}')) : {}
   const pass = await updateBranchesPass({
-    api: ghApi(ghRun), repos: new Set((values.repo ?? [...names]).filter(name => names.has(name))), since: sinceFrom(state, report.runAt), write: values.write,
+    api: ghApi(ghRun), repos: new Set((values.repo ?? [...names]).filter(name => names.has(name))), state, now: report.runAt, write: values.write,
   })
   report.updateBranches = pass
   report.errors.push(...pass.errors)
   if (pass.errors.length) process.exitCode = 1
-  else if (values.write && values.state) await writeFile(values.state, JSON.stringify({ ...state, lastUpdatePass: report.runAt }, null, 2) + '\n')
+  if (values.write && values.state && pass.passed.length) {
+    const updatePasses = { ...state.updatePasses, ...Object.fromEntries(pass.passed.map(repo => [repo, report.runAt])) }
+    await writeFile(values.state, JSON.stringify({ ...state, updatePasses }, null, 2) + '\n')
+  }
   const counts = Object.entries(Object.groupBy(pass.prs, row => row.status)).map(([status, rows]) => `${rows.length} ${status}`)
   const message = `${values.write ? 'Write' : 'Dry'} run, update branches since ${pass.since}: ${pass.overridePrs.length} override PRs, `
     + `${counts.join(', ') || 'no open PRs to check'}, ${report.errors.length} errors`

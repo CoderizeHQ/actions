@@ -11,6 +11,15 @@ export const MIN_BUDGET = 1000
 const LOCK_FILES = new Set(['pnpm-workspace.yaml', 'pnpm-lock.yaml'])
 const GHSA = /GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}/gi
 const TIMESTAMP = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) /
+/** A step's first line in a job log: `##[group]Run <its command>`. */
+const RUN_HEADER = /^##\[group\]Run /
+/** The audit step's command, in ci-node and ci-site alike. */
+const AUDIT_COMMAND = /auditCheck\.mjs/
+/** What auditCheck.mjs prints for a failing advisory (the runner turns `::error::` into `##[error]`). */
+const ERROR_LINE = /^(?:##\[error\]|::error(?:\s[^:]*)?::)/
+/** The bot's PR body lists each advisory it fixed as `- GHSA-… (severity): …` (lib/advisory.mjs pullRequest). */
+const FIXED_LINE = /^- (GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}) \(/gim
+const PR_EVENTS = new Set(['pull_request', 'pull_request_target'])
 
 export class RateLimitError extends Error {}
 
@@ -19,37 +28,79 @@ export function ghsaIds(text) {
   return [...new Set((text ?? '').match(GHSA)?.map(id => 'GHSA' + id.slice(4).toLowerCase()) ?? [])]
 }
 
-/** The pass looks back to the last recorded --write pass, or LOOKBACK_DAYS when there is no record. */
-export function sinceFrom(state, now) {
-  const last = Date.parse(state?.lastUpdatePass ?? '')
+/**
+ * Where the pass looks back to for one repo: its last clean --write pass, recorded per repo in the state file's
+ * `updatePasses`, or LOOKBACK_DAYS when there is no record. A pass limited with --repo leaves the others' records.
+ */
+export function sinceFor(state, repo, now) {
+  const last = Date.parse(state?.updatePasses?.[repo] ?? '')
   return new Date(Number.isNaN(last) ? Date.parse(now) - LOOKBACK_DAYS * 86400000 : last).toISOString()
 }
 
 /**
  * The GHSA ids a merged PR fixed, or null when it is no override PR: coderizehq-bot's own `fix/advisories-` PRs
- * (ids from the body), or a hand-made PR whose title names a GHSA id and that changed only the two pnpm files.
+ * (the ids its body lists as fixed), or a hand-made PR whose title names a GHSA id and that changed only the two
+ * pnpm files (the title's ids only: its body may name advisories it left open).
  */
 export function overrideFix(pr) {
   const login = pr.author?.login?.replace(/\[bot\]$/, '')
   if (login === BOT && pr.headRefName?.startsWith('fix/advisories-')) {
-    const ids = ghsaIds(pr.body)
+    const ids = ghsaIds([...(pr.body ?? '').matchAll(FIXED_LINE)].map(m => m[1]).join(' '))
     return ids.length ? ids : null
   }
   const paths = pr.files?.nodes?.map(file => file.path) ?? []
   const lockOnly = paths.length > 0 && pr.files.totalCount === paths.length && paths.every(path => LOCK_FILES.has(path))
-  return lockOnly && ghsaIds(pr.title).length ? ghsaIds(`${pr.title}\n${pr.body ?? ''}`) : null
+  const ids = ghsaIds(pr.title)
+  return lockOnly && ids.length ? ids : null
 }
 
-/** The lines of a job log written while `step` ran (log lines carry the runner's timestamps). */
+/**
+ * The audit step's own lines in a job log, without the timestamps: from its `##[group]Run …auditCheck.mjs` header
+ * to the next step's header or the job's post steps. null when that can't be told for sure: the step has no times,
+ * a line has no timestamp, no such header (or more than one) starts inside the step's time, or the section runs on
+ * past the step's end. Step times are whole seconds and the log's are not, so each side allows one second.
+ */
 export function stepLog(log, step) {
   const start = Date.parse(step.started_at ?? '')
   const end = Date.parse(step.completed_at ?? '')
-  if (Number.isNaN(start) || Number.isNaN(end)) return log
-  // Step times are whole seconds, the log's are not: widen by a second each side.
-  return log.split('\n').filter(line => {
-    const at = Date.parse(TIMESTAMP.exec(line)?.[1] ?? '')
-    return at >= start - 1000 && at < end + 1000
-  }).join('\n')
+  if (Number.isNaN(start) || Number.isNaN(end)) return null
+  const lines = []
+  for (const raw of log.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    if (!raw) continue
+    const m = TIMESTAMP.exec(raw)
+    if (!m) return null
+    lines.push({ at: Date.parse(m[1]), text: raw.slice(m[0].length) })
+  }
+  const within = at => at >= start - 1000 && at < end + 1000
+  const headers = lines.flatMap((line, i) => RUN_HEADER.test(line.text) && AUDIT_COMMAND.test(line.text) && within(line.at) ? [i] : [])
+  if (headers.length !== 1) return null
+  const from = headers[0]
+  let to = lines.findIndex((line, i) => i > from && (RUN_HEADER.test(line.text) || line.text.startsWith('Post job cleanup')))
+  if (to === -1) to = lines.length
+  if (!within(lines[to - 1].at)) return null
+  return lines.slice(from, to).map(line => line.text)
+}
+
+/** The advisories the audit step failed on: its error lines' GHSA ids, never its notices (ignored or unused ids). */
+export function failingIds(lines) {
+  return ghsaIds(lines.filter(line => ERROR_LINE.test(line)).join('\n'))
+}
+
+/** A run of this PR's own CI: a pull_request run on its current head and branch, for this PR. */
+export function isPrRun(run, pr) {
+  return PR_EVENTS.has(run.event) && run.head_sha === pr.headRefOid && run.head_branch === pr.headRefName
+    && (!run.pull_requests?.length || run.pull_requests.some(p => p.number === pr.number))
+}
+
+/** Each workflow's newest run (a re-run keeps its run's id and shows its latest attempt). */
+export function latestRuns(runs) {
+  const newest = new Map()
+  for (const run of runs) {
+    const seen = newest.get(run.workflow_id)
+    const key = [Date.parse(run.created_at ?? '') || 0, run.id]
+    if (!seen || key[0] > seen.key[0] || (key[0] === seen.key[0] && key[1] > seen.key[1])) newest.set(run.workflow_id, { run, key })
+  }
+  return [...newest.values()].map(entry => entry.run)
 }
 
 const SEARCH = `query($q: String!, $after: String) {
@@ -114,11 +165,12 @@ export async function judgePr(api, repo, pr, fixed) {
   if (pr.headRefName.startsWith('renovate/')) return skip('renovate branch')
   const full = `${OWNER}/${repo}`
   const { workflow_runs: runs } = await api.rest(`repos/${full}/actions/runs?head_sha=${pr.headRefOid}&per_page=100`)
-  // Newest first: the first run of each workflow is its latest on this head.
-  const latest = [...new Map([...runs].reverse().map(run => [run.workflow_id, run])).values()]
-  if (!latest.length) return skip('no CI run on its head')
-  const failed = latest.filter(run => run.status === 'completed' && run.conclusion === 'failure')
-  if (!failed.length) return skip(latest.some(run => run.status !== 'completed') ? 'CI still running' : 'no failed CI run')
+  // Only this PR's own CI counts: a push run, or another PR's run on the same commit, says nothing about this PR.
+  const latest = latestRuns(runs.filter(run => isPrRun(run, pr)))
+  if (!latest.length) return skip('no CI run for this PR on its head')
+  if (latest.some(run => run.status !== 'completed')) return skip('CI still running')
+  const failed = latest.filter(run => run.conclusion === 'failure')
+  if (!failed.length) return skip('no failed CI run')
   const audits = []
   for (const run of failed) {
     const { jobs } = await api.rest(`repos/${full}/actions/runs/${run.id}/jobs?per_page=100`)
@@ -128,11 +180,17 @@ export async function judgePr(api, repo, pr, fixed) {
   }
   if (!audits.length) return skip(`failed outside the ${AUDIT_STEP} step`)
   const named = new Set()
+  let unclear = false
   for (const { job, step } of audits) {
-    for (const id of ghsaIds(stepLog(await api.log(`repos/${full}/actions/jobs/${job.id}/logs`), step))) named.add(id)
+    const lines = stepLog(await api.log(`repos/${full}/actions/jobs/${job.id}/logs`), step)
+    if (!lines) unclear = true
+    else for (const id of failingIds(lines)) named.add(id)
   }
   const ghsa = [...named].filter(id => fixed.has(id))
-  if (!ghsa.length) return skip(named.size ? `audit failed only on other advisories: ${[...named].join(', ')}` : 'audit log names no advisory')
+  if (!ghsa.length) {
+    if (unclear) return skip(`could not find the ${AUDIT_STEP} step's own lines in the job log`)
+    return skip(named.size ? `audit failed only on other advisories: ${[...named].join(', ')}` : 'audit failed on no advisory')
+  }
   const compare = await api.rest(`repos/${full}/compare/${encodeURIComponent(pr.baseRefName)}...${pr.headRefOid}?per_page=1`)
   if (!compare.behind_by) return skip(`already up to date with ${pr.baseRefName}`)
   return { pick: true, ghsa }
@@ -151,14 +209,20 @@ export function describe(row) {
 }
 
 /**
- * One pass. Every PR it looks at is reported as updated, would-update (a dry run), skipped or failed; an error on
- * one PR or repo is reported there and the pass carries on, except a rate limit (or a failed search), which ends it.
- * @param {{ api: any, repos?: Set<string>, since: string, write?: boolean, print?: (line: string) => void }} opts
+ * One pass over `repos`. Every PR it looks at is reported as updated, would-update (a dry run), skipped or failed;
+ * an error on one PR or repo is reported there and the pass carries on, except a rate limit (or a failed search),
+ * which ends it. Each repo looks back to its own last pass (`sinceFor`); `passed` lists the repos the pass covered
+ * with no error and no failed update, the only ones whose record may move on.
+ * @param {{ api: any, repos: Set<string>, state?: any, now: string, write?: boolean, print?: (line: string) => void }} opts
  */
-export async function updateBranchesPass({ api, repos, since, write = false, print = console.log }) {
-  const result = { since, overridePrs: [], prs: [], errors: [], stopped: false }
+export async function updateBranchesPass({ api, repos, state = {}, now, write = false, print = console.log }) {
+  const sinces = new Map([...repos].map(repo => [repo, sinceFor(state, repo, now)]))
+  const since = [...sinces.values()].sort()[0] ?? sinceFor({}, '', now)
+  const result = { since, overridePrs: [], prs: [], errors: [], stopped: false, passed: [] }
+  const troubled = new Set()
   try {
-    result.overridePrs = (await mergedOverrides(api, since)).filter(pr => !repos || repos.has(pr.repo))
+    result.overridePrs = (await mergedOverrides(api, since))
+      .filter(pr => sinces.has(pr.repo) && Date.parse(pr.mergedAt) >= Date.parse(sinces.get(pr.repo)))
     const fixed = new Map()
     for (const pr of result.overridePrs) {
       if (!fixed.has(pr.repo)) fixed.set(pr.repo, new Set())
@@ -170,6 +234,7 @@ export async function updateBranchesPass({ api, repos, since, write = false, pri
         prs = await openPrs(api, repo)
       } catch (err) {
         if (err instanceof RateLimitError) throw err
+        troubled.add(repo)
         result.errors.push({ repo, reason: err.message })
         print(`Error: ${repo} ${err.message}`)
         continue
@@ -189,12 +254,14 @@ export async function updateBranchesPass({ api, repos, since, write = false, pri
           }
         } catch (err) {
           if (err instanceof RateLimitError) throw err
+          troubled.add(repo)
           Object.assign(row, { status: 'failed', error: err.message })
         }
         result.prs.push(row)
         print(describe(row))
       }
     }
+    result.passed = [...repos].filter(repo => !troubled.has(repo)).sort()
   } catch (err) {
     // A rate limit anywhere, or the merged-PR search failing: nothing more can be judged this pass.
     result.stopped = true
