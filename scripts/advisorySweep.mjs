@@ -107,7 +107,6 @@ async function scan(result, dir, runAt, write) {
   if (!rows.length) return
   try {
     const entries = overrides(rows)
-    for (const row of rows) row.overrideLine = entries.find(entry => entry.key === row.key).line
     const before = await readFile(lock, 'utf8')
     await writeFile(workspace, editWorkspace(yaml, entries))
     const pin = /^pnpm@(\d+\.\d+\.\d+)(?:\+.*)?$/.exec(pkg.packageManager)
