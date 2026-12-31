@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.36.1](https://github.com/CoderizeHQ/actions/compare/v1.36.0...v1.36.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **fleet:** advisory sweep skips repos with no pnpm-lock.yaml instead of reporting an error ([#171](https://github.com/CoderizeHQ/actions/issues/171)) ([fca456a](https://github.com/CoderizeHQ/actions/commit/fca456a76443fb07aa8b1189a22fb844436047d4))
+
 ## [1.36.0](https://github.com/CoderizeHQ/actions/compare/v1.35.0...v1.36.0) (2026-12-31)
 
 
