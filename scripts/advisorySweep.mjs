@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
 import { auditConfigProblems, GLOBAL_IGNORE_FILE, IGNORE_FILE, judgeAudit, readIgnores, runAudit } from './auditCheck.mjs'
 import { decide, editWorkspace, existingPr, overrides, pullRequest, releaseAge, verify } from './lib/advisory.mjs'
+import { processCards } from './lib/advisoryCards.mjs'
 import { runIfMain, summary } from './lib/report.mjs'
 
 const exec = promisify(execFile)
@@ -40,6 +41,7 @@ async function audit(dir, ignores, globals) {
     return [{
       ghsa: item.github_advisory_id, package: item.module_name, severity: item.severity,
       vulnerable: item.vulnerable_versions, patched: item.patched_versions,
+      title: item.title, url: item.url, findings: item.findings,
       locked: [...new Set(item.findings.map(f => f.version))],
       decision: skipped.length ? 'ignored' : undefined,
     }]
@@ -79,17 +81,25 @@ async function scan(result, dir, runAt, write) {
   const findings = await audit(dir, ignores, globals)
   const prs = findings.some(f => !f.decision) ? JSON.parse(await gh('pr', 'list', '--repo', repo, '--state', 'open', '--limit', '10000', '--json', 'title,body,url')) : []
   for (const finding of findings) {
+    const { findings: pathsByVersion, ...details } = finding
     const pr = existingPr(prs, finding.ghsa)
     if (finding.decision || pr) {
-      result.advisories.push(finding.decision ? finding : { ...finding, decision: 'pr-exists', pr: pr.url })
+      result.advisories.push(finding.decision ? details : { ...details, decision: 'pr-exists', pr: pr.url })
       continue
     }
     const groups = new Map()
     for (const version of finding.locked) {
       const plan = decide(finding, version, await metadata(finding.package), releaseAge(yaml), Date.parse(runAt))
       const id = JSON.stringify(plan)
-      if (!groups.has(id)) groups.set(id, { ...finding, ...plan, locked: [] })
-      groups.get(id).locked.push(version)
+      if (!groups.has(id)) groups.set(id, { ...details, ...plan, locked: [] })
+      const group = groups.get(id)
+      group.locked.push(version)
+      if (plan.decision === 'flag') {
+        group.paths ??= []
+        for (const hit of pathsByVersion.filter(hit => hit.version === version)) {
+          group.paths.push(...(hit.paths?.length ? hit.paths : ['']))
+        }
+      }
     }
     result.advisories.push(...groups.values())
   }
@@ -125,7 +135,7 @@ async function scan(result, dir, runAt, write) {
 }
 
 async function main() {
-  const { values } = parseArgs({ options: { repo: { type: 'string', multiple: true }, write: { type: 'boolean' }, json: { type: 'string' } } })
+  const { values } = parseArgs({ options: { repo: { type: 'string', multiple: true }, write: { type: 'boolean' }, cards: { type: 'boolean' }, json: { type: 'string' } } })
   const report = { runAt: new Date().toISOString(), repos: [], errors: [] }
   let fleet = []
   let stopped
@@ -154,6 +164,12 @@ async function main() {
     }
     console.log(repo, result.status)
     for (const row of result.advisories) console.log(' ', row.ghsa, row.package, row.locked.join(', '), row.decision, row.reason ?? row.overrideLine ?? row.fixVersion ?? '')
+  }
+  try {
+    await processCards(report, values)
+  } catch (err) {
+    report.errors.push({ repo: 'Build ledger', reason: err.message })
+    process.exitCode = 1
   }
   for (const error of report.errors) console.log('Error:', error.repo, error.reason)
   const message = `${values.write ? 'Write' : 'Dry'} run: ${report.repos.length} repositories, ${report.errors.length} errors`
