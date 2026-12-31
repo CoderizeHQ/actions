@@ -876,3 +876,7 @@ says how many pages were built and how many scanned, with a row per sampled fami
   checks their shape, their gate and the input check, and the first Go repo's PR is their first real run.
 - The runner VM (Phase 3): jobs need `gh`, `jq`, `curl`, `unzip` and, for axe, Playwright's system packages
   (`playwright install --with-deps`, which needs root) on its image; ci-tofu's `trust` job also needs the AWS CLI.
+
+## Fleet advisory sweep
+
+Run `node scripts/advisorySweep.mjs` to audit the default branches of active CoderizeHQ repos. This fleet policy tooling applies the shared audit gate's ignores, proposes compatible pnpm overrides, defers young releases and reports advisories requiring manual remediation. By default it verifies changes in temporary clones and prints a dry run. Repeat `--repo <name>` to limit the scan and use `--json <file>` to save its decisions. Add `--write` to push verified changes and open one dependency PR per affected repo. The sweep never merges PRs.
