@@ -36,12 +36,36 @@ test('the repo age may defer a fix old enough for the default', () => {
   assert.equal(decide(advisory, locked[0], metadata, releaseAge('minimumReleaseAge: 4320 # minutes'), now).decision, 'deferred')
 })
 
-test('overrides only receives fixed decisions (actual code flow)', () => {
-  // In advisorySweep.mjs, only 'fixed' decisions are passed to overrides()
-  const rows = locked.map(v => ({ ...advisory, ...decide(advisory, v, metadata, 0, now) })).filter(r => r.decision === 'fixed')
-  assert.equal(rows.length, locked.length)
-  assert.equal(rows[0].decision, 'fixed')
-  assert.equal(overrides(rows)[0].line, line)
+const ws = [
+  ['GHSA-rx28-c24h-x234', '8.23.2'], ['GHSA-w7p6-25gg-jppr', '8.23.2'],
+  ['GHSA-25qv-j4h4-x525', '8.23.4'], ['GHSA-8862-65x6-997w', '8.23.4'],
+].map(([ghsa, fix]) => ({ ghsa, package: 'ws', severity: 'high', vulnerable: `>=8.0.0 <${fix}`, patched: `>=${fix}` }))
+const wsRegistry = registry('7.5.10', '8.23.1', '8.23.2', '8.23.3', '8.23.4', '9.0.0')
+const wsLine = "'ws@>=8.0.0 <8.23.4': '^8.23.4' # GHSA-25qv-j4h4-x525, GHSA-8862-65x6-997w, GHSA-rx28-c24h-x234, GHSA-w7p6-25gg-jppr"
+
+test('December ws advisories on one major merge into one line at the highest fix', () => {
+  const rows = ws.map(a => ({ ...a, ...decide(a, '8.23.1', wsRegistry, 0, now) }))
+  assert.deepEqual(rows.map(row => row.key), ['ws@>=8.0.0 <8.23.2', 'ws@>=8.0.0 <8.23.2', 'ws@>=8.0.0 <8.23.4', 'ws@>=8.0.0 <8.23.4'])
+  const entries = overrides(rows)
+  assert.deepEqual(entries.map(entry => entry.line), [wsLine])
+  for (const row of rows) assert.equal(entries.find(entry => entry.keys.includes(row.key)).line, wsLine)
+})
+
+test('a deferred highest fix falls back to the highest fix not deferred', () => {
+  const fresh = { ...wsRegistry, time: { ...wsRegistry.time, '8.23.4': '2026-12-30T12:00:00Z' } }
+  const rows = ws.map(a => ({ ...a, ...decide(a, '8.23.1', fresh, 1440, now) }))
+  assert.deepEqual(rows.map(row => row.decision), ['fixed', 'fixed', 'deferred', 'deferred'])
+  assert.deepEqual(overrides(rows.filter(row => row.decision === 'fixed')).map(entry => entry.line),
+    ["'ws@>=8.0.0 <8.23.2': '^8.23.2' # GHSA-rx28-c24h-x234, GHSA-w7p6-25gg-jppr"])
+})
+
+test('one package in two majors keeps one line per major', () => {
+  const old = { ghsa: 'GHSA-3h5v-q93c-6h6q', package: 'ws', severity: 'high', vulnerable: '>=7.0.0 <7.5.10', patched: '>=7.5.10' }
+  const rows = [{ ...old, ...decide(old, '7.5.9', wsRegistry, 0, now) }, { ...ws[0], ...decide(ws[0], '8.23.1', wsRegistry, 0, now) }]
+  assert.deepEqual(overrides(rows).map(entry => entry.line), [
+    "'ws@>=7.0.0 <7.5.10': '^7.5.10' # GHSA-3h5v-q93c-6h6q",
+    "'ws@>=8.0.0 <8.23.2': '^8.23.2' # GHSA-rx28-c24h-x234",
+  ])
 })
 
 test('glob fixed only in major 15 is flagged', () => {
