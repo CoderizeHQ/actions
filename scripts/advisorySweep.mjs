@@ -8,6 +8,8 @@ import { auditConfigProblems, GLOBAL_IGNORE_FILE, IGNORE_FILE, judgeAudit, readI
 import { decide, editWorkspace, existingPr, overrides, pullRequest, releaseAge, verify } from './lib/advisory.mjs'
 import { processCards } from './lib/advisoryCards.mjs'
 import { runIfMain, summary } from './lib/report.mjs'
+import { updateBranches } from './lib/advisoryBranches.mjs'
+import { ghAll } from './lib/github.mjs'
 
 const exec = promisify(execFile)
 async function command(program, args, cwd) {
@@ -15,6 +17,7 @@ async function command(program, args, cwd) {
   return stdout.trimEnd()
 }
 const gh = (...args) => command('gh', args)
+
 const registry = new Map()
 
 async function metadata(pkg) {
@@ -135,7 +138,7 @@ async function scan(result, dir, runAt, write) {
 }
 
 async function main() {
-  const { values } = parseArgs({ options: { repo: { type: 'string', multiple: true }, write: { type: 'boolean' }, cards: { type: 'boolean' }, json: { type: 'string' } } })
+  const { values } = parseArgs({ options: { repo: { type: 'string', multiple: true }, write: { type: 'boolean' }, cards: { type: 'boolean' }, json: { type: 'string' }, 'update-branches': { type: 'boolean' } } })
   const report = { runAt: new Date().toISOString(), repos: [], errors: [] }
   let fleet = []
   let stopped
@@ -153,10 +156,19 @@ async function main() {
     try {
       if (stopped) throw new Error(stopped)
       if (!names.has(repo)) throw new Error('Repo missing from accessible non-archived fleet')
-      if (await hasLock('CoderizeHQ/' + repo)) {
-        const dir = await mkdtemp(join(tmpdir(), 'advisory-'))
-        try { await scan(result, dir, report.runAt, values.write) } finally { await rm(dir, { recursive: true, force: true }) }
-      } else result.status = 'skipped-no-lockfile'
+      if (values['update-branches']) {
+        // For update-branches mode, we need a GitHub token
+        const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN
+        if (!token) throw new Error('GITHUB_TOKEN or GH_TOKEN is required for --update-branches')
+        if (await hasLock('CoderizeHQ/' + repo)) {
+          await updateBranches(result, token, repo, values.write)
+        } else result.status = 'skipped-no-lockfile'
+      } else {
+        if (await hasLock('CoderizeHQ/' + repo)) {
+          const dir = await mkdtemp(join(tmpdir(), 'advisory-'))
+          try { await scan(result, dir, report.runAt, values.write) } finally { await rm(dir, { recursive: true, force: true }) }
+        } else result.status = 'skipped-no-lockfile'
+      }
     } catch (err) {
       result.status = 'error'
       report.errors.push({ repo, reason: err.message })
