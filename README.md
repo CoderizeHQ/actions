@@ -885,12 +885,11 @@ and verifies eligible in-major overrides in temporary clones. By default it dry-
 Repeat `--repo <name>` to restrict the scan. Use `--json <file>` to save decisions and
 errors. With `--write` it pushes verified overrides and opens one PR per affected repo.
 It never merges PRs.
-
 Add `--cards` to file one Build backlog card in the work ledger per flagged advisory that
 has no in-major fix. It needs `WORK_LEDGER_URL` and `WORK_LEDGER_TOKEN`, and it creates
 cards only together with `--write`; otherwise each flagged advisory shows as `card: dry-run`.
 
-Use `--audit-failures` to scan only repos where an open PR's latest CI failed the
+Use `--audit-failures` to scan only repos where an open PR’s latest CI failed the
 `Dependency audit` step. This includes Renovate PRs and skips drafts, forks, archived
 repos and the sweep’s own branches. Repeat `--repo` to narrow the result further.
 Run `--update-branches` as a separate pass.
