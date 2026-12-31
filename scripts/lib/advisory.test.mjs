@@ -44,11 +44,21 @@ const wsRegistry = registry('7.5.10', '8.23.1', '8.23.2', '8.23.3', '8.23.4', '9
 const wsLine = "'ws@>=8.0.0 <8.23.4': '^8.23.4' # GHSA-25qv-j4h4-x525, GHSA-8862-65x6-997w, GHSA-rx28-c24h-x234, GHSA-w7p6-25gg-jppr"
 
 test('December ws advisories on one major merge into one line at the highest fix', () => {
-  const rows = ws.map(a => ({ ...a, ...decide(a, '8.23.1', wsRegistry, 0, now) }))
+  const rows = ws.map(a => ({ ...a, locked: ['8.23.1'], ...decide(a, '8.23.1', wsRegistry, 0, now) }))
   assert.deepEqual(rows.map(row => row.key), ['ws@>=8.0.0 <8.23.2', 'ws@>=8.0.0 <8.23.2', 'ws@>=8.0.0 <8.23.4', 'ws@>=8.0.0 <8.23.4'])
-  const entries = overrides(rows)
-  assert.deepEqual(entries.map(entry => entry.line), [wsLine])
-  for (const row of rows) assert.equal(entries.find(entry => entry.keys.includes(row.key)).line, wsLine)
+  assert.deepEqual(overrides(rows).map(entry => entry.line), [wsLine])
+  assert.deepEqual(rows.map(row => [row.fixVersion, row.overrideLine]), Array(4).fill(['8.23.4', wsLine]))
+  assert.deepEqual(pullRequest(rows).body.split('\n').filter(l => l.startsWith('- ')).map(l => l.split(' → ')[1]),
+    Array(4).fill('8.23.4'))
+})
+
+test('several advisories on one selector still get the merged upper bound', () => {
+  const pair = ['GHSA-rx28-c24h-x234', 'GHSA-w7p6-25gg-jppr']
+    .map(ghsa => ({ ghsa, package: 'ws', severity: 'high', vulnerable: '>=8.0.0 <=8.23.1', patched: '>=8.23.2' }))
+  const rows = pair.map(a => ({ ...a, ...decide(a, '8.23.1', wsRegistry, 0, now) }))
+  assert.deepEqual(rows.map(row => row.key), ['ws@>=8.0.0 <=8.23.1', 'ws@>=8.0.0 <=8.23.1'])
+  assert.deepEqual(overrides(rows).map(entry => entry.line),
+    ["'ws@>=8.0.0 <8.23.2': '^8.23.2' # GHSA-rx28-c24h-x234, GHSA-w7p6-25gg-jppr"])
 })
 
 test('a deferred highest fix falls back to the highest fix not deferred', () => {

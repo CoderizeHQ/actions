@@ -106,9 +106,10 @@ export function decide(advisory, version, registry, age, now) {
 
 /**
  * Combine fixed rows into one override per package and caret line (the major, or the minor under 0.x).
- * The group's highest fix is the target and, when the rows' selectors or fixes differ, the merged upper bound.
+ * The group's highest fix is the target. A group of one advisory keeps its selector; a group of several
+ * gets one selector with that target as its upper bound.
  * Deferred rows never reach here, so the highest fix is the highest one not deferred.
- * Each entry lists the row keys it replaces, so a report row finds its line.
+ * Each row gets its group's target as fixVersion and the group's line as overrideLine.
  */
 export function overrides(rows) {
   const groups = new Map()
@@ -118,14 +119,15 @@ export function overrides(rows) {
     groups.set(caret, [...groups.get(caret) ?? [], row])
   }
   return Array.from(groups.values(), group => {
-    const keys = [...new Set(group.map(row => row.key))]
-    const fixes = [...new Set(group.map(row => row.fixVersion))].sort(compare)
-    const fixVersion = fixes.at(-1)
+    const keys = new Set(group.map(row => row.key))
+    const ids = [...new Set(group.map(row => row.ghsa))].sort()
+    const fixVersion = group.map(row => row.fixVersion).sort(compare).at(-1)
     const [major, minor] = parts(fixVersion)
     const lower = major ? `${major}.0.0` : `0.${minor}.0`
-    const key = keys.length === 1 && fixes.length === 1 ? keys[0] : `${group[0].package}@>=${lower} <${fixVersion}`
-    const ids = [...new Set(group.map(row => row.ghsa))].sort().join(', ')
-    return { key, keys, line: `'${key}': '^${fixVersion}' # ${ids}` }
+    const key = ids.length === 1 && keys.size === 1 ? group[0].key : `${group[0].package}@>=${lower} <${fixVersion}`
+    const line = `'${key}': '^${fixVersion}' # ${ids.join(', ')}`
+    for (const row of group) Object.assign(row, { fixVersion, overrideLine: line })
+    return { key, line }
   })
 }
 
