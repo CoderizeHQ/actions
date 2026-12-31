@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.34.0](https://github.com/CoderizeHQ/actions/compare/v1.33.3...v1.34.0) (2026-12-31)
+
+
+### Features
+
+* advisory sweep, slice 1 of 4: detect moderate+ advisories across (W-4779) ([#161](https://github.com/CoderizeHQ/actions/issues/161)) ([779822d](https://github.com/CoderizeHQ/actions/commit/779822de7213fda6b61dfd8270bad9ff23c3b404))
+
 ## [1.33.3](https://github.com/CoderizeHQ/actions/compare/v1.33.2...v1.33.3) (2026-12-29)
 
 
