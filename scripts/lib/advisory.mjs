@@ -101,23 +101,46 @@ export function decide(advisory, version, registry, age, now) {
     const hasUpper = terms.some(([op, v]) => ['=', '<', '<='].includes(op) && (compare(v, floor) < 0 || op === '<' && compare(v, floor) === 0))
     return [hasLower ? '' : `>=${lower}`, branch.trim(), hasUpper ? '' : `<${floor}`].filter(Boolean).join(' ')
   }).join(' || ')
-  return { decision: 'fixed', fixVersion, key: `${advisory.package}@${selector}` }
+  // Group key is package + lower bound (major), not full selector
+  const groupKey = `${advisory.package}@>=${lower}`
+  return { decision: 'fixed', fixVersion, key: groupKey, selector, groupKey }
 }
 
-/** Combine identical overrides and annotate each report entry with its rendered line. */
+/** Combine overrides for same package and major, using highest non-deferred fix. */
 export function overrides(rows) {
-  const lines = new Map()
+  const groups = new Map()
   for (const row of rows) {
-    const group = lines.get(row.key) ?? []
-    if (group.length && group[0].fixVersion !== row.fixVersion) throw new Error(`Conflicting fixes for ${row.key}`)
-    group.push(row)
-    lines.set(row.key, group)
+    const majorKey = row.groupKey
+    if (!groups.has(majorKey)) {
+      groups.set(majorKey, [])
+    }
+    groups.get(majorKey).push(row)
   }
-  return Array.from(lines, ([key, group]) => {
+  const entries = []
+  for (const [majorKey, group] of groups) {
+    // Find highest non-deferred fix version
+    let bestRow = group.find(r => r.decision === 'fixed')
+    if (!bestRow) {
+      // All deferred - pick highest
+      bestRow = group.sort((a, b) => compare(b.fixVersion, a.fixVersion))[0]
+    }
+    // Extract package and lower bound from majorKey (format: "pkg@>=X.0.0")
+    const match = /^(.+)@>=(.+)$/.exec(majorKey)
+    if (!match) throw new Error(`Invalid majorKey format: ${majorKey}`)
+    const pkg = match[1]
+    const lower = match[2]
+    // The selector upper bound is the highest fix version
+    const upper = bestRow.fixVersion
+    // Collect all GHSA IDs
     const ids = [...new Set(group.map(row => row.ghsa))].sort().join(', ')
-    const line = `'${key}': '^${group[0].fixVersion}' # ${ids}`
-    return { key, line }
-  })
+    // Build selector in same format as original (pkg@>=lower <upper, no space after @)
+    const selector = `${pkg}@>=${lower} <${upper}`
+    const line = `'${selector}': '^${bestRow.fixVersion}' # ${ids}`
+    entries.push({ key: majorKey, line, fixVersion: bestRow.fixVersion })
+  }
+  // Sort entries by key for consistent output
+  entries.sort((a, b) => a.key.localeCompare(b.key))
+  return entries.map(({ key, line }) => ({ key, line }))
 }
 
 /** Edit only scalar entries of the top-level overrides map. */

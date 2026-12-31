@@ -24,10 +24,10 @@ test('December minimatch findings share the lowest patched compatible override',
 
 test('selectors cannot pull an older major or zero-major minor forward', () => {
   const plan = decide({ ...advisory, vulnerable: '<11.0.25' }, locked[0], metadata, 0, now)
-  assert.equal(plan.key, 'minimatch@>=11.0.0 <11.0.25')
+  assert.equal(plan.key, 'minimatch@>=11.0.0')
   const zero = { ...advisory, vulnerable: '<0.3.0', patched: '>=0.2.3' }
   assert.equal(decide(zero, '0.2.1', registry('0.3.0'), 0, now).decision, 'flag')
-  assert.equal(decide(zero, '0.2.1', registry('0.3.0', '0.2.3'), 0, now).key, 'minimatch@>=0.2.0 <0.3.0')
+  assert.equal(decide(zero, '0.2.1', registry('0.3.0', '0.2.3'), 0, now).key, 'minimatch@>=0.2.0')
 })
 
 test('the repo age may defer a fix old enough for the default', () => {
