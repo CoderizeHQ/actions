@@ -104,20 +104,72 @@ export function decide(advisory, version, registry, age, now) {
   return { decision: 'fixed', fixVersion, key: `${advisory.package}@${selector}` }
 }
 
+/** Extract the major version from a version string. */
+function majorVersion(version) {
+  const parts = version.split('.')
+  return parts[0] || '0'
+}
+
+/** Parse the package name and major from a selector like 'ws @>=8.0.0 <8.23.2'. */
+function parseSelector(selector) {
+  const trimmed = selector.trim()
+  const match = /^([^@]+)@(.+)$/.exec(trimmed)
+  if (!match) return { package: trimmed, major: '0' }
+  const [, pkg, range] = match
+  // Find the highest version mentioned in the range
+  const versionPattern = /\d+\.\d+\.\d+/
+  const versions = range.match(versionPattern) || []
+  // The highest version determines the major
+  const major = versions.length ? majorVersion(versions[versions.length - 1]) : '0'
+  return { package: pkg, major }
+}
+
 /** Combine identical overrides and annotate each report entry with its rendered line. */
 export function overrides(rows) {
-  const lines = new Map()
+  // Group by package + major (not full selector)
+  const groups = new Map()
   for (const row of rows) {
-    const group = lines.get(row.key) ?? []
-    if (group.length && group[0].fixVersion !== row.fixVersion) throw new Error(`Conflicting fixes for ${row.key}`)
-    group.push(row)
-    lines.set(row.key, group)
+    const { package: pkg, major } = parseSelector(row.key)
+    const mkey = `${pkg}@>=${major}.0.0`
+    const group = groups.get(mkey) ?? { rows: [], fixVersions: [] }
+    group.rows.push(row)
+    if (row.fixVersion) group.fixVersions.push(row.fixVersion)
+    groups.set(mkey, group)
   }
-  return Array.from(lines, ([key, group]) => {
-    const ids = [...new Set(group.map(row => row.ghsa))].sort().join(', ')
-    const line = `'${key}': '^${group[0].fixVersion}' # ${ids}`
-    return { key, line }
-  })
+
+  const lines = []
+  for (const [mkey, group] of groups) {
+    // Sort versions descending
+    const sortedVersions = group.fixVersions.sort((a, b) => {
+      const numsA = a.split('.').map(Number)
+      const numsB = b.split('.').map(Number)
+      for (let i = 0; i < 3; i++) {
+        if (numsA[i] !== numsB[i]) return numsB[i] - numsA[i]
+      }
+      return 0
+    })
+    // Pick the highest version as the fix target
+    const fixVersion = sortedVersions[0]
+    // Collect all unique GHSA IDs from all rows in the group (not just those with highest fix)
+    const ids = [...new Set(group.rows.map(row => row.ghsa))].sort().join(', ')
+    // Build new selector: use highest fix version as upper bound
+    const parts = fixVersion.split('.').map(Number)
+    const upperMajor = parts[0]
+    const upperMinor = parts[1]
+    const upperPatch = parts[2]
+    // Selector uses the highest fix version as the upper bound directly (not incremented)
+    // The <X.Y.Z means less than X.Y.Z, which is correct for the advisory range
+    // Lower bound is >=X.0.0 where X is the major
+    const selector = `${group.rows[0].key.split('@')[0]}@>=${upperMajor}.0.0 <${upperMajor}.${upperMinor}.${upperPatch}`
+    const line = `'${selector}': '^${fixVersion}' # ${ids}`
+    lines.push({ key: selector, line })
+    // Attach the override line to all rows in this group
+    for (const row of group.rows) {
+      row.overrideLine = line
+    }
+  }
+
+  return lines
 }
 
 /** Edit only scalar entries of the top-level overrides map. */
