@@ -7,6 +7,7 @@ import { parseArgs, promisify } from 'node:util'
 import { auditConfigProblems, GLOBAL_IGNORE_FILE, IGNORE_FILE, judgeAudit, readIgnores, runAudit } from './auditCheck.mjs'
 import { decide, editWorkspace, existingPr, overrides, pullRequest, releaseAge, verify } from './lib/advisory.mjs'
 import { processCards } from './lib/advisoryCards.mjs'
+import { findMergedOverridePRs, listOpenPRs, checkAuditStepFailed, updateBranch, categorizePRs } from './lib/advisoryBranches.mjs'
 import { runIfMain, summary } from './lib/report.mjs'
 
 const exec = promisify(execFile)
@@ -134,8 +135,121 @@ async function scan(result, dir, runAt, write) {
   for (const row of rows) row.pr = pr
 }
 
+async function updateBranches(values, report, fleetNames) {
+  // Determine repos to process
+  const repos = values.repo ?? [...fleetNames]
+  
+  const repoToken = await gh('auth', 'token')
+  const today = new Date().toISOString().slice(0, 10)
+  const since = today.replace(/-(\d{2})-(\d{2})$/, (m, mm, dd) => `-${mm}-${String(Number(dd) - 7).padStart(2, '0')}`) // 7 days ago
+  
+  const mergedOverridePRs = new Map() // repo -> array of PRs
+  
+  for (const repoName of repos) {
+    const repo = `CoderizeHQ/${repoName}`
+    if (!fleetNames.has(repoName)) {
+      report.errors.push({ repo: repoName, reason: 'Repo missing from accessible non-archived fleet' })
+      continue
+    }
+    
+    try {
+      const prs = await findMergedOverridePRs(repoToken, repo, since)
+      mergedOverridePRs.set(repo, prs)
+    } catch (err) {
+      report.errors.push({ repo: repoName, reason: `Failed to fetch merged PRs: ${err.message}` })
+    }
+  }
+  
+  // Collect all GHSA IDs from merged override PRs
+  const allGHSAIds = new Set()
+  for (const prs of mergedOverridePRs.values()) {
+    for (const pr of prs) {
+      pr.ghsaIds?.forEach(id => allGHSAIds.add(id))
+    }
+  }
+  
+  const results = {
+    updated: [],
+    skipped: [],
+    failed: [],
+  }
+  
+  // For each repo, find open PRs that need branch updates
+  for (const repoName of repos) {
+    const repo = `CoderizeHQ/${repoName}`
+    const repoMergedPRs = mergedOverridePRs.get(repo) || []
+    
+    // Skip if no merged override PRs
+    if (!repoMergedPRs.length) continue
+    
+    try {
+      const openPRs = await listOpenPRs(repoToken, repo)
+      
+      for (const mergedPR of repoMergedPRs) {
+        if (!mergedPR.ghsaIds?.length) continue
+        
+        for (const openPR of openPRs) {
+          // Skip drafts, forks, renovate branches
+          if (openPR.draft) continue
+          if (openPR.head.repo?.full_name !== repo) continue
+          if (openPR.headRef?.startsWith('renovate/')) continue
+          
+          // Check if this PR's commits failed the Dependency audit for our GHSA IDs
+          const auditFailed = await checkAuditStepFailed(repoToken, repo, openPR, mergedPR.ghsaIds)
+          
+          if (auditFailed) {
+            // Update the branch
+            const result = { repo: repoName, pr: openPR.number, title: openPR.title }
+            
+            if (values.write) {
+              try {
+                await updateBranch(repo, openPR.number)
+                results.updated.push({ ...result, branch: openPR.headRef, mergedPR: mergedPR.number })
+              } catch (err) {
+                if (err.message === 'conflict') {
+                  results.failed.push({ ...result, branch: openPR.headRef, reason: 'conflict' })
+                } else {
+                  results.failed.push({ ...result, branch: openPR.headRef, reason: err.message })
+                }
+              }
+            } else {
+              // Dry run - just record as would-be-updated
+              results.updated.push({ ...result, branch: openPR.headRef, mergedPR: mergedPR.number, dryRun: true })
+            }
+          } else {
+            results.skipped.push({ 
+              repo: repoName, 
+              pr: openPR.number, 
+              branch: openPR.headRef,
+              reason: 'audit passed or not found',
+            })
+          }
+        }
+      }
+    } catch (err) {
+      report.errors.push({ repo: repoName, reason: `Failed to process: ${err.message}` })
+    }
+  }
+  
+  // Output results
+  for (const item of results.updated) {
+    console.log(`updated: PR #${item.pr} (${item.repo})${item.dryRun ? ' [dry-run]' : ''}`)
+  }
+  for (const item of results.skipped) {
+    console.log(`skipped: PR #${item.pr} (${item.repo}) - ${item.reason}`)
+  }
+  for (const item of results.failed) {
+    console.log(`failed: PR #${item.pr} (${item.repo}) - ${item.reason}`)
+  }
+  
+  const message = `Update branches: ${results.updated.length} updated, ${results.skipped.length} skipped, ${results.failed.length} failed`
+  console.log(message)
+  summary(message)
+  if (values.json) await writeFile(values.json, JSON.stringify({ ...report, results }, null, 2) + '\n')
+}
+
 async function main() {
-  const { values } = parseArgs({ options: { repo: { type: 'string', multiple: true }, write: { type: 'boolean' }, cards: { type: 'boolean' }, json: { type: 'string' } } })
+  const { values } = parseArgs({ options: { repo: { type: 'string', multiple: true }, write: { type: 'boolean' }, cards: { type: 'boolean' }, json: { type: 'string' }, 'update-branches': { type: 'boolean' } } })
   const report = { runAt: new Date().toISOString(), repos: [], errors: [] }
   let fleet = []
   let stopped
@@ -147,6 +261,10 @@ async function main() {
     process.exitCode = 1
   }
   const names = new Set(fleet.map(r => r.name))
+  if (values['update-branches']) {
+    await updateBranches(values, report, names)
+    return
+  }
   for (const repo of new Set(values.repo ?? names)) {
     const result = { repo, status: 'scanned', advisories: [] }
     report.repos.push(result)

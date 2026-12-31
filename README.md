@@ -885,3 +885,11 @@ and verifies eligible in-major overrides in temporary clones. By default it dry-
 Repeat `--repo <name>` to restrict the scan. Use `--json <file>` to save decisions and
 errors. With `--write` it pushes verified overrides and opens one PR per affected repo.
 It never merges PRs.
+
+### Update PR branches
+
+Add `--update-branches` to update PR branches that are blocked by merged override PRs.
+This finds merged `fix/advisories-` PRs, then locates open PRs whose latest "Dependency
+audit" step failed with the same GHSA IDs, and runs `gh pr update-branch` on them.
+Without `--write`, it reports what would be updated (dry-run). It skips drafts, forks,
+and `renovate/` branches.
