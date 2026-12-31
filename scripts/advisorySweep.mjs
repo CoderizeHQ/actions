@@ -62,9 +62,21 @@ async function hasLock(repo) {
   try {
     response = await gh('api', '-i', '--method', 'HEAD', `repos/${repo}/contents/pnpm-lock.yaml`)
   } catch (err) {
-    if (!/HTTP 404/.test(err.stderr ?? '')) throw err
-    missing = true
-    response = err.stdout
+    // Check stderr for HTTP 404 (existing behavior)
+    if (/HTTP 404/.test(err.stderr ?? '')) {
+      missing = true
+      response = err.stdout
+    } else {
+      // Check stdout for status line (e.g., "HTTP/2.0 404 Not Found")
+      const statusLine = err.stdout?.split('\n')[0]
+      const match = /^HTTP\/[\d.]+ (\d{3})/.exec(statusLine ?? '')
+      if (match && match[1] === '404') {
+        missing = true
+        response = err.stdout
+      } else {
+        throw err
+      }
+    }
   }
   const remaining = /^x-ratelimit-remaining:\s*(\d+)/im.exec(response)
   if (!remaining || Number(remaining[1]) < 1000) throw new Error('Rate limit budget unavailable or below 1000')
