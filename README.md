@@ -886,6 +886,11 @@ Repeat `--repo <name>` to restrict the scan. Use `--json <file>` to save decisio
 errors. With `--write` it pushes verified overrides and opens one PR per affected repo.
 It never merges PRs.
 
+Use `--audit-failures` to scan only repos where an open PR’s latest CI failed the
+`Dependency audit` step. This includes Renovate PRs and skips drafts, forks, archived
+repos and the sweep’s own branches. Repeat `--repo` to narrow the result further.
+Run `--update-branches` as a separate pass.
+
 ### Updating the PRs an override unblocks
 
 `node scripts/advisorySweep.mjs --update-branches` runs a separate pass instead of the scan. Once an override PR
