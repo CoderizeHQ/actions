@@ -87,7 +87,11 @@ export function decide(advisory, version, registry, age, now) {
   const caret = bounds(`^${version}`)[0]
   const fixVersion = Object.keys(registry.versions).filter(v => versionPattern.test(v)
     && accepts(v, caret) && patched?.some(set => accepts(v, set))).sort(compare)[0]
-  if (!fixVersion) return { decision: 'flag' }
+  if (!fixVersion) {
+    const lowestPatched = patched && Object.keys(registry.versions).filter(v => versionPattern.test(v)
+      && patched.some(set => accepts(v, set))).sort(compare)[0]
+    return { decision: 'flag', lowestPatched }
+  }
   const published = Date.parse(registry.time?.[fixVersion])
   if (!Number.isFinite(published)) throw new Error(`Missing publication date for ${advisory.package}@${fixVersion}`)
   if (now - published < age * 60000) return { decision: 'deferred', fixVersion }
