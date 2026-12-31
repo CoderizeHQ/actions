@@ -104,20 +104,58 @@ export function decide(advisory, version, registry, age, now) {
   return { decision: 'fixed', fixVersion, key: `${advisory.package}@${selector}` }
 }
 
-/** Combine identical overrides and annotate each report entry with its rendered line. */
-export function overrides(rows) {
-  const lines = new Map()
-  for (const row of rows) {
-    const group = lines.get(row.key) ?? []
-    if (group.length && group[0].fixVersion !== row.fixVersion) throw new Error(`Conflicting fixes for ${row.key}`)
-    group.push(row)
-    lines.set(row.key, group)
+/** Extract package and upper bound from a key like 'pkg@>=1.2.0 <1.3.0'. */
+function parseKey(key) {
+  const match = /^([^@]+)@(.+)$/.exec(key)
+  if (!match) throw new Error(`Invalid key: ${key}`)
+  const [, pkg, selector] = match
+  // Find the upper bound version from the selector (e.g., <8.23.4)
+  let upperVersion = null
+  for (const part of selector.split(' ')) {
+    const m = /^<(\d+\.\d+\.\d+)$/.exec(part)
+    if (m) {
+      upperVersion = m[1]
+      break
+    }
   }
-  return Array.from(lines, ([key, group]) => {
+  const major = upperVersion ? upperVersion.split('.')[0] : '0'
+  return { pkg, major, upperVersion }
+}
+
+/** Combine overrides for same package and major version, using the highest fix version. */
+export function overrides(rows) {
+  const groups = new Map()
+  for (const row of rows) {
+    const { pkg, major } = parseKey(row.key)
+    const groupKey = `${pkg}@v${major}`
+    const group = groups.get(groupKey) ?? []
+    group.push(row)
+    groups.set(groupKey, group)
+  }
+  const lines = []
+  for (const group of groups.values()) {
+    // Sort by fix version descending to get the highest first
+    const sorted = [...group].sort((a, b) => compare(b.fixVersion, a.fixVersion))
+    // Find the highest non-deferred version
+    const best = sorted.find(r => r.decision === 'fixed') ?? sorted[0]
+    // Find the highest advisory upper bound from the group
+    const highestUpperVersion = group.map(r => parseKey(r.key).upperVersion).sort(compare).pop()
+    // Extract the lower bound from any row's key
+    const firstKey = group[0].key
+    const match = /^([^@]+)@(.+)$/.exec(firstKey)
+    if (!match) throw new Error(`Invalid key: ${firstKey}`)
+    const [, , selector] = match
+    const lowerMatch = />=?(\d+\.\d+\.\d+)/.exec(selector)
+    const lowerVersion = lowerMatch ? lowerMatch[1] : '0.0.0'
+    // Upper bound: the highest advisory's upper bound (preserved from vulnerable range)
+    const mergedSelector = `${group[0].package}@>=${lowerVersion} <${highestUpperVersion}`
     const ids = [...new Set(group.map(row => row.ghsa))].sort().join(', ')
-    const line = `'${key}': '^${group[0].fixVersion}' # ${ids}`
-    return { key, line }
-  })
+    const line = `'${mergedSelector}': '^${best.fixVersion}' # ${ids}`
+    lines.push({ key: best.key, line })
+  }
+  // Sort lines by the key for deterministic output
+  lines.sort((a, b) => a.key.localeCompare(b.key))
+  return lines.map(({ key, line }) => ({ key, line }))
 }
 
 /** Edit only scalar entries of the top-level overrides map. */

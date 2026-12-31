@@ -36,6 +36,14 @@ test('the repo age may defer a fix old enough for the default', () => {
   assert.equal(decide(advisory, locked[0], metadata, releaseAge('minimumReleaseAge: 4320 # minutes'), now).decision, 'deferred')
 })
 
+test('overrides only receives fixed decisions (actual code flow)', () => {
+  // In advisorySweep.mjs, only 'fixed' decisions are passed to overrides()
+  const rows = locked.map(v => ({ ...advisory, ...decide(advisory, v, metadata, 0, now) })).filter(r => r.decision === 'fixed')
+  assert.equal(rows.length, locked.length)
+  assert.equal(rows[0].decision, 'fixed')
+  assert.equal(overrides(rows)[0].line, line)
+})
+
 test('glob fixed only in major 15 is flagged', () => {
   const glob = { package: 'glob', vulnerable: '<15', patched: '>=15' }
   assert.equal(decide(glob, '14.1.1', registry('15.0.0'), 0, now).decision, 'flag')
