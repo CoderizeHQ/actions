@@ -8,6 +8,7 @@ import { auditConfigProblems, GLOBAL_IGNORE_FILE, IGNORE_FILE, judgeAudit, readI
 import { decide, editWorkspace, existingPr, overrides, pullRequest, releaseAge, verify } from './lib/advisory.mjs'
 import { describe, ghApi, updateBranchesPass } from './lib/advisoryBranches.mjs'
 import { processCards } from './lib/advisoryCards.mjs'
+import { auditFailureRepos } from './lib/advisoryTrigger.mjs'
 import { runIfMain, summary } from './lib/report.mjs'
 
 const exec = promisify(execFile)
@@ -178,26 +179,38 @@ async function updateBranches(report, values, names) {
 async function main() {
   const { values } = parseArgs({ options: {
     repo: { type: 'string', multiple: true }, write: { type: 'boolean' }, cards: { type: 'boolean' }, json: { type: 'string' },
-    'update-branches': { type: 'boolean' }, state: { type: 'string' },
+    'audit-failures': { type: 'boolean' }, 'update-branches': { type: 'boolean' }, state: { type: 'string' },
   } })
+  if (values['audit-failures'] && values['update-branches']) {
+    console.error('Usage error: --audit-failures and --update-branches are separate passes')
+    process.exitCode = 2
+    return
+  }
   const report = { runAt: new Date().toISOString(), repos: [], errors: [] }
-  let fleet = []
+  let names = new Set()
   let stopped
   try {
-    fleet = JSON.parse(await gh('repo', 'list', 'CoderizeHQ', '--no-archived', '--limit', '500', '--json', 'name'))
+    if (values['audit-failures']) {
+      report.auditFailures = await auditFailureRepos(ghApi(ghRun))
+      names = new Set(report.auditFailures.repos.filter(repo => !values.repo || values.repo.includes(repo)))
+      if (names.size) console.log(`Audit failures: ${names.size} repos: ${[...names].join(', ')}`)
+      else console.log('Audit failures: no open PR has a failing Dependency audit; nothing scanned')
+    } else {
+      const fleet = JSON.parse(await gh('repo', 'list', 'CoderizeHQ', '--no-archived', '--limit', '500', '--json', 'name'))
+      names = new Set(fleet.map(r => r.name))
+    }
   } catch (err) {
     stopped = err.message
     report.errors.push({ repo: 'CoderizeHQ', reason: stopped })
     process.exitCode = 1
   }
-  const names = new Set(fleet.map(r => r.name))
-  if (values['update-branches']) {
-    if (!stopped) await updateBranches(report, values, names)
+  if (values['update-branches'] || (values['audit-failures'] && !names.size)) {
+    if (values['update-branches'] && !stopped) await updateBranches(report, values, names)
     for (const error of report.errors) console.log('Error:', error.repo, error.reason)
     if (values.json) await writeFile(values.json, JSON.stringify(report, null, 2) + '\n')
     return
   }
-  for (const repo of new Set(values.repo ?? names)) {
+  for (const repo of values['audit-failures'] ? names : new Set(values.repo ?? names)) {
     const result = { repo, status: 'scanned', advisories: [] }
     report.repos.push(result)
     try {
