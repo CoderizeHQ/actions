@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.37.0](https://github.com/CoderizeHQ/actions/compare/v1.36.1...v1.37.0) (2026-12-31)
+
+
+### Features
+
+* **fleet:** advisory sweep, slice 4a: --audit-failures scans only repos with a red Dependency audit ([#175](https://github.com/CoderizeHQ/actions/issues/175)) ([0f91e25](https://github.com/CoderizeHQ/actions/commit/0f91e25fc83c8a666b7982072ea55607f02c0e69))
+
 ## [1.36.1](https://github.com/CoderizeHQ/actions/compare/v1.36.0...v1.36.1) (2026-12-31)
 
 
