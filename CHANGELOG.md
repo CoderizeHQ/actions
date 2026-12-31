@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.35.0](https://github.com/CoderizeHQ/actions/compare/v1.34.0...v1.35.0) (2026-12-31)
+
+
+### Features
+
+* advisory sweep, slice 2 of 4: one Build card per advisory that (W-4784) ([#163](https://github.com/CoderizeHQ/actions/issues/163)) ([7615591](https://github.com/CoderizeHQ/actions/commit/76155917925e634a7c522211d053beb72f41dcad))
+
 ## [1.34.0](https://github.com/CoderizeHQ/actions/compare/v1.33.3...v1.34.0) (2026-12-31)
 
 
