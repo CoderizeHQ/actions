@@ -885,3 +885,27 @@ and verifies eligible in-major overrides in temporary clones. By default it dry-
 Repeat `--repo <name>` to restrict the scan. Use `--json <file>` to save decisions and
 errors. With `--write` it pushes verified overrides and opens one PR per affected repo.
 It never merges PRs.
+
+### Updating the PRs an override unblocks
+
+`node scripts/advisorySweep.mjs --update-branches` runs a separate pass instead of the scan. Once an override PR
+has merged, the open PRs in that repo stay red: re-running their checks reuses the old merge ref, so the audit
+still sees the vulnerable lockfile. Only a new merge commit with the base clears it.
+
+- **Override PRs** are the merged PRs since the last `--write` pass (recorded in the `--state <file>` JSON as
+  `lastUpdatePass`), or in the last 7 days without a record: coderizehq-bot's PRs from `fix/advisories-` branches,
+  with the GHSA ids in their body, and any PR whose title names a GHSA id and that changed only
+  `pnpm-workspace.yaml` and `pnpm-lock.yaml`. One GraphQL search finds them across the org.
+- **An open PR is picked** only when the latest run of a workflow on its current head failed its
+  `Dependency audit` step (ci-node, ci-site) and that step's lines in the job log name one of the fixed ids. A PR
+  whose audit failed only on other ids, or that failed elsewhere, is skipped, as is a draft, a fork's PR, a
+  `renovate/` branch (Renovate rebases those itself) and a head already up to date with its base.
+- **Dry run by default:** it lists `would-update` PRs. With `--write` it updates each one in turn through the
+  update-branch API, the merge that `gh pr update-branch` makes, held to the head it judged
+  (`expected_head_sha`). A conflict or refusal is reported for that PR and the pass goes on.
+- Each PR is reported as `updated`, `would-update`, `skipped (<reason>)` or `failed (<error>)`, on stdout, in the job
+  summary and under `updateBranches` in the `--json` report. `--repo` limits the pass to those repos.
+- Calls run one at a time. The pass stops when the REST or GraphQL budget falls under 1,000, or on a rate limit,
+  and does not record the pass, so the next one looks back as far again.
+
+It never merges, never enables auto-merge and never pushes to a PR's branch.

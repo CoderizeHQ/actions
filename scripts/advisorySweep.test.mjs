@@ -11,11 +11,11 @@ import { promisify } from 'node:util'
 test('fleet dry run reports a failed fetch separately from a missing lockfile', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'advisory-cli-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  await writeFile(join(dir, 'gh'), `#!/bin/bash
+  await writeFile(join(dir, 'gh'), `#!/bin/sh
 case "$*" in
   "repo list "*) echo '[{"name":"bad"},{"name":"empty"}]' ;;
-  *"api "*bad/contents/pnpm-lock.yaml*) echo 'gh: server error (HTTP 502)' >&2; exit 1 ;;
-  *"api "*empty/contents/pnpm-lock.yaml*) echo 'X-RateLimit-Remaining: 4000'; echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  "api "*bad/contents/pnpm-lock.yaml) echo 'gh: server error (HTTP 502)' >&2; exit 1 ;;
+  "api "*empty/contents/pnpm-lock.yaml) echo 'X-RateLimit-Remaining: 4000'; echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
   *) exit 2 ;;
 esac
 `, { mode: 0o755 })
@@ -30,41 +30,75 @@ esac
   assert.deepEqual(report.errors.map(e => e.repo), ['bad'])
 })
 
-/** Test update-branches dry run with a fake gh script. */
-test('update-branches dry run lists what it would update', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'advisory-branch-'))
+/** A fake gh for the update-branches pass: one override PR merged in `site`, one open PR whose audit failed on it. */
+async function fakeGh(dir) {
+  const ghsa = 'GHSA-p9q2-3w37-w9wr'
+  const answers = {
+    search: { data: { rateLimit: { remaining: 4000 }, search: { pageInfo: { hasNextPage: false }, nodes: [
+      { number: 7, url: 'https://github.com/CoderizeHQ/site/pull/7', mergedAt: '2026-12-30T10:00:00Z', repository: { name: 'site' },
+        author: { login: 'coderizehq-bot' }, headRefName: 'fix/advisories-20261230-ab12cd34', title: 'fix(deps): override minimatch', body: `- ${ghsa} (high)` },
+    ] } } },
+    open: { data: { rateLimit: { remaining: 4000 }, repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [
+      { number: 12, url: 'https://github.com/CoderizeHQ/site/pull/12', isDraft: false, isCrossRepository: false,
+        headRefName: 'feature/events', headRefOid: 'abc123', baseRefName: 'main' },
+      { number: 13, url: 'https://github.com/CoderizeHQ/site/pull/13', isDraft: false, isCrossRepository: false,
+        headRefName: 'renovate/astro-6.x', headRefOid: 'def456', baseRefName: 'main' },
+    ] } } } },
+    runs: { workflow_runs: [{ id: 50, workflow_id: 1, status: 'completed', conclusion: 'failure' }] },
+    jobs: { jobs: [{ id: 60, steps: [{ name: 'Dependency audit', conclusion: 'failure', started_at: '2026-12-30T14:00:10Z', completed_at: '2026-12-30T14:00:20Z' }] }] },
+    compare: { behind_by: 3 },
+  }
+  const script = `#!${process.execPath}
+const { appendFileSync } = process.getBuiltinModule('node:fs')
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(join(dir, 'calls.log'))}, JSON.stringify(args) + '\\n')
+const answers = ${JSON.stringify(answers)}
+const line = args.join(' ')
+const rest = body => process.stdout.write('HTTP/2.0 200 OK\\nX-Ratelimit-Remaining: 4000\\n\\n' + JSON.stringify(body))
+if (line.startsWith('repo list')) process.stdout.write(JSON.stringify([{ name: 'site' }, { name: 'other' }]))
+else if (args[1] === 'graphql') process.stdout.write(JSON.stringify(args.some(a => a.startsWith('q=')) ? answers.search : answers.open))
+else if (line.includes('/actions/runs?head_sha=')) rest(answers.runs)
+else if (line.includes('/actions/runs/50/jobs')) rest(answers.jobs)
+else if (line.includes('/actions/jobs/60/logs')) process.stdout.write('2026-12-30T14:00:15.0000000Z ::error::minimatch 3.0.4: ${ghsa} [high] ReDoS\\n')
+else if (line.includes('/compare/main...abc123')) rest(answers.compare)
+else if (line.includes('/pulls/12/update-branch')) process.stdout.write('HTTP/2.0 202 Accepted\\nX-Ratelimit-Remaining: 4000\\n\\n{"message":"Updating pull request branch."}')
+else { process.stderr.write('gh: unexpected ' + line + ' (HTTP 404)'); process.exit(1) }
+`
+  await writeFile(join(dir, 'gh'), script, { mode: 0o755 })
+  return { env: { ...process.env, PATH: dir + ':' + process.env.PATH, GITHUB_STEP_SUMMARY: '' }, calls: async () => (await readFile(join(dir, 'calls.log'), 'utf8')).trim().split('\n').map(l => JSON.parse(l)) }
+}
+
+test('--update-branches dry run lists the PR it would update, writes nothing, and keeps the state record', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'advisory-branches-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-
-  // Create a fake gh script that simulates merged PRs and open PRs
-  await writeFile(join(dir, 'gh'), `#!/bin/bash
-case "$*" in
-  "repo list "*) echo '[{"name":"test-repo"}]' ;;
-  "pr list "*)
-    if echo "$*" | grep -q -- 'merged'; then
-      echo '[{"number":100,"title":"fix(deps):GHSA-p9q2-3w37-w9wr","body":"GHSA-p9q2-3w37-w9wr","mergedAt":"2026-12-30T00:00:00Z","headRefName":"fix/advisories-20261230-abc12345","files":[]}]'
-    elif echo "$*" | grep -q -- 'open'; then
-      echo '[{"number":101,"title":"Update deps","head":{"ref":"feature","repository":{}},draft:false,"pullRequest":true}]'
-    fi
-    ;;
-  "pr update-branch"*)
-    echo "Updated PR #101"
-    ;;
-  *)
-    exit 2
-    ;;
-esac
-`, { mode: 0o755 })
-
+  const { env, calls } = await fakeGh(dir)
   const cli = fileURLToPath(new URL('./advisorySweep.mjs', import.meta.url))
-  const path = join(dir, 'report.json')
-  const env = { ...process.env, PATH: dir + ':' + process.env.PATH, GITHUB_TOKEN: 'fake-token' }
-  await promisify(execFile)(process.execPath, [cli, '--update-branches', '--json', path], {
-    env,
-  })
-  const report = JSON.parse(await readFile(path, 'utf8'))
-  assert.equal(report.repos.length, 1)
-  assert.equal(report.repos[0].repo, 'test-repo')
-  assert.ok(report.repos[0].updateBranches)
-  assert.ok(report.repos[0].updateBranches.updated)
-  assert.ok(report.repos[0].updateBranches.skipped)
+  const state = join(dir, 'state.json')
+  await writeFile(state, JSON.stringify({ lastUpdatePass: '2026-12-29T06:00:00.000Z' }))
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, '--update-branches', '--state', state, '--json', join(dir, 'report.json')], { env })
+  assert.match(stdout, /^would-update CoderizeHQ\/site#12 GHSA-p9q2-3w37-w9wr$/m)
+  assert.match(stdout, /^skipped \(renovate branch\) CoderizeHQ\/site#13$/m)
+  assert.match(stdout, /Dry run, update branches since 2026-12-29T06:00:00.000Z: 1 override PRs, 1 would-update, 1 skipped, 0 errors/)
+  const report = JSON.parse(await readFile(join(dir, 'report.json'), 'utf8'))
+  assert.deepEqual(report.updateBranches.prs.map(row => [row.number, row.status]), [[12, 'would-update'], [13, 'skipped']])
+  assert.deepEqual(report.repos, [], 'the advisory scan does not run')
+  const made = await calls()
+  assert.ok(made.some(args => args.includes('q=org:CoderizeHQ is:pr is:merged merged:>=2026-12-29T06:00:00+00:00')))
+  assert.ok(!made.some(args => args.join(' ').includes('update-branch')))
+  assert.ok(!made.some(args => /\bmerge\b/.test(args.join(' ')) && !args.join(' ').includes('is:merged')), 'no merge call')
+  assert.equal(JSON.parse(await readFile(state, 'utf8')).lastUpdatePass, '2026-12-29T06:00:00.000Z')
+})
+
+test('--update-branches --write updates the picked PR only and records the pass', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'advisory-branches-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const { env, calls } = await fakeGh(dir)
+  const cli = fileURLToPath(new URL('./advisorySweep.mjs', import.meta.url))
+  const state = join(dir, 'state.json')
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, '--update-branches', '--write', '--state', state], { env })
+  assert.match(stdout, /^updated CoderizeHQ\/site#12 /m)
+  const updates = (await calls()).filter(args => args.join(' ').includes('update-branch'))
+  assert.deepEqual(updates, [['api', '-i', '--method', 'PUT', 'repos/CoderizeHQ/site/pulls/12/update-branch', '-f', 'expected_head_sha=abc123']])
+  const recorded = Date.parse(JSON.parse(await readFile(state, 'utf8')).lastUpdatePass)
+  assert.ok(Date.now() - recorded < 60000)
 })
