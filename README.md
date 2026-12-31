@@ -876,3 +876,12 @@ says how many pages were built and how many scanned, with a row per sampled fami
   checks their shape, their gate and the input check, and the first Go repo's PR is their first real run.
 - The runner VM (Phase 3): jobs need `gh`, `jq`, `curl`, `unzip` and, for axe, Playwright's system packages
   (`playwright install --with-deps`, which needs root) on its image; ci-tofu's `trust` job also needs the AWS CLI.
+
+## Fleet advisory sweep
+
+Run `node scripts/advisorySweep.mjs` to audit non-archived CoderizeHQ repositories with a
+pnpm lockfile. The sweep applies the CI gate's ignores, checks the workspace release age
+and verifies eligible in-major overrides in temporary clones. By default it dry-runs.
+Repeat `--repo <name>` to restrict the scan. Use `--json <file>` to save decisions and
+errors. With `--write` it pushes verified overrides and opens one PR per affected repo.
+It never merges PRs.
