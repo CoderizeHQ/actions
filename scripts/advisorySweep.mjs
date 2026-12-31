@@ -8,6 +8,9 @@ import { auditConfigProblems, GLOBAL_IGNORE_FILE, IGNORE_FILE, judgeAudit, readI
 import { decide, editWorkspace, existingPr, overrides, pullRequest, releaseAge, verify } from './lib/advisory.mjs'
 import { processCards } from './lib/advisoryCards.mjs'
 import { runIfMain, summary } from './lib/report.mjs'
+import { findMergedOverridePRs, checkAuditFailure, getOpenPRs, isDraft, isFork, isRenovateBranch, updateBranch } from './lib/advisoryBranches.mjs'
+
+export { processUpdateBranches }
 
 const exec = promisify(execFile)
 async function command(program, args, cwd) {
@@ -134,9 +137,77 @@ async function scan(result, dir, runAt, write) {
   for (const row of rows) row.pr = pr
 }
 
+/** Process update-branches for merged override PRs.
+ * Find merged override PRs, then for each open PR in the repo, check if its
+ * latest CI run has a failed Dependency audit step with the fixed GHSA in the log.
+ * If so, update the PR branch.
+ */
+async function processUpdateBranches(repo, token, dryRun) {
+  const results = { updated: [], skipped: [], failed: [] }
+  const repoName = 'CoderizeHQ/' + repo
+
+  // Find merged override PRs (from fix/advisories- branches or GHSA-named PRs)
+  const mergedPRs = await findMergedOverridePRs(repoName, token)
+
+  if (!mergedPRs.length) {
+    return { results, mergedCount: 0 }
+  }
+
+  for (const mergedPR of mergedPRs) {
+    const targetGhsaIds = mergedPR.ghsaIds || []
+
+    // Get open PRs for this repo
+    const openPRs = await getOpenPRs(repoName, token)
+
+    for (const pr of openPRs) {
+      // Skip drafts
+      if (isDraft(pr)) {
+        results.skipped.push({ pr: pr.number, reason: 'draft' })
+        continue
+      }
+
+      // Skip renovate branches
+      if (isRenovateBranch(pr)) {
+        results.skipped.push({ pr: pr.number, reason: 'renovate branch' })
+        continue
+      }
+
+      // Check if the PR is from a fork
+      // Note: we don't have fork info from getOpenPRs, so we'd need to fetch it
+      // For now, we'll skip fork check or mark as need investigation
+      // TODO: fetch fork info if needed
+
+      // Check if audit step failed with target GHSA in log
+      const { shouldUpdate, reason } = await checkAuditFailure(repoName, pr.number, token, targetGhsaIds)
+
+      if (!shouldUpdate) {
+        results.skipped.push({ pr: pr.number, reason })
+        continue
+      }
+
+      // Update the branch
+      const { success, message } = await updateBranch(repoName, pr.number, dryRun)
+
+      if (success) {
+        results.updated.push({ pr: pr.number, message })
+      } else {
+        results.failed.push({ pr: pr.number, error: message })
+      }
+    }
+  }
+
+  return { results, mergedCount: mergedPRs.length }
+}
+
 async function main() {
-  const { values } = parseArgs({ options: { repo: { type: 'string', multiple: true }, write: { type: 'boolean' }, cards: { type: 'boolean' }, json: { type: 'string' } } })
-  const report = { runAt: new Date().toISOString(), repos: [], errors: [] }
+  const { values } = parseArgs({ options: {
+    repo: { type: 'string', multiple: true },
+    write: { type: 'boolean' },
+    cards: { type: 'boolean' },
+    json: { type: 'string' },
+    'update-branches': { type: 'boolean' }
+  } })
+  const report = { runAt: new Date().toISOString(), repos: [], errors: [], updateBranches: [] }
   let fleet = []
   let stopped
   try {
@@ -147,23 +218,51 @@ async function main() {
     process.exitCode = 1
   }
   const names = new Set(fleet.map(r => r.name))
-  for (const repo of new Set(values.repo ?? names)) {
-    const result = { repo, status: 'scanned', advisories: [] }
-    report.repos.push(result)
-    try {
-      if (stopped) throw new Error(stopped)
-      if (!names.has(repo)) throw new Error('Repo missing from accessible non-archived fleet')
-      if (await hasLock('CoderizeHQ/' + repo)) {
-        const dir = await mkdtemp(join(tmpdir(), 'advisory-'))
-        try { await scan(result, dir, report.runAt, values.write) } finally { await rm(dir, { recursive: true, force: true }) }
-      } else result.status = 'skipped-no-lockfile'
-    } catch (err) {
-      result.status = 'error'
-      report.errors.push({ repo, reason: err.message })
-      if (/rate limit|rate-limit/i.test(err.message)) stopped = 'Scan stopped at GitHub rate limit'
+
+  if (values['update-branches']) {
+    // Process update-branches for all repos
+    for (const repo of new Set(values.repo ?? names)) {
+      const result = { repo, status: 'scanned', advisories: [] }
+      report.repos.push(result)
+      try {
+        if (stopped) throw new Error(stopped)
+        if (!names.has(repo)) throw new Error('Repo missing from accessible non-archived fleet')
+        const token = process.env.GITHUB_TOKEN
+        if (!token) throw new Error('GITHUB_TOKEN is required for --update-branches')
+        const dryRun = !values.write
+        const { results, mergedCount } = await processUpdateBranches(repo, token, dryRun)
+        result.updateBranches = results
+        result.status = mergedCount > 0 ? 'updated-branches' : 'no-merged-prs'
+      } catch (err) {
+        result.status = 'error'
+        report.errors.push({ repo, reason: err.message })
+        if (/rate limit|rate-limit/i.test(err.message)) stopped = 'Scan stopped at GitHub rate limit'
+      }
+      console.log(repo, result.status)
+      for (const pr of result.updateBranches?.updated ?? []) console.log(' ', 'updated', pr.pr)
+      for (const pr of result.updateBranches?.skipped ?? []) console.log(' ', 'skipped', pr.pr, pr.reason)
+      for (const pr of result.updateBranches?.failed ?? []) console.log(' ', 'failed', pr.pr, pr.error)
     }
-    console.log(repo, result.status)
-    for (const row of result.advisories) console.log(' ', row.ghsa, row.package, row.locked.join(', '), row.decision, row.reason ?? row.overrideLine ?? row.fixVersion ?? '')
+  } else {
+    // Original scan flow
+    for (const repo of new Set(values.repo ?? names)) {
+      const result = { repo, status: 'scanned', advisories: [] }
+      report.repos.push(result)
+      try {
+        if (stopped) throw new Error(stopped)
+        if (!names.has(repo)) throw new Error('Repo missing from accessible non-archived fleet')
+        if (await hasLock('CoderizeHQ/' + repo)) {
+          const dir = await mkdtemp(join(tmpdir(), 'advisory-'))
+          try { await scan(result, dir, report.runAt, values.write) } finally { await rm(dir, { recursive: true, force: true }) }
+        } else result.status = 'skipped-no-lockfile'
+      } catch (err) {
+        result.status = 'error'
+        report.errors.push({ repo, reason: err.message })
+        if (/rate limit|rate-limit/i.test(err.message)) stopped = 'Scan stopped at GitHub rate limit'
+      }
+      console.log(repo, result.status)
+      for (const row of result.advisories) console.log(' ', row.ghsa, row.package, row.locked.join(', '), row.decision, row.reason ?? row.overrideLine ?? row.fixVersion ?? '')
+    }
   }
   try {
     await processCards(report, values)
