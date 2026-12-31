@@ -885,3 +885,37 @@ and verifies eligible in-major overrides in temporary clones. By default it dry-
 Repeat `--repo <name>` to restrict the scan. Use `--json <file>` to save decisions and
 errors. With `--write` it pushes verified overrides and opens one PR per affected repo.
 It never merges PRs.
+
+### Updating the PRs an override unblocks
+
+`node scripts/advisorySweep.mjs --update-branches` runs a separate pass instead of the scan. Once an override PR
+has merged, the open PRs in that repo stay red: re-running their checks reuses the old merge ref, so the audit
+still sees the vulnerable lockfile. Only a new merge commit with the base clears it.
+
+- **Override PRs** are each repo's merged PRs since its last clean `--write` pass, or from the last 7 days when it
+  has no record. Those records are kept per repo under `updatePasses` in the `--state <file>` JSON, so a `--repo`
+  pass moves only its own repos on. An override PR is coderizehq-bot's from a `fix/advisories-` branch, fixing the
+  ids its body lists as `- GHSA-… (severity)`. A hand-made PR counts too when its title names a GHSA id and it
+  changed only `pnpm-workspace.yaml` and `pnpm-lock.yaml`; it fixes only the title's ids. One GraphQL search finds
+  them across the org.
+- **An open PR is picked** only when its latest CI run failed a `Dependency audit` step and that step's
+  failing-advisory lines name one of the fixed ids. The latest CI run is the newest `pull_request` run for that PR
+  on its current head of a workflow that calls ci-node or ci-site (the run's `referenced_workflows`), by when its
+  latest attempt started; other workflows, and older CI runs of any workflow, don't count, and a run still going
+  skips the PR. A failing-advisory line is auditCheck.mjs's `##[error]<module> <versions>: GHSA-… [<severity>] …`:
+  its notices of ignored or unused ids, and its other errors (an expired ignore naming an id), don't count. The
+  step's lines run from its `Run …auditCheck.mjs` header in the job log to the next step. When they can't be
+  found for sure, the PR is skipped. A PR whose audit failed only on other ids, or that failed elsewhere, is
+  skipped, as is a draft, a fork's PR, a `renovate/` branch (Renovate rebases those itself) and a head already up
+  to date with its base.
+- **Dry run by default:** it lists `would-update` PRs. With `--write` it updates each one in turn through the
+  update-branch API, the merge that `gh pr update-branch` makes, held to the head it judged
+  (`expected_head_sha`). A conflict or refusal is reported for that PR and the pass goes on.
+- Each PR is reported as `updated`, `would-update`, `skipped (<reason>)` or `failed (<error>)`, on stdout, in the job
+  summary and under `updateBranches` in the `--json` report. `--repo` limits the pass to those repos.
+- Calls run one at a time. The pass stops when the REST or GraphQL budget falls under 1,000, or on a rate limit,
+  and does not record the pass, so the next one looks back as far again. An update whose answer took the budget
+  under 1,000 is still reported as `updated` before the pass stops. A repo with an error or a failed update
+  keeps its old record too.
+
+It never merges, never enables auto-merge and never pushes to a PR's branch.

@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.36.0](https://github.com/CoderizeHQ/actions/compare/v1.35.0...v1.36.0) (2026-12-31)
+
+
+### Features
+
+* **fleet:** advisory sweep, slice 3 of 4: update-branch on the PRs an override unblocks ([#167](https://github.com/CoderizeHQ/actions/issues/167)) ([019046e](https://github.com/CoderizeHQ/actions/commit/019046e78d48114da85c6232376d2a31fb09b629))
+
+
+### Bug Fixes
+
+* **fleet:** merge same-package overrides into one line in the advisory sweep ([#170](https://github.com/CoderizeHQ/actions/issues/170)) ([7122694](https://github.com/CoderizeHQ/actions/commit/712269455e98731f7552a775aafbc68df048ffc3))
+
 ## [1.35.0](https://github.com/CoderizeHQ/actions/compare/v1.34.0...v1.35.0) (2026-12-31)
 
 

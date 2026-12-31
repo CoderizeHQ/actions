@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
 import { auditConfigProblems, GLOBAL_IGNORE_FILE, IGNORE_FILE, judgeAudit, readIgnores, runAudit } from './auditCheck.mjs'
 import { decide, editWorkspace, existingPr, overrides, pullRequest, releaseAge, verify } from './lib/advisory.mjs'
+import { describe, ghApi, updateBranchesPass } from './lib/advisoryBranches.mjs'
 import { processCards } from './lib/advisoryCards.mjs'
 import { runIfMain, summary } from './lib/report.mjs'
 
@@ -15,6 +16,12 @@ async function command(program, args, cwd) {
   return stdout.trimEnd()
 }
 const gh = (...args) => command('gh', args)
+/** gh for the update-branches pass: failures carry gh's own message, not the whole command line. */
+async function ghRun(args) {
+  try { return await command('gh', args) } catch (err) {
+    throw new Error(String(err.stderr ?? '').trim().split('\n').at(-1) || err.message)
+  }
+}
 const registry = new Map()
 
 async function metadata(pkg) {
@@ -119,7 +126,6 @@ async function scan(result, dir, runAt, write) {
   if (!rows.length) return
   try {
     const entries = overrides(rows)
-    for (const row of rows) row.overrideLine = entries.find(entry => entry.key === row.key).line
     const before = await readFile(lock, 'utf8')
     await writeFile(workspace, editWorkspace(yaml, entries))
     const pin = /^pnpm@(\d+\.\d+\.\d+)(?:\+.*)?$/.exec(pkg.packageManager)
@@ -146,8 +152,34 @@ async function scan(result, dir, runAt, write) {
   for (const row of rows) row.pr = pr
 }
 
+/**
+ * --update-branches: its own pass instead of the scan. --state holds each repo's last clean --write pass; a pass
+ * moves on only the records of the repos it covered cleanly, so a --repo pass never skips the others' overrides.
+ */
+async function updateBranches(report, values, names) {
+  const state = values.state ? JSON.parse(await optional(values.state, '{}')) : {}
+  const pass = await updateBranchesPass({
+    api: ghApi(ghRun), repos: new Set((values.repo ?? [...names]).filter(name => names.has(name))), state, now: report.runAt, write: values.write,
+  })
+  report.updateBranches = pass
+  report.errors.push(...pass.errors)
+  if (pass.errors.length) process.exitCode = 1
+  if (values.write && values.state && pass.passed.length) {
+    const updatePasses = { ...state.updatePasses, ...Object.fromEntries(pass.passed.map(repo => [repo, report.runAt])) }
+    await writeFile(values.state, JSON.stringify({ ...state, updatePasses }, null, 2) + '\n')
+  }
+  const counts = Object.entries(Object.groupBy(pass.prs, row => row.status)).map(([status, rows]) => `${rows.length} ${status}`)
+  const message = `${values.write ? 'Write' : 'Dry'} run, update branches since ${pass.since}: ${pass.overridePrs.length} override PRs, `
+    + `${counts.join(', ') || 'no open PRs to check'}, ${report.errors.length} errors`
+  console.log(message)
+  summary([message, '', ...pass.prs.map(row => `- ${describe(row)}`)].join('\n'))
+}
+
 async function main() {
-  const { values } = parseArgs({ options: { repo: { type: 'string', multiple: true }, write: { type: 'boolean' }, cards: { type: 'boolean' }, json: { type: 'string' } } })
+  const { values } = parseArgs({ options: {
+    repo: { type: 'string', multiple: true }, write: { type: 'boolean' }, cards: { type: 'boolean' }, json: { type: 'string' },
+    'update-branches': { type: 'boolean' }, state: { type: 'string' },
+  } })
   const report = { runAt: new Date().toISOString(), repos: [], errors: [] }
   let fleet = []
   let stopped
@@ -159,6 +191,12 @@ async function main() {
     process.exitCode = 1
   }
   const names = new Set(fleet.map(r => r.name))
+  if (values['update-branches']) {
+    if (!stopped) await updateBranches(report, values, names)
+    for (const error of report.errors) console.log('Error:', error.repo, error.reason)
+    if (values.json) await writeFile(values.json, JSON.stringify(report, null, 2) + '\n')
+    return
+  }
   for (const repo of new Set(values.repo ?? names)) {
     const result = { repo, status: 'scanned', advisories: [] }
     report.repos.push(result)

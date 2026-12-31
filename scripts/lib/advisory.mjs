@@ -104,18 +104,29 @@ export function decide(advisory, version, registry, age, now) {
   return { decision: 'fixed', fixVersion, key: `${advisory.package}@${selector}` }
 }
 
-/** Combine identical overrides and annotate each report entry with its rendered line. */
+/**
+ * Combine fixed rows into one override per package and caret line (the major, or the minor under 0.x).
+ * The group's highest fix is the target. A group of one advisory keeps its selector; a group of several
+ * gets one selector with that target as its upper bound.
+ * Deferred rows never reach here, so the highest fix is the highest one not deferred.
+ * Each row gets its group's target as fixVersion and the group's line as overrideLine.
+ */
 export function overrides(rows) {
-  const lines = new Map()
+  const groups = new Map()
   for (const row of rows) {
-    const group = lines.get(row.key) ?? []
-    if (group.length && group[0].fixVersion !== row.fixVersion) throw new Error(`Conflicting fixes for ${row.key}`)
-    group.push(row)
-    lines.set(row.key, group)
+    const [major, minor] = parts(row.fixVersion)
+    const caret = `${row.package}@${major || `0.${minor}`}`
+    groups.set(caret, [...groups.get(caret) ?? [], row])
   }
-  return Array.from(lines, ([key, group]) => {
-    const ids = [...new Set(group.map(row => row.ghsa))].sort().join(', ')
-    const line = `'${key}': '^${group[0].fixVersion}' # ${ids}`
+  return Array.from(groups.values(), group => {
+    const keys = new Set(group.map(row => row.key))
+    const ids = [...new Set(group.map(row => row.ghsa))].sort()
+    const fixVersion = group.map(row => row.fixVersion).sort(compare).at(-1)
+    const [major, minor] = parts(fixVersion)
+    const lower = major ? `${major}.0.0` : `0.${minor}.0`
+    const key = ids.length === 1 && keys.size === 1 ? group[0].key : `${group[0].package}@>=${lower} <${fixVersion}`
+    const line = `'${key}': '^${fixVersion}' # ${ids.join(', ')}`
+    for (const row of group) Object.assign(row, { fixVersion, overrideLine: line })
     return { key, line }
   })
 }
