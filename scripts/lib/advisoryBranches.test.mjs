@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  failingIds, ghApi, ghsaIds, judgePr, latestRuns, mergedOverrides, overrideFix, RateLimitError, sinceFor, stepLog, updateBranchesPass,
+  failingIds, ghApi, ghsaIds, isCiRun, judgePr, latestRun, mergedOverrides, overrideFix, RateLimitError, sinceFor, stepLog, updateBranchesPass,
 } from './advisoryBranches.mjs'
 
 const FIXED = 'GHSA-p9q2-3w37-w9wr'
@@ -36,7 +36,8 @@ function pr(number, extra = {}) {
 
 /**
  * A stubbed GitHub. `heads` maps a head sha to its runs, each `{ conclusion, jobs: [{ steps, log }] }`: by default a
- * pull_request run of the PR `pr(n)` makes for that sha, newer the later it is listed (any run field overrides). And
+ * pull_request run of a ci-node workflow, of the PR `pr(n)` makes for that sha, newer the later it is listed (any run
+ * field overrides). And
  * `behind` maps a head sha to its compare's behind_by (1 when left out). Records every call.
  */
 function github({ merged = [], open = {}, heads = {}, behind = {}, updateFails = new Set() } = {}) {
@@ -52,7 +53,9 @@ function github({ merged = [], open = {}, heads = {}, behind = {}, updateFails =
       return {
         id: runId, workflow_id: run.workflow ?? 1 + i, status: run.status ?? 'completed', conclusion: run.conclusion,
         event: 'pull_request', head_sha: sha, head_branch: `feature/${n}`, pull_requests: [{ number: n }],
-        created_at: new Date(Date.UTC(2026, 11, 30, 14, i)).toISOString(), ...run.fields,
+        created_at: new Date(Date.UTC(2026, 11, 30, 14, i)).toISOString(),
+        referenced_workflows: [{ path: 'CoderizeHQ/actions/.github/workflows/ci-node.yml@v1', sha: 'abc', ref: 'refs/tags/v1' }],
+        ...run.fields,
       }
     }))
   }
@@ -144,7 +147,7 @@ test('picked when the latest run failed its audit step on a fixed GHSA', async (
 })
 
 test('skipped when the audit step names only other advisories', async () => {
-  const api = github({ heads: { sha1: failedAudit(`##[error]tar 6.0.0: ${OTHER} [high]`) } })
+  const api = github({ heads: { sha1: failedAudit(`##[error]tar 6.0.0: ${OTHER} [high] Path traversal`) } })
   const verdict = await judgePr(api, 'site', pr(1), fixed)
   assert.deepEqual(verdict, { pick: false, reason: `audit failed only on other advisories: ${OTHER}` })
 })
@@ -153,10 +156,25 @@ test('a fixed id in the audit\'s notices does not count: only its failing lines 
   const api = github({ heads: { sha1: failedAudit(
     `##[notice]ignored: minimatch 3.0.4: ${FIXED} [high] ReDoS (fixed in >=3.1.3)`,
     `::notice::audit-ignore.json ignores ${FIXED}, which no longer applies; remove it`,
-    `##[error]tar 6.0.0: ${OTHER} [high]`,
+    `##[error]tar 6.0.0: ${OTHER} [high] Path traversal`,
   ) } })
   assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: false, reason: `audit failed only on other advisories: ${OTHER}` })
-  assert.deepEqual(failingIds([`##[notice]x ${FIXED}`, `::error file=a.js::y ${OTHER}`, `echo "::error::${FIXED}"`]), [OTHER])
+  assert.deepEqual(failingIds([`##[notice]x ${error(FIXED)}`, `::error file=a.js::tar 6.0.0: ${OTHER} [high] x`, `echo "${error(FIXED)}"`]), [OTHER])
+})
+
+test('a fixed id in another audit error (an expired or malformed ignore) does not count', async () => {
+  const expired = `##[error]audit-ignore.json[0]: the ignore for ${FIXED} expired on 2026-12-01; fix the dependency or renew the ignore with a new reason`
+  const api = github({ heads: { sha1: failedAudit(expired, `##[error]tar 6.0.0: ${OTHER} [high] Path traversal (fixed in >=6.2.1)`) } })
+  assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: false, reason: `audit failed only on other advisories: ${OTHER}` })
+  assert.deepEqual(failingIds([
+    expired,
+    `##[error]audit-ignore.json[1]: ${FIXED} needs a reason (why it's safe to ship, in a sentence)`,
+    `##[error]audit-ignore-global.json[0]: ${FIXED} needs via, the package every path to the advisory must run through (e.g. svgo)`,
+  ]), [])
+  // The global-ignore failure is still an advisory failure: auditCheck appends why the fleet-wide ignore missed it.
+  assert.deepEqual(failingIds([`##[error]minimatch 3.0.4: ${FIXED} [moderate] ReDoS (fixed in >=3.1.3); audit-ignore-global.json covers it only via svgo, and a path here avoids it`]), [FIXED])
+  // Below moderate auditCheck never fails, so a [low] line is no failing advisory.
+  assert.deepEqual(failingIds([`##[error]x 1.0.0: ${FIXED} [low] y`]), [])
 })
 
 test('an id elsewhere in the job log does not count: only the audit step\'s lines are read', async () => {
@@ -186,7 +204,7 @@ test('only this PR\'s own CI runs count, not other runs on the same commit', asy
   const otherBranch = { ...failedAudit(error(FIXED))[0], workflow: 9, fields: { head_branch: 'feature/elsewhere', pull_requests: [] } }
   const green = { workflow: 5, conclusion: 'success' }
   const api = github({ heads: { sha1: [push, otherPr, otherBranch, green] } })
-  assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: false, reason: 'no failed CI run' })
+  assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: false, reason: 'latest CI run did not fail' })
   assert.ok(!api.calls.some(([, path]) => /\/jobs/.test(path ?? '')), 'no other run\'s jobs read')
   const onlyOthers = github({ heads: { sha1: [push, otherPr] } })
   assert.equal((await judgePr(onlyOthers, 'site', pr(1), fixed)).reason, 'no CI run for this PR on its head')
@@ -195,26 +213,57 @@ test('only this PR\'s own CI runs count, not other runs on the same commit', asy
   assert.equal((await judgePr(unlisted, 'site', pr(1), fixed)).pick, true)
 })
 
-test('skipped while any of the PR\'s workflows is still running, even beside a failed audit', async () => {
-  const api = github({ heads: { sha1: [...failedAudit(error(FIXED)), { workflow: 6, status: 'in_progress', conclusion: null }] } })
-  assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: false, reason: 'CI still running' })
+test('only the newest CI run counts, across competing CI workflows for the same PR and head', async () => {
+  // Two pull_request workflows that both call ci-node: an older one failed its audit, a newer one passed.
+  const older = { ...failedAudit(error(FIXED))[0], workflow: 5 }
+  const newer = { workflow: 6, conclusion: 'success' }
+  const api = github({ heads: { sha1: [older, newer] } })
+  assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: false, reason: 'latest CI run did not fail' })
+  assert.ok(!api.calls.some(([, path]) => /\/jobs/.test(path ?? '')), 'the older run\'s jobs are never read')
+  // The other way round: the newer CI workflow's failed audit is the one judged.
+  const flipped = github({ heads: { sha1: [{ workflow: 6, conclusion: 'success' }, { ...failedAudit(error(FIXED))[0], workflow: 5 }] } })
+  assert.deepEqual(await judgePr(flipped, 'site', pr(1), fixed), { pick: true, ghsa: [FIXED] })
+  // A re-run of the older workflow's run started after the newer one: that attempt is the latest.
+  const rerun = { ...older, fields: { run_started_at: '2026-12-30T15:00:00Z' } }
+  const rerunApi = github({ heads: { sha1: [rerun, newer] } })
+  assert.deepEqual(await judgePr(rerunApi, 'site', pr(1), fixed), { pick: true, ghsa: [FIXED] })
+  // A newer CI run still going skips the PR, even with an older failed audit.
+  const going = github({ heads: { sha1: [older, { workflow: 6, status: 'in_progress', conclusion: null }] } })
+  assert.deepEqual(await judgePr(going, 'site', pr(1), fixed), { pick: false, reason: 'CI still running' })
 })
 
-test('latestRuns keeps each workflow\'s newest run whatever order the API lists them in', () => {
+test('runs of workflows that call neither ci-node nor ci-site do not count', async () => {
+  const image = { fields: { referenced_workflows: [{ path: 'CoderizeHQ/actions/.github/workflows/build-app-image.yml@v1' }] } }
+  // A newer image build, still running or failed, beside the older failed audit: the audit run is the latest CI run.
+  const api = github({ heads: { sha1: [{ ...failedAudit(error(FIXED))[0], workflow: 5 }, { ...image, workflow: 6, status: 'in_progress', conclusion: null }] } })
+  assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: true, ghsa: [FIXED] })
+  const onlyImage = github({ heads: { sha1: [{ ...failedAudit(error(FIXED))[0], ...image }] } })
+  assert.equal((await judgePr(onlyImage, 'site', pr(1), fixed)).reason, 'no CI run for this PR on its head')
+  const local = github({ heads: { sha1: [{ ...failedAudit(error(FIXED))[0], fields: { referenced_workflows: [] } }] } })
+  assert.equal((await judgePr(local, 'site', pr(1), fixed)).reason, 'no CI run for this PR on its head')
+  assert.equal(isCiRun({ referenced_workflows: [{ path: 'CoderizeHQ/actions/.github/workflows/ci-site.yml@v1' }] }), true)
+  assert.equal(isCiRun({ referenced_workflows: [{ path: 'someone/actions/.github/workflows/ci-node.yml@v1' }] }), false)
+  assert.equal(isCiRun({}), false)
+})
+
+test('latestRun picks the newest run whatever order the API lists them in', () => {
   const runs = [
-    { id: 3, workflow_id: 1, created_at: '2026-12-30T14:00:00Z' },
-    { id: 9, workflow_id: 1, created_at: '2026-12-30T15:00:00Z' },
-    { id: 4, workflow_id: 2, created_at: '2026-12-30T15:00:00Z' },
-    { id: 5, workflow_id: 2, created_at: '2026-12-30T15:00:00Z' },
+    { id: 3, created_at: '2026-12-30T14:00:00Z' },
+    { id: 9, created_at: '2026-12-30T15:00:00Z' },
+    { id: 4, created_at: '2026-12-30T15:00:00Z' },
+    { id: 2, created_at: '2026-12-30T13:00:00Z', run_started_at: '2026-12-30T16:00:00Z' },
   ]
-  assert.deepEqual(latestRuns(runs).map(run => run.id), [9, 5])
-  assert.deepEqual(latestRuns([...runs].reverse()).map(run => run.id).sort((a, b) => b - a), [9, 5])
+  assert.equal(latestRun(runs).id, 2, 'a re-run that started last')
+  assert.equal(latestRun([...runs].reverse()).id, 2)
+  assert.equal(latestRun(runs.slice(0, 3)).id, 9, 'same time: the higher id')
+  assert.equal(latestRun(runs.slice(0, 3).reverse()).id, 9)
+  assert.equal(latestRun([]), undefined)
 })
 
 test('only the latest run on the head counts', async () => {
   // An older failed audit run of the same workflow, then a green rerun.
   const api = github({ heads: { sha1: [...failedAudit(error(FIXED)).map(run => ({ ...run, workflow: 5 })), { workflow: 5, conclusion: 'success' }] } })
-  assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: false, reason: 'no failed CI run' })
+  assert.deepEqual(await judgePr(api, 'site', pr(1), fixed), { pick: false, reason: 'latest CI run did not fail' })
   const running = github({ heads: { sha1: [{ status: 'in_progress', conclusion: null }] } })
   assert.equal((await judgePr(running, 'site', pr(1), fixed)).reason, 'CI still running')
   assert.equal((await judgePr(github(), 'site', pr(1), fixed)).reason, 'no CI run for this PR on its head')
@@ -315,6 +364,33 @@ test('a rate limit ends the pass and is reported', async () => {
   assert.deepEqual(result.passed, [], 'a stopped pass records nothing')
 })
 
+test('an update whose answer takes the budget under 1000 is reported before the pass stops', async () => {
+  const api = github({ merged: [override], open: { site: [pr(1), pr(2)] }, heads: { sha1: failedAudit(error(FIXED)), sha2: failedAudit(error(FIXED)) } })
+  const rest = api.rest
+  api.rest = async (path, opts) => {
+    const answer = await rest(path, opts)
+    if (opts?.method === 'PUT') throw new RateLimitError('GitHub budget at 999, under 1000; pass stopped', { completed: true })
+    return answer
+  }
+  const lines = []
+  const result = await updateBranchesPass({ api, repos: SITE, now: NOW, write: true, print: line => lines.push(line) })
+  assert.equal(result.stopped, true)
+  assert.deepEqual(result.prs.map(row => [row.number, row.status]), [[1, 'updated']])
+  assert.deepEqual(lines, [`updated CoderizeHQ/site#1 ${FIXED}`, 'Error: GitHub budget at 999, under 1000; pass stopped'])
+  assert.equal(api.calls.filter(([method]) => method === 'PUT').length, 1, 'no update after the stop')
+  assert.deepEqual(result.passed, [])
+  // A refused update (a rate limit answer, nothing done) is not reported as updated.
+  const refused = github({ merged: [override], open: { site: [pr(1)] }, heads: { sha1: failedAudit(error(FIXED)) } })
+  const refusedRest = refused.rest
+  refused.rest = async (path, opts) => {
+    if (opts?.method === 'PUT') throw new RateLimitError('API rate limit exceeded (HTTP 403)')
+    return refusedRest(path, opts)
+  }
+  const stopped = await updateBranchesPass({ api: refused, repos: SITE, now: NOW, write: true, print: () => {} })
+  assert.deepEqual(stopped.prs, [])
+  assert.equal(stopped.stopped, true)
+})
+
 test('ghApi reads the budget from real response headers and stops under 1000', async () => {
   const answers = {
     'api -i --method GET ok': 'HTTP/2.0 200 OK\nX-Ratelimit-Remaining: 4000\n\n{"behind_by":2}',
@@ -331,8 +407,8 @@ test('ghApi reads the budget from real response headers and stops under 1000', a
     throw new Error('gh: Not Found (HTTP 404)')
   })
   assert.deepEqual(await api.rest('ok'), { behind_by: 2 })
-  await assert.rejects(api.rest('low'), RateLimitError)
-  await assert.rejects(api.rest('limited'), RateLimitError)
+  await assert.rejects(api.rest('low'), err => err instanceof RateLimitError && err.completed === true)
+  await assert.rejects(api.rest('limited'), err => err instanceof RateLimitError && err.completed === false)
   await assert.rejects(api.rest('missing'), err => !(err instanceof RateLimitError))
   await assert.rejects(api.graphql('query', { q: 'x', after: undefined }), RateLimitError)
   assert.deepEqual(seen.at(-1), ['api', 'graphql', '-f', 'query=query', '-f', 'q=x'])

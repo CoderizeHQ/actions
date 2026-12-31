@@ -45,7 +45,8 @@ async function fakeGh(dir) {
         headRefName: 'renovate/astro-6.x', headRefOid: 'def456', baseRefName: 'main' },
     ] } } } },
     runs: { workflow_runs: [{ id: 50, workflow_id: 1, status: 'completed', conclusion: 'failure', event: 'pull_request', head_sha: 'abc123',
-      head_branch: 'feature/events', pull_requests: [{ number: 12 }], created_at: '2026-12-30T14:00:00Z' }] },
+      head_branch: 'feature/events', pull_requests: [{ number: 12 }], created_at: '2026-12-30T14:00:00Z',
+      referenced_workflows: [{ path: 'CoderizeHQ/actions/.github/workflows/ci-node.yml@v1' }] }] },
     jobs: { jobs: [{ id: 60, steps: [{ name: 'Dependency audit', conclusion: 'failure', started_at: '2026-12-30T14:00:10Z', completed_at: '2026-12-30T14:00:20Z' }] }] },
     log: [
       '2026-12-30T14:00:10.5000000Z ##[group]Run node "actions/scripts/auditCheck.mjs"',

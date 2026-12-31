@@ -15,13 +15,29 @@ const TIMESTAMP = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) /
 const RUN_HEADER = /^##\[group\]Run /
 /** The audit step's command, in ci-node and ci-site alike. */
 const AUDIT_COMMAND = /auditCheck\.mjs/
-/** What auditCheck.mjs prints for a failing advisory (the runner turns `::error::` into `##[error]`). */
+/** An error line of the audit step (the runner turns auditCheck.mjs's `::error::` into `##[error]`). */
 const ERROR_LINE = /^(?:##\[error\]|::error(?:\s[^:]*)?::)/
+/**
+ * The id in auditCheck.mjs's line for a failing advisory, `<module> <versions>: GHSA-… [<severity>] <title> …`
+ * (judgeAudit). Its other errors (an expired or malformed ignore, pnpm's own auditConfig) name an id another way.
+ */
+const ADVISORY_ID = /: (GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}) \[(?:moderate|high|critical)\] /i
+/** The reusable workflows that run the Dependency audit step. */
+const CI_WORKFLOW = /^CoderizeHQ\/actions\/\.github\/workflows\/ci-(?:node|site)\.yml@/
 /** The bot's PR body lists each advisory it fixed as `- GHSA-… (severity): …` (lib/advisory.mjs pullRequest). */
 const FIXED_LINE = /^- (GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}) \(/gim
 const PR_EVENTS = new Set(['pull_request', 'pull_request_target'])
 
-export class RateLimitError extends Error {}
+/**
+ * GitHub's budget ran low or out: the pass stops. `completed` is true when the call that hit it went through anyway
+ * (its answer carried a budget under MIN_BUDGET), so an update it made is still reported.
+ */
+export class RateLimitError extends Error {
+  constructor(message, { completed = false } = {}) {
+    super(message)
+    this.completed = completed
+  }
+}
 
 /** GHSA ids in `text`, each once, in GitHub's canonical case. */
 export function ghsaIds(text) {
@@ -81,9 +97,12 @@ export function stepLog(log, step) {
   return lines.slice(from, to).map(line => line.text)
 }
 
-/** The advisories the audit step failed on: its error lines' GHSA ids, never its notices (ignored or unused ids). */
+/**
+ * The advisories the audit step failed on: the ids of its failing-advisory error lines only. Never its notices
+ * (ignored or unused ids), nor its other errors, such as an expired ignore that names an id.
+ */
 export function failingIds(lines) {
-  return ghsaIds(lines.filter(line => ERROR_LINE.test(line)).join('\n'))
+  return ghsaIds(lines.filter(line => ERROR_LINE.test(line)).map(line => ADVISORY_ID.exec(line)?.[1] ?? '').join(' '))
 }
 
 /** A run of this PR's own CI: a pull_request run on its current head and branch, for this PR. */
@@ -92,15 +111,25 @@ export function isPrRun(run, pr) {
     && (!run.pull_requests?.length || run.pull_requests.some(p => p.number === pr.number))
 }
 
-/** Each workflow's newest run (a re-run keeps its run's id and shows its latest attempt). */
-export function latestRuns(runs) {
-  const newest = new Map()
+/** A run of the fleet's CI: its workflow calls ci-node or ci-site, the reusable workflows with the audit step. */
+export function isCiRun(run) {
+  return (run.referenced_workflows ?? []).some(ref => CI_WORKFLOW.test(ref.path ?? ''))
+}
+
+/**
+ * The newest of `runs`, whatever order the API lists them in: by when its latest attempt started (a re-run keeps
+ * its run's id and created_at, and moves run_started_at), then created_at, then id. undefined for none.
+ */
+export function latestRun(runs) {
+  const key = run => [Date.parse(run.run_started_at ?? '') || 0, Date.parse(run.created_at ?? '') || 0, run.id]
+  let newest
   for (const run of runs) {
-    const seen = newest.get(run.workflow_id)
-    const key = [Date.parse(run.created_at ?? '') || 0, run.id]
-    if (!seen || key[0] > seen.key[0] || (key[0] === seen.key[0] && key[1] > seen.key[1])) newest.set(run.workflow_id, { run, key })
+    if (!newest) { newest = run; continue }
+    const [a, b] = [key(run), key(newest)]
+    const i = a.findIndex((value, j) => value !== b[j])
+    if (i !== -1 && a[i] > b[i]) newest = run
   }
-  return [...newest.values()].map(entry => entry.run)
+  return newest
 }
 
 const SEARCH = `query($q: String!, $after: String) {
@@ -165,18 +194,17 @@ export async function judgePr(api, repo, pr, fixed) {
   if (pr.headRefName.startsWith('renovate/')) return skip('renovate branch')
   const full = `${OWNER}/${repo}`
   const { workflow_runs: runs } = await api.rest(`repos/${full}/actions/runs?head_sha=${pr.headRefOid}&per_page=100`)
-  // Only this PR's own CI counts: a push run, or another PR's run on the same commit, says nothing about this PR.
-  const latest = latestRuns(runs.filter(run => isPrRun(run, pr)))
-  if (!latest.length) return skip('no CI run for this PR on its head')
-  if (latest.some(run => run.status !== 'completed')) return skip('CI still running')
-  const failed = latest.filter(run => run.conclusion === 'failure')
-  if (!failed.length) return skip('no failed CI run')
+  // Only the PR's latest CI run counts: the newest run, on its head, of a workflow that calls ci-node or ci-site.
+  // Other workflows (image builds, a push run, another PR's run on the same commit) say nothing about its audit, and
+  // an older CI run, of the same workflow or another, is outdated by the newer one.
+  const latest = latestRun(runs.filter(run => isPrRun(run, pr) && isCiRun(run)))
+  if (!latest) return skip('no CI run for this PR on its head')
+  if (latest.status !== 'completed') return skip('CI still running')
+  if (latest.conclusion !== 'failure') return skip('latest CI run did not fail')
   const audits = []
-  for (const run of failed) {
-    const { jobs } = await api.rest(`repos/${full}/actions/runs/${run.id}/jobs?per_page=100`)
-    for (const job of jobs) {
-      for (const step of job.steps ?? []) if (step.name === AUDIT_STEP && step.conclusion === 'failure') audits.push({ job, step })
-    }
+  const { jobs } = await api.rest(`repos/${full}/actions/runs/${latest.id}/jobs?per_page=100`)
+  for (const job of jobs) {
+    for (const step of job.steps ?? []) if (step.name === AUDIT_STEP && step.conclusion === 'failure') audits.push({ job, step })
   }
   if (!audits.length) return skip(`failed outside the ${AUDIT_STEP} step`)
   const named = new Set()
@@ -248,7 +276,17 @@ export async function updateBranchesPass({ api, repos, state = {}, now, write = 
             row.ghsa = verdict.ghsa
             if (!write) row.status = 'would-update'
             else {
-              await updateBranch(api, repo, pr)
+              try {
+                await updateBranch(api, repo, pr)
+              } catch (err) {
+                // The update went through, but its answer took the budget under MIN_BUDGET: report it, then stop.
+                if (err instanceof RateLimitError && err.completed) {
+                  row.status = 'updated'
+                  result.prs.push(row)
+                  print(describe(row))
+                }
+                throw err
+              }
               row.status = 'updated'
             }
           }
@@ -271,9 +309,10 @@ export async function updateBranchesPass({ api, repos, state = {}, now, write = 
   return result
 }
 
+/** Throws once the budget a completed call reported is under MIN_BUDGET. */
 function budget(remaining) {
   if (remaining !== undefined && Number(remaining) < MIN_BUDGET) {
-    throw new RateLimitError(`GitHub budget at ${remaining}, under ${MIN_BUDGET}; pass stopped`)
+    throw new RateLimitError(`GitHub budget at ${remaining}, under ${MIN_BUDGET}; pass stopped`, { completed: true })
   }
 }
 

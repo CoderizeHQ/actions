@@ -898,9 +898,12 @@ still sees the vulnerable lockfile. Only a new merge commit with the base clears
   ids its body lists as `- GHSA-… (severity)`. A hand-made PR counts too when its title names a GHSA id and it
   changed only `pnpm-workspace.yaml` and `pnpm-lock.yaml`; it fixes only the title's ids. One GraphQL search finds
   them across the org.
-- **An open PR is picked** only when its own CI (the `pull_request` runs for that PR on its current head, the
-  latest run of each workflow, none still running) failed a `Dependency audit` step (ci-node, ci-site), and that
-  step's failing lines (`##[error]`, never its notices of ignored or unused ids) name one of the fixed ids. The
+- **An open PR is picked** only when its latest CI run failed a `Dependency audit` step and that step's
+  failing-advisory lines name one of the fixed ids. The latest CI run is the newest `pull_request` run for that PR
+  on its current head of a workflow that calls ci-node or ci-site (the run's `referenced_workflows`), by when its
+  latest attempt started; other workflows, and older CI runs of any workflow, don't count, and a run still going
+  skips the PR. A failing-advisory line is auditCheck.mjs's `##[error]<module> <versions>: GHSA-… [<severity>] …`:
+  its notices of ignored or unused ids, and its other errors (an expired ignore naming an id), don't count. The
   step's lines run from its `Run …auditCheck.mjs` header in the job log to the next step. When they can't be
   found for sure, the PR is skipped. A PR whose audit failed only on other ids, or that failed elsewhere, is
   skipped, as is a draft, a fork's PR, a `renovate/` branch (Renovate rebases those itself) and a head already up
@@ -911,7 +914,8 @@ still sees the vulnerable lockfile. Only a new merge commit with the base clears
 - Each PR is reported as `updated`, `would-update`, `skipped (<reason>)` or `failed (<error>)`, on stdout, in the job
   summary and under `updateBranches` in the `--json` report. `--repo` limits the pass to those repos.
 - Calls run one at a time. The pass stops when the REST or GraphQL budget falls under 1,000, or on a rate limit,
-  and does not record the pass, so the next one looks back as far again. A repo with an error or a failed update
+  and does not record the pass, so the next one looks back as far again. An update whose answer took the budget
+  under 1,000 is still reported as `updated` before the pass stops. A repo with an error or a failed update
   keeps its old record too.
 
 It never merges, never enables auto-merge and never pushes to a PR's branch.
